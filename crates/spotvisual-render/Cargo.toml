@@ -1,0 +1,30 @@
+[package]
+name = "spotvisual-render"
+description = "Bevy renderer: kinetic typography windows, shared multi-monitor canvas, overlay and controls"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+spotvisual-core.workspace = true
+spotvisual-engine.workspace = true
+spotvisual-projectm.workspace = true
+tracing.workspace = true
+bevy = { workspace = true, features = [
+    "std",
+    "default_app",
+    "2d_bevy_render",
+    "bevy_winit",
+    "multi_threaded",
+    "x11",
+    "wayland",
+    "default_font",
+    "png",
+    "ui_bevy_render",
+    "bevy_ui_widgets",
+    "bevy_picking",
+    "ui_picking",
+    "system_clipboard",
+] }
