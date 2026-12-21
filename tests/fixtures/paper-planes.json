@@ -1,0 +1,292 @@
+{
+ "format": "spotvisual-words",
+ "version": 1,
+ "offset_ms": 0,
+ "lines": [
+  {
+   "start_ms": 1200,
+   "end_ms": 3960,
+   "words": [
+    {
+     "text": "Fold",
+     "start_ms": 1200,
+     "end_ms": 1752
+    },
+    {
+     "text": "the",
+     "start_ms": 1752,
+     "end_ms": 2304
+    },
+    {
+     "text": "morning",
+     "start_ms": 2304,
+     "end_ms": 2856
+    },
+    {
+     "text": "into",
+     "start_ms": 2856,
+     "end_ms": 3408
+    },
+    {
+     "text": "wings",
+     "start_ms": 3408,
+     "end_ms": 3960
+    }
+   ]
+  },
+  {
+   "start_ms": 4400,
+   "end_ms": 7160,
+   "words": [
+    {
+     "text": "Paper",
+     "start_ms": 4400,
+     "end_ms": 4952
+    },
+    {
+     "text": "planes",
+     "start_ms": 4952,
+     "end_ms": 5504
+    },
+    {
+     "text": "and",
+     "start_ms": 5504,
+     "end_ms": 6056
+    },
+    {
+     "text": "little",
+     "start_ms": 6056,
+     "end_ms": 6608
+    },
+    {
+     "text": "things",
+     "start_ms": 6608,
+     "end_ms": 7160
+    }
+   ]
+  },
+  {
+   "start_ms": 7600,
+   "end_ms": 10360,
+   "words": [
+    {
+     "text": "Throw",
+     "start_ms": 7600,
+     "end_ms": 8060
+    },
+    {
+     "text": "them",
+     "start_ms": 8060,
+     "end_ms": 8520
+    },
+    {
+     "text": "high",
+     "start_ms": 8520,
+     "end_ms": 8980
+    },
+    {
+     "text": "above",
+     "start_ms": 8980,
+     "end_ms": 9440
+    },
+    {
+     "text": "the",
+     "start_ms": 9440,
+     "end_ms": 9900
+    },
+    {
+     "text": "street",
+     "start_ms": 9900,
+     "end_ms": 10360
+    }
+   ]
+  },
+  {
+   "start_ms": 10800,
+   "end_ms": 13560,
+   "words": [
+    {
+     "text": "Land",
+     "start_ms": 10800,
+     "end_ms": 11490
+    },
+    {
+     "text": "wherever",
+     "start_ms": 11490,
+     "end_ms": 12180
+    },
+    {
+     "text": "dreamers",
+     "start_ms": 12180,
+     "end_ms": 12870
+    },
+    {
+     "text": "meet",
+     "start_ms": 12870,
+     "end_ms": 13560
+    }
+   ]
+  },
+  {
+   "start_ms": 14000,
+   "end_ms": 15104,
+   "words": [
+    {
+     "text": "Higher",
+     "start_ms": 14000,
+     "end_ms": 15104
+    }
+   ]
+  },
+  {
+   "start_ms": 15200,
+   "end_ms": 17960,
+   "words": [
+    {
+     "text": "Higher",
+     "start_ms": 15200,
+     "end_ms": 16580
+    },
+    {
+     "text": "still",
+     "start_ms": 16580,
+     "end_ms": 17960
+    }
+   ]
+  },
+  {
+   "start_ms": 19000,
+   "end_ms": 21760,
+   "words": [
+    {
+     "text": "Every",
+     "start_ms": 19000,
+     "end_ms": 19460
+    },
+    {
+     "text": "crease",
+     "start_ms": 19460,
+     "end_ms": 19920
+    },
+    {
+     "text": "a",
+     "start_ms": 19920,
+     "end_ms": 20380
+    },
+    {
+     "text": "place",
+     "start_ms": 20380,
+     "end_ms": 20840
+    },
+    {
+     "text": "we've",
+     "start_ms": 20840,
+     "end_ms": 21300
+    },
+    {
+     "text": "been",
+     "start_ms": 21300,
+     "end_ms": 21760
+    }
+   ]
+  },
+  {
+   "start_ms": 22200,
+   "end_ms": 24960,
+   "words": [
+    {
+     "text": "Every",
+     "start_ms": 22200,
+     "end_ms": 22660
+    },
+    {
+     "text": "fold",
+     "start_ms": 22660,
+     "end_ms": 23120
+    },
+    {
+     "text": "a",
+     "start_ms": 23120,
+     "end_ms": 23580
+    },
+    {
+     "text": "brand",
+     "start_ms": 23580,
+     "end_ms": 24040
+    },
+    {
+     "text": "new",
+     "start_ms": 24040,
+     "end_ms": 24500
+    },
+    {
+     "text": "scene",
+     "start_ms": 24500,
+     "end_ms": 24960
+    }
+   ]
+  },
+  {
+   "start_ms": 25400,
+   "end_ms": 28160,
+   "words": [
+    {
+     "text": "Paper",
+     "start_ms": 25400,
+     "end_ms": 25952
+    },
+    {
+     "text": "planes",
+     "start_ms": 25952,
+     "end_ms": 26504
+    },
+    {
+     "text": "and",
+     "start_ms": 26504,
+     "end_ms": 27056
+    },
+    {
+     "text": "little",
+     "start_ms": 27056,
+     "end_ms": 27608
+    },
+    {
+     "text": "things",
+     "start_ms": 27608,
+     "end_ms": 28160
+    }
+   ]
+  },
+  {
+   "start_ms": 28600,
+   "end_ms": 31360,
+   "words": [
+    {
+     "text": "Fold",
+     "start_ms": 28600,
+     "end_ms": 29152
+    },
+    {
+     "text": "the",
+     "start_ms": 29152,
+     "end_ms": 29704
+    },
+    {
+     "text": "morning",
+     "start_ms": 29704,
+     "end_ms": 30256
+    },
+    {
+     "text": "into",
+     "start_ms": 30256,
+     "end_ms": 30808
+    },
+    {
+     "text": "wings",
+     "start_ms": 30808,
+     "end_ms": 31360
+    }
+   ]
+  }
+ ]
+}
