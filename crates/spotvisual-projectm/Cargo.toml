@@ -1,0 +1,20 @@
+[package]
+name = "spotvisual-projectm"
+description = "Optional libprojectM (LGPL, dynamically loaded) integration: detection, preset allowlist and a safe RAII wrapper"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+# Enables the runtime-loaded FFI wrapper. The default build never links projectM.
+projectm = ["dep:libloading"]
+
+[dependencies]
+thiserror.workspace = true
+tracing.workspace = true
+libloading = { version = "0.9", optional = true }
+
+[dev-dependencies]
+tempfile = "3"
