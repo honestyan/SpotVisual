@@ -1,0 +1,10 @@
+/target
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+config.toml
+playlist.json
+*.token
+spotify-refresh-token*
+.env
+plan.md
