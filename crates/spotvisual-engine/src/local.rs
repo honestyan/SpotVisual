@@ -1,0 +1,657 @@
+//! Local/demo player: owns the queue and the clock, plays authorized audio
+//! (local files or synthesized demo PCM) through rodio, and forks PCM into the
+//! visualization tap. Also hosts the local lyrics provider.
+
+use crate::audio::{AudioTap, DemoSynth, TapSource};
+use crate::provider::{LyricsProvider, PlaybackError, PlaybackProvider};
+use async_trait::async_trait;
+use serde::Deserialize;
+use spotvisual_core::hash::fingerprint;
+use spotvisual_core::lyrics::{LyricsError, TimedLyrics, parse_by_extension};
+use spotvisual_core::{PlaybackSnapshot, PlaybackStatus, QueueSnapshot, Track, TrackKey};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use thiserror::Error;
+
+const UNKNOWN_DURATION_MS: u64 = 180_000;
+const QUEUE_PREVIEW: usize = 10;
+
+#[derive(Debug, Clone)]
+pub enum AudioSpec {
+    None,
+    Synth { bpm: f32, root_hz: f32, seed: u32 },
+    File(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub enum LyricsSpec {
+    None,
+    Embedded {
+        ext: &'static str,
+        content: &'static str,
+    },
+    File(PathBuf),
+}
+
+#[derive(Debug, Clone)]
+pub struct PlayerTrack {
+    pub track: Track,
+    pub audio: AudioSpec,
+    pub lyrics: LyricsSpec,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlayerCommand {
+    TogglePause,
+    Seek(u64),
+    SeekBy(i64),
+    Next,
+    Previous,
+    /// Queue reorder: move the next track to the end of the upcoming queue.
+    RotateUpcoming,
+    /// Queue reorder: swap the next two upcoming tracks.
+    SwapNext,
+    Shutdown,
+}
+
+#[derive(Debug, Error)]
+pub enum PlaylistError {
+    #[error("cannot read playlist {0}: {1}")]
+    Io(PathBuf, std::io::Error),
+    #[error("invalid playlist: {0}")]
+    Invalid(String),
+}
+
+#[derive(Deserialize)]
+struct PlaylistDoc {
+    tracks: Vec<PlaylistEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlaylistEntry {
+    id: Option<String>,
+    title: String,
+    #[serde(default)]
+    artists: Vec<String>,
+    album: Option<String>,
+    duration_ms: Option<u64>,
+    audio: Option<PathBuf>,
+    lyrics: Option<PathBuf>,
+}
+
+fn probe_duration(path: &Path) -> Option<u64> {
+    use rodio::Source;
+    let file = std::fs::File::open(path).ok()?;
+    let d = rodio::Decoder::try_from(file).ok()?.total_duration()?;
+    Some(d.as_millis() as u64)
+}
+
+/// Load a local playlist JSON (see README). Paths are relative to the playlist.
+pub fn load_playlist(path: &Path) -> Result<Vec<PlayerTrack>, PlaylistError> {
+    let src =
+        std::fs::read_to_string(path).map_err(|e| PlaylistError::Io(path.to_path_buf(), e))?;
+    let doc: PlaylistDoc =
+        serde_json::from_str(&src).map_err(|e| PlaylistError::Invalid(e.to_string()))?;
+    if doc.tracks.is_empty() || doc.tracks.len() > 10_000 {
+        return Err(PlaylistError::Invalid(
+            "playlist needs 1..=10000 tracks".into(),
+        ));
+    }
+    let base = path.parent().unwrap_or(Path::new("."));
+    let resolve = |p: &PathBuf| {
+        if p.is_absolute() {
+            p.clone()
+        } else {
+            base.join(p)
+        }
+    };
+    doc.tracks
+        .into_iter()
+        .map(|e| {
+            let audio = e.audio.as_ref().map(resolve);
+            let id = match (&e.id, &audio) {
+                (Some(id), _) => id.clone(),
+                (None, Some(a)) => {
+                    // Local file fingerprint: canonical path + size.
+                    let canon = a.canonicalize().unwrap_or_else(|_| a.clone());
+                    let size = std::fs::metadata(a).map(|m| m.len()).unwrap_or(0);
+                    fingerprint(&[canon.to_string_lossy().as_bytes(), &size.to_le_bytes()])
+                }
+                (None, None) => {
+                    fingerprint(&[e.title.as_bytes(), e.artists.join("\u{1f}").as_bytes()])
+                }
+            };
+            let duration_ms = e
+                .duration_ms
+                .or_else(|| audio.as_deref().and_then(probe_duration));
+            Ok(PlayerTrack {
+                track: Track {
+                    key: TrackKey::new("local", id),
+                    title: e.title,
+                    artists: e.artists,
+                    album: e.album,
+                    duration_ms,
+                    art: None,
+                },
+                audio: audio.map_or(AudioSpec::None, AudioSpec::File),
+                lyrics: e
+                    .lyrics
+                    .as_ref()
+                    .map(resolve)
+                    .map_or(LyricsSpec::None, LyricsSpec::File),
+            })
+        })
+        .collect()
+}
+
+struct State {
+    tracks: Vec<PlayerTrack>,
+    /// Playback order (indices into `tracks`); `order[cursor]` is current.
+    order: Vec<usize>,
+    cursor: usize,
+    playing: bool,
+    anchor_pos_ms: u64,
+    anchor_at: Instant,
+    generation: u64,
+    queue_generation: u64,
+}
+
+impl State {
+    fn current(&self) -> &PlayerTrack {
+        &self.tracks[self.order[self.cursor]]
+    }
+    fn duration(&self) -> u64 {
+        self.current()
+            .track
+            .duration_ms
+            .unwrap_or(UNKNOWN_DURATION_MS)
+    }
+    fn position(&self, now: Instant) -> u64 {
+        let p = if self.playing {
+            self.anchor_pos_ms + now.saturating_duration_since(self.anchor_at).as_millis() as u64
+        } else {
+            self.anchor_pos_ms
+        };
+        p.min(self.duration())
+    }
+    fn set_position(&mut self, pos: u64, now: Instant) {
+        self.anchor_pos_ms = pos.min(self.duration());
+        self.anchor_at = now;
+    }
+    fn upcoming(&self) -> Vec<Track> {
+        // Repeat-all: the queue wraps around the playlist.
+        (1..self.order.len().min(QUEUE_PREVIEW + 1))
+            .map(|i| {
+                self.tracks[self.order[(self.cursor + i) % self.order.len()]]
+                    .track
+                    .clone()
+            })
+            .collect()
+    }
+}
+
+struct Shared {
+    state: Mutex<State>,
+    sequence: AtomicU64,
+}
+
+/// Handle to the player thread. Cloneable; implements `PlaybackProvider`.
+#[derive(Clone)]
+pub struct LocalPlayer {
+    shared: Arc<Shared>,
+    commands: Sender<PlayerCommand>,
+}
+
+struct AudioOut {
+    _sink: rodio::MixerDeviceSink,
+    player: rodio::Player,
+}
+
+impl LocalPlayer {
+    /// Start the player thread. `audio_out=false` runs silently (clock only).
+    pub fn spawn(tracks: Vec<PlayerTrack>, audio_out: bool, tap: Option<Arc<AudioTap>>) -> Self {
+        assert!(!tracks.is_empty(), "player needs at least one track");
+        let now = Instant::now();
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                order: (0..tracks.len()).collect(),
+                tracks,
+                cursor: 0,
+                playing: true,
+                anchor_pos_ms: 0,
+                anchor_at: now,
+                generation: 0,
+                queue_generation: 0,
+            }),
+            sequence: AtomicU64::new(0),
+        });
+        let (tx, rx) = channel();
+        let thread_shared = shared.clone();
+        std::thread::Builder::new()
+            .name("spotvisual-player".into())
+            .spawn(move || player_thread(thread_shared, rx, audio_out, tap))
+            .expect("spawn player thread");
+        Self {
+            shared,
+            commands: tx,
+        }
+    }
+
+    pub fn send(&self, cmd: PlayerCommand) {
+        let _ = self.commands.send(cmd);
+    }
+
+    pub fn commands(&self) -> Sender<PlayerCommand> {
+        self.commands.clone()
+    }
+
+    pub fn tracks(&self) -> Vec<PlayerTrack> {
+        self.shared
+            .state
+            .lock()
+            .expect("player state")
+            .tracks
+            .clone()
+    }
+}
+
+fn open_audio() -> Option<AudioOut> {
+    match rodio::DeviceSinkBuilder::open_default_sink() {
+        Ok(mut sink) => {
+            sink.log_on_drop(false);
+            let player = rodio::Player::connect_new(sink.mixer());
+            Some(AudioOut {
+                _sink: sink,
+                player,
+            })
+        }
+        Err(e) => {
+            tracing::warn!(
+                "no audio output device ({e}); continuing silently with the internal clock"
+            );
+            None
+        }
+    }
+}
+
+fn load_source(spec: &AudioSpec, duration_ms: u64) -> Option<Box<dyn rodio::Source + Send>> {
+    match spec {
+        AudioSpec::None => None,
+        AudioSpec::Synth { bpm, root_hz, seed } => Some(Box::new(DemoSynth::new(
+            Duration::from_millis(duration_ms),
+            *bpm,
+            *root_hz,
+            *seed,
+        ))),
+        AudioSpec::File(path) => {
+            let file = std::fs::File::open(path)
+                .map_err(|e| tracing::warn!("cannot open audio {}: {e}", path.display()))
+                .ok()?;
+            match rodio::Decoder::try_from(file) {
+                Ok(d) => Some(Box::new(d)),
+                Err(e) => {
+                    tracing::warn!("cannot decode audio {}: {e}", path.display());
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// (Re)start audio for the current track at the current position.
+fn start_audio(out: &Option<AudioOut>, st: &State, tap: &Option<Arc<AudioTap>>) {
+    let Some(out) = out else { return };
+    out.player.clear();
+    let cur = st.current();
+    let Some(src) = load_source(&cur.audio, st.duration()) else {
+        return;
+    };
+    match tap {
+        Some(tap) => out.player.append(TapSource::new(src, tap.clone())),
+        None => out.player.append(src),
+    }
+    let pos = st.position(Instant::now());
+    if pos > 0 {
+        let _ = out.player.try_seek(Duration::from_millis(pos));
+    }
+    if st.playing {
+        out.player.play()
+    } else {
+        out.player.pause()
+    }
+}
+
+fn player_thread(
+    shared: Arc<Shared>,
+    rx: Receiver<PlayerCommand>,
+    audio_out: bool,
+    tap: Option<Arc<AudioTap>>,
+) {
+    let out = if audio_out { open_audio() } else { None };
+    {
+        let st = shared.state.lock().expect("player state");
+        start_audio(&out, &st, &tap);
+    }
+    let mut last_resync = Instant::now();
+    loop {
+        let cmd = rx.recv_timeout(Duration::from_millis(25));
+        let now = Instant::now();
+        let mut st = shared.state.lock().expect("player state");
+        let mut restart = false;
+        match cmd {
+            Ok(PlayerCommand::Shutdown) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(o) = &out {
+                    o.player.stop();
+                }
+                return;
+            }
+            Ok(PlayerCommand::TogglePause) => {
+                let pos = st.position(now);
+                st.playing = !st.playing;
+                st.set_position(pos, now);
+                if let Some(o) = &out {
+                    if st.playing {
+                        o.player.play()
+                    } else {
+                        o.player.pause()
+                    }
+                }
+            }
+            Ok(PlayerCommand::Seek(ms)) => {
+                st.set_position(ms, now);
+                st.generation += 1;
+                if let Some(o) = &out {
+                    let _ = o.player.try_seek(Duration::from_millis(st.anchor_pos_ms));
+                }
+            }
+            Ok(PlayerCommand::SeekBy(delta)) => {
+                let target = (st.position(now) as i64 + delta).max(0) as u64;
+                st.set_position(target, now);
+                st.generation += 1;
+                if let Some(o) = &out {
+                    let _ = o.player.try_seek(Duration::from_millis(st.anchor_pos_ms));
+                }
+            }
+            Ok(PlayerCommand::Next) => {
+                st.cursor = (st.cursor + 1) % st.order.len();
+                st.set_position(0, now);
+                st.generation += 1;
+                restart = true;
+            }
+            Ok(PlayerCommand::Previous) => {
+                if st.position(now) > 3_000 {
+                    st.set_position(0, now); // restart current
+                } else {
+                    st.cursor = (st.cursor + st.order.len() - 1) % st.order.len();
+                    st.set_position(0, now);
+                }
+                st.generation += 1;
+                restart = true;
+            }
+            Ok(c @ (PlayerCommand::RotateUpcoming | PlayerCommand::SwapNext))
+                if st.order.len() > 2 =>
+            {
+                // Work on the order relative to the current track (index 0).
+                let cursor = st.cursor;
+                st.order.rotate_left(cursor);
+                st.cursor = 0;
+                if c == PlayerCommand::RotateUpcoming {
+                    st.order[1..].rotate_left(1);
+                } else {
+                    st.order.swap(1, 2);
+                }
+                st.queue_generation += 1;
+            }
+            Ok(PlayerCommand::RotateUpcoming | PlayerCommand::SwapNext) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+        }
+        // Auto-advance at end of track (repeat-all).
+        let ended = st.playing
+            && (st.position(now) >= st.duration()
+                || (st.current().track.duration_ms.is_none()
+                    && out.as_ref().is_some_and(|o| o.player.empty())));
+        if ended {
+            st.cursor = (st.cursor + 1) % st.order.len();
+            st.set_position(0, now);
+            st.generation += 1;
+            restart = true;
+        }
+        if restart {
+            start_audio(&out, &st, &tap);
+        } else if let Some(o) = &out {
+            // Audio device clock is the truth while audio plays: resync drift.
+            if st.playing
+                && !o.player.empty()
+                && now.duration_since(last_resync) > Duration::from_secs(2)
+            {
+                last_resync = now;
+                let audio_pos = o.player.get_pos().as_millis() as u64;
+                if audio_pos.abs_diff(st.position(now)) > 80 {
+                    st.set_position(audio_pos, now);
+                }
+            }
+        }
+    }
+}
+
+#[async_trait]
+impl PlaybackProvider for LocalPlayer {
+    async fn current(&self) -> Result<PlaybackSnapshot, PlaybackError> {
+        let now = Instant::now();
+        let st = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| PlaybackError::Disconnected)?;
+        Ok(PlaybackSnapshot {
+            track: Some(st.current().track.clone()),
+            status: if st.playing {
+                PlaybackStatus::Playing
+            } else {
+                PlaybackStatus::Paused
+            },
+            position_ms: st.position(now),
+            rate: 1.0,
+            sampled_at: now,
+            uncertainty_ms: 0,
+            source_id: "local".into(),
+            generation: st.generation,
+            sequence: self.shared.sequence.fetch_add(1, Ordering::Relaxed) + 1,
+        })
+    }
+
+    async fn queue(&self) -> Result<QueueSnapshot, PlaybackError> {
+        let st = self
+            .shared
+            .state
+            .lock()
+            .map_err(|_| PlaybackError::Disconnected)?;
+        Ok(QueueSnapshot {
+            tracks: st.upcoming(),
+            generation: st.queue_generation,
+        })
+    }
+}
+
+/// Lyrics for local/demo tracks: user-supplied files or embedded original fixtures.
+pub struct LocalLyrics {
+    specs: HashMap<TrackKey, (LyricsSpec, Option<u64>)>,
+}
+
+impl LocalLyrics {
+    pub fn new(tracks: &[PlayerTrack]) -> Self {
+        Self {
+            specs: tracks
+                .iter()
+                .map(|t| (t.track.key.clone(), (t.lyrics.clone(), t.track.duration_ms)))
+                .collect(),
+        }
+    }
+}
+
+#[async_trait]
+impl LyricsProvider for LocalLyrics {
+    async fn revision(&self, track: &Track) -> Option<String> {
+        match &self.specs.get(&track.key)?.0 {
+            LyricsSpec::None => Some("none".into()),
+            LyricsSpec::Embedded { content, .. } => Some(fingerprint(&[content.as_bytes()])),
+            LyricsSpec::File(p) => {
+                let m = tokio::fs::metadata(p).await.ok()?;
+                let mtime = m
+                    .modified()
+                    .ok()?
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .ok()?
+                    .as_nanos();
+                Some(format!("{}-{mtime}", m.len()))
+            }
+        }
+    }
+
+    async fn lyrics(&self, track: &Track) -> Result<TimedLyrics, LyricsError> {
+        let (spec, duration) = self.specs.get(&track.key).ok_or(LyricsError::NotFound)?;
+        match spec {
+            LyricsSpec::None => Err(LyricsError::NotFound),
+            LyricsSpec::Embedded { ext, content } => parse_by_extension(ext, content, *duration),
+            LyricsSpec::File(path) => {
+                // Bounded read: lyrics files are small; refuse anything huge.
+                let meta = tokio::fs::metadata(path)
+                    .await
+                    .map_err(|_| LyricsError::NotFound)?;
+                if meta.len() > 2 * 1024 * 1024 {
+                    return Err(LyricsError::Unsupported(
+                        "lyrics file larger than 2 MiB".into(),
+                    ));
+                }
+                let src = tokio::fs::read_to_string(path)
+                    .await
+                    .map_err(|e| LyricsError::Parse(e.to_string()))?;
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                parse_by_extension(ext, &src, *duration)
+            }
+        }
+    }
+
+    fn storage_allowed(&self) -> bool {
+        // User-supplied local lyrics; the user controls their storage.
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::demo::demo_tracks;
+
+    fn snapshot(p: &LocalPlayer) -> PlaybackSnapshot {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(p.current())
+            .unwrap()
+    }
+    fn queue(p: &LocalPlayer) -> QueueSnapshot {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(p.queue())
+            .unwrap()
+    }
+    fn settle() {
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    #[test]
+    fn pause_seek_skip_and_reorder() {
+        let p = LocalPlayer::spawn(demo_tracks(Duration::from_secs(30)), false, None);
+        let ids = |q: &QueueSnapshot| {
+            q.tracks
+                .iter()
+                .map(|t| t.key.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let first = snapshot(&p);
+        assert_eq!(first.status, PlaybackStatus::Playing);
+        p.send(PlayerCommand::TogglePause);
+        settle();
+        let a = snapshot(&p);
+        settle();
+        let b = snapshot(&p);
+        assert_eq!(a.status, PlaybackStatus::Paused);
+        assert_eq!(a.position_ms, b.position_ms, "paused clock frozen");
+        p.send(PlayerCommand::Seek(12_000));
+        settle();
+        let s = snapshot(&p);
+        assert_eq!(s.position_ms, 12_000);
+        assert!(s.generation > first.generation);
+        p.send(PlayerCommand::SeekBy(-5_000));
+        settle();
+        assert_eq!(snapshot(&p).position_ms, 7_000);
+
+        let q0 = ids(&queue(&p));
+        p.send(PlayerCommand::SwapNext);
+        settle();
+        let q1 = ids(&queue(&p));
+        assert_eq!(
+            (q1[0].as_str(), q1[1].as_str()),
+            (q0[1].as_str(), q0[0].as_str())
+        );
+        p.send(PlayerCommand::RotateUpcoming);
+        settle();
+        let q2 = ids(&queue(&p));
+        assert_eq!(q2[0], q1[1]);
+        assert_eq!(q2.last(), Some(&q1[0]));
+        assert_eq!(
+            snapshot(&p).track.unwrap().key,
+            first.track.clone().unwrap().key,
+            "current unchanged"
+        );
+
+        p.send(PlayerCommand::Next);
+        settle();
+        let n = snapshot(&p);
+        assert_eq!(n.track.unwrap().key.id, q2[0]);
+        assert_eq!(n.status, PlaybackStatus::Paused, "skip keeps pause state");
+        p.send(PlayerCommand::Shutdown);
+    }
+
+    #[test]
+    fn auto_advances_and_wraps() {
+        let p = LocalPlayer::spawn(demo_tracks(Duration::from_millis(150)), false, None);
+        let k0 = snapshot(&p).track.unwrap().key;
+        std::thread::sleep(Duration::from_millis(400));
+        assert_ne!(snapshot(&p).track.unwrap().key, k0);
+        p.send(PlayerCommand::Shutdown);
+    }
+
+    #[test]
+    fn playlist_parsing_resolves_relative_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.lrc"), "[00:01.00]hello local\n").unwrap();
+        let pl = dir.path().join("p.json");
+        std::fs::write(
+            &pl,
+            r#"{"tracks":[{"title":"A","artists":["B"],"lyrics":"a.lrc","duration_ms":5000}]}"#,
+        )
+        .unwrap();
+        let tracks = load_playlist(&pl).unwrap();
+        assert_eq!(tracks[0].track.key.namespace, "local");
+        let lyr = LocalLyrics::new(&tracks);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let l = rt.block_on(lyr.lyrics(&tracks[0].track)).unwrap();
+        assert_eq!(l.lines[0].text, "hello local");
+        assert!(rt.block_on(lyr.revision(&tracks[0].track)).is_some());
+        std::fs::write(&pl, r#"{"tracks":[]}"#).unwrap();
+        assert!(load_playlist(&pl).is_err());
+        std::fs::write(&pl, r#"{"tracks":[{"title":"A","bogus":1}]}"#).unwrap();
+        assert!(load_playlist(&pl).is_err());
+    }
+}
