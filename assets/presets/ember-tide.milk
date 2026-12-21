@@ -1,0 +1,29 @@
+[preset00]
+fDecay=0.955
+fGammaAdj=1.6
+fVideoEchoZoom=1.0
+fVideoEchoAlpha=0.0
+nWaveMode=0
+bAdditiveWaves=1
+bWaveThick=1
+bMaximizeWaveColor=1
+bTexWrap=1
+fWaveAlpha=0.9
+fWaveScale=1.4
+fWaveSmoothing=0.6
+fZoomExponent=1.0
+zoom=1.02
+rot=0.0
+warp=0.25
+wave_r=1.0
+wave_g=0.45
+wave_b=0.15
+ob_size=0.0
+ib_size=0.0
+per_frame_1=wave_r = 0.85 + 0.15*sin(time*0.9);
+per_frame_2=wave_g = 0.35 + 0.25*sin(time*0.53 + 1.7);
+per_frame_3=wave_b = 0.15 + 0.15*sin(time*0.31 + 3.1);
+per_frame_4=zoom = 1.0 + 0.035*bass_att;
+per_frame_5=rot = 0.015*sin(time*0.27) + 0.01*(treb_att - 1);
+per_frame_6=warp = 0.2 + 0.3*mid_att;
+per_pixel_1=zoom = zoom + 0.02*sin(rad*7 - time*1.6)*bass_att;
