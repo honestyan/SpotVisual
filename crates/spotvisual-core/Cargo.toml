@@ -1,0 +1,14 @@
+[package]
+name = "spotvisual-core"
+description = "Provider-independent models, playback clock, timed lyrics, timeline planning and frame composition"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+unicode-segmentation = "1"
