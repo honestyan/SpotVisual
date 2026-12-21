@@ -1,0 +1,19 @@
+{
+  "tracks": [
+    {
+      "title": "My Song",
+      "artists": ["Me"],
+      "audio": "music/my-song.flac",
+      "lyrics": "lyrics/my-song.lrc"
+    },
+    {
+      "id": "custom-stable-id",
+      "title": "Another Song",
+      "artists": ["Someone"],
+      "album": "Optional Album",
+      "duration_ms": 215000,
+      "audio": "music/another.ogg",
+      "lyrics": "lyrics/another.json"
+    }
+  ]
+}
