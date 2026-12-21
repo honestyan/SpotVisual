@@ -2,6 +2,18 @@
 
 SpotVisual is a native Rust desktop app for Linux. It shows song lyrics as full-screen kinetic typography. It renders every frame on the GPU with Bevy/wgpu. While one song plays, it prepares the animation timelines for the next songs in the background.
 
+<table>
+<tr>
+<td width="55%" align="center"><img src="docs/media/dual-monitor.gif" alt="Lyrics flowing across two stacked monitors as one shared canvas"><br><sub><b>Across screens</b>: a 2560×1080 monitor above a 1920×1200 laptop panel, one shared canvas</sub></td>
+<td width="45%" align="center"><img src="docs/media/single-monitor.gif" alt="Kinetic lyrics on a single 1920×1200 display"><br><sub><b>One screen</b>: 1920×1200</sub></td>
+</tr>
+<tr>
+<td colspan="2" align="center"><img src="docs/media/home-screen.png" width="480" alt="Home screen with Spotify login, source picker and display options"><br><sub>Home screen</sub></td>
+</tr>
+</table>
+
+<sub>Recorded from the built-in demo (original lyrics, muted) on real monitors, at about 9 fps; the app itself renders at 60 fps.</sub>
+
 > **Name:** SpotVisual is a private working name. Spotify's branding rules do not allow app names that begin with "Spot". Pick a compliant name before you register a Spotify OAuth app or distribute anything that connects to Spotify. SpotVisual is not affiliated with or endorsed by Spotify.
 
 ## Status
@@ -273,6 +285,8 @@ cargo test -p spotvisual-projectm --features projectm   # renders real frames wh
 ```
 
 The tests use only original fixtures (`tests/fixtures/`) and mock HTTP. They never need live credentials. Headless tests check the cross-monitor math, but not physical monitor behaviour.
+
+Diagnostics for screenshots and recordings: `SPOTVISUAL_SCREENSHOT_DIR=<dir>` saves a PNG of every window every 2 s (`SPOTVISUAL_SCREENSHOT_EVERY_MS=100` for animation frames), and `SPOTVISUAL_EXIT_AFTER_SECS=<n>` exits after `n` seconds and logs frame timings. The README media were made this way from `spotvisual demo --mute`.
 
 ## Troubleshooting
 
