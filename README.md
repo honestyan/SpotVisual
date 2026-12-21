@@ -1,0 +1,291 @@
+# SpotVisual — See the sound.
+
+SpotVisual is a native Rust desktop app for Linux. It shows song lyrics as full-screen kinetic typography. It renders every frame on the GPU with Bevy/wgpu. While one song plays, it prepares the animation timelines for the next songs in the background.
+
+> **Name:** SpotVisual is a private working name. Spotify's branding rules do not allow app names that begin with "Spot". Pick a compliant name before you register a Spotify OAuth app or distribute anything that connects to Spotify. SpotVisual is not affiliated with or endorsed by Spotify.
+
+## Status
+
+| Area | State |
+|---|---|
+| Offline demo (3 original songs + 1 instrumental, synthesized audio) | ✅ works, no network or credentials |
+| Kinetic typography: 8 MVP effects + 5 cross-screen effects, title/ambient | ✅ deterministic, unit-tested |
+| Playback clock (pause/seek/drift/stale/offset) | ✅ unit-tested |
+| LRC (standard + enhanced), word-level JSON, estimated word timing | ✅ unit-tested |
+| Predictive scheduler (priority, dedupe, cancellation, preemption, retry/backoff) | ✅ tested with mocks and end to end |
+| SQLite timeline cache (WAL, migrations, LRU, TTL, corruption recovery) | ✅ tested |
+| Local playlist mode (rodio audio, PCM tap, FFT features) | ✅ tested headless; audio output depends on your device |
+| Spotify metadata adapter (PKCE, keyring, `/me/player`, queue) | ✅ mock-tested; **not tried with real credentials** |
+| Multi-window: single, independent, **shared canvas** across monitors | ✅ unit-tested, and checked fullscreen on a real stacked pair (HDMI 2560×1080 above eDP 1920×1200, GNOME Wayland) |
+| projectM (`milkdrop` / `hybrid`, `--features projectm`) | ✅ tested with libprojectM 4.1.8 built from source, a real Mesa EGL context and both monitors. Falls back to lyrics with a notice when unavailable. |
+| Desktop home screen (Spotify login, source picker, display options; Esc returns) | ✅ tested on GNOME (XWayland input injection): client ID entry and validation, demo and hybrid sessions on both monitors, return and re-entry. Spotify login itself is untested without a real Client ID. |
+| LRCLIB synced lyrics for Spotify (opt-in via `synchronized_visuals_authorized`) | ✅ unit-tested against a mocked API; live API response shape checked. Not yet watched end to end with a real Spotify session. |
+| Optional AI planner, forced alignment, MPRIS | ⏭ not implemented (optional or future phases) |
+
+## Requirements (Ubuntu 24.04)
+
+Rust is pinned by `rust-toolchain.toml` (1.98.0; Bevy 0.20.1 needs ≥ 1.97.1). The build needs these development packages:
+
+```bash
+sudo apt install build-essential pkg-config libasound2-dev libudev-dev \
+  libwayland-dev libxkbcommon-dev libvulkan-dev mesa-vulkan-drivers libssl-dev libdbus-1-dev
+# optional diagnostics
+sudo apt install vulkan-tools mesa-utils
+```
+
+SpotVisual never installs packages or changes system settings for you.
+
+## Desktop app
+
+Run `spotvisual` with no arguments (or use the SpotVisual entry in the app menu) to open the home screen:
+
+* **Spotify:** paste the Client ID of your own Spotify app (created in the [developer dashboard](https://developer.spotify.com/dashboard) with the redirect URI `http://127.0.0.1:8888/callback`), then press *Log in with Spotify*. You sign in on Spotify's own page in your browser; SpotVisual only receives the authorization code on `127.0.0.1`, and the refresh token goes to the system keyring. *Log out* removes it; *Change app ID* lets you enter a different Client ID.
+* **Play:** *Spotify (now playing)* follows your Spotify playback (title and ambient or MilkDrop visuals; see [Spotify](#spotify-official-metadata-only)), *Choose playlist…* opens a file chooser for a local playlist (see [Local playlists](#local-playlists)), and *Demo* plays the built-in demo.
+* **Visuals:** lyrics, lyrics with MilkDrop behind them, or MilkDrop alone (the last two need projectM, see below); one screen, one picture across all screens, or a separate picture per screen; fullscreen and reduced motion.
+
+Esc returns from the visualizer to the home screen. The Client ID, playlist and display choices are saved in `~/.config/spotvisual/app-state.toml`. A Client ID set by `SPOTIFY_CLIENT_ID` or `config.toml` takes precedence.
+
+To install the menu entry yourself:
+
+```bash
+cargo build --release --features projectm --bin spotvisual
+install -m 0755 target/release/spotvisual ~/.local/bin/
+# then create ~/.local/share/applications/spotvisual.desktop with Exec=/home/<you>/.local/bin/spotvisual
+```
+
+## Quick start
+
+```bash
+cargo run --release --bin spotvisual -- demo --mode lyrics            # fullscreen
+cargo run --release --bin spotvisual -- demo --windowed --track-seconds 20
+cargo run --release --bin spotvisual -- demo --mute                    # no audio device
+cargo run --release --bin spotvisual -- doctor
+```
+
+### All commands
+
+```bash
+spotvisual demo [--mode lyrics|milkdrop|hybrid|ambient] [--layout single|independent|shared-canvas]
+                [--windowed] [--reduced-motion] [--offset-ms N] [--mute] [--no-cache]
+                [--simulate-stacked] [--track-seconds 36]
+spotvisual run --provider local --playlist ./playlist.json [same view flags]
+spotvisual run --provider spotify [same view flags]
+spotvisual doctor
+spotvisual auth spotify | auth status | auth logout
+spotvisual inspect --provider spotify [--show-titles]
+spotvisual cache stats | cache prune | cache clear --yes
+spotvisual bench [--iterations 200]          # procedural planning benchmark
+```
+
+`--layout dual-screen` is accepted as an alias for `independent`.
+
+### Keys
+
+| Key | Action |
+|---|---|
+| Esc | leave fullscreen |
+| F11 | toggle fullscreen |
+| Q | quit |
+| Tab | diagnostics overlay (FPS, frame p50/p95, clock, queue readiness, displays) |
+| ← / → | visual lyrics offset −/+ 20 ms (Shift: 100 ms); the label says "earlier" or "later" |
+| R | toggle reduced motion |
+| Space / media Play | play/pause (demo, local; Spotify needs Premium) |
+| N / P, media Next / Previous | next / previous (demo, local; Spotify needs Premium) |
+| [ / ] | seek −5 s / +5 s (demo/local) |
+| O / S | reorder the queue: rotate upcoming / swap the next two (demo/local) |
+
+SpotVisual never controls Spotify playback.
+
+## Offset sign
+
+`offset_ms` > 0 shows lyrics **earlier**. The lyric position is `playback_position + offset`. The clock tests check this sign.
+
+## Local playlists
+
+`playlist.json` (paths are relative to the playlist file). See `tests/fixtures/playlist.example.json`:
+
+```json
+{ "tracks": [
+  { "title": "My Song", "artists": ["Me"], "audio": "music/my-song.flac", "lyrics": "lyrics/my-song.lrc" },
+  { "id": "stable-id", "title": "Another", "artists": ["X"], "duration_ms": 215000,
+    "audio": "music/another.ogg", "lyrics": "lyrics/another.json" }
+]}
+```
+
+* `audio` is optional (FLAC, MP3, Ogg Vorbis, WAV). Only use audio you are allowed to play.
+* Without an `id`, the track identity is a fingerprint of the canonical path and file size.
+* The queue wraps around (repeat all). Durations come from the file when they are not given.
+
+### Lyrics formats
+
+**LRC.** Supports `[mm:ss.xx]` with several timestamps per line, metadata tags, `[offset:+ms]` (positive = earlier), Unicode, and blank lines (they mark instrumental gaps). Malformed lines are skipped and counted. Lines with equal timestamps are merged in file order. A line ends where the next one starts, or at the track duration. **Enhanced LRC** word tags (`<mm:ss.xx>word`) give exact word timing.
+
+**Word-level JSON** (`spotvisual-words`, version 1):
+
+```json
+{ "format": "spotvisual-words", "version": 1, "offset_ms": 0, "instrumental": false,
+  "lines": [ { "start_ms": 1000, "end_ms": 2500, "text": "optional",
+               "words": [ { "text": "Neon", "start_ms": 1000, "end_ms": 1500 } ] } ] }
+```
+
+When a line has no word timings, SpotVisual spreads the words over the line with a syllable/character heuristic. These words are labeled `estimated` (the overlay shows "word timing estimated"). SpotVisual never claims true word sync for them. Instrumental tracks never get invented lyrics. Unsynchronized (plain text) lyrics are rejected.
+
+## Architecture
+
+```
+crates/
+  spotvisual-core      models, playback clock, LRC/JSON lyrics, timeline + validation,
+                       procedural planner, pure frame compositor, display topology
+  spotvisual-engine    providers (demo/local player, Spotify), scheduler, SQLite cache,
+                       audio tap/analyzer, playback watcher
+  spotvisual-render    Bevy windows/cameras, entity pools, overlay, controls
+  spotvisual-projectm  optional projectM: detection, preset allowlist, FFI, headless EGL visualizer
+  spotvisual-app       `spotvisual` CLI, config, wiring
+```
+
+The suggested 10-crate split was merged into 5 crates. Bevy compiles slowly, and the merged crates have clear owners: all IO-free logic lives in `core`, all runtime services in `engine`. Dependencies point toward `core`.
+
+Runtime flow:
+
+1. The watcher polls the provider (local: 100 ms; Spotify: 1.5 s while playing, 5 s idle, queue every 12 s and right away on a track change). It sends snapshots to the renderer through a channel.
+2. The renderer's `PlaybackClock` estimates the position from monotonic time. It ignores jitter up to 15 ms, smooths errors under 100 ms over 250 ms, re-anchors errors up to 500 ms, and treats 500 ms or more (or a track/device/generation change) as a discontinuity that resets transient visuals. It stops advancing 6 s after the last observation, so a vanished provider never "plays on".
+3. The scheduler keeps a window of the current track plus the next 5 distinct tracks, with 2 workers. The current track always has top priority and can preempt the least important running job. Tracks that leave the window are cancelled, unless they are already planning. Finished results are always kept. Each job checks the memory cache, then SQLite, then fetches lyrics (with a timeout), then plans, validates, persists and publishes an `Arc<Timeline>`. Transient errors retry with exponential backoff, jitter and Retry-After. After the retries run out, the job falls back to a title/ambient timeline. "No lyrics" results are cached with a TTL (default 10 min).
+4. The renderer looks up the timeline by the **current track key**, so a late result for another track is never shown. If a timeline arrives mid-track, it starts at the current position. Every visual is a pure function of position (`compose`/`compose_canvas`). The render schedule does no IO, network, SQLite or blocking locks.
+
+Cache identity: `track key + lyrics source revision + schema version + planner version + planner config hash`. Changing a lyrics file (size/mtime) or the preset invalidates the cached timeline.
+
+## Motion design
+
+Original effects: punch zoom, word focus, editorial highlight (three-colour spans), grapheme-safe letter focus, repetition wall (bounded tiles), geometry tunnel, motion trails (computed from time, so seeking is deterministic), gradient/invert. Cross-screen effects: drop, rise, slide, seam span, bounce. Title and ambient scenes cover intros, gaps and tracks with no lyrics.
+
+The planner avoids repeating either of the last two effects. It picks effects from line density, repetition, emphasis and duration. Background colour changes at most once every 700 ms and always cross-fades, so the screen never strobes. Palettes keep ≥ 4.5:1 contrast. Reduced motion turns off scale punches, trails, scrolling and travel. Audio features (RMS/onset from the local player's own PCM) only add a small, clamped scale accent. SpotVisual makes no beat-sync claims.
+
+The bundled font is Inter Display Black (SIL OFL 1.1, see `assets/fonts/OFL.txt`). It is embedded in the binary.
+
+## Multi-monitor and the shared canvas
+
+* `single`: one window.
+* `independent`: one window per monitor. Each window composes on its own, with its own palette shift and offset, from the same clock.
+* `shared-canvas`: one logical typography scene across all monitors. Each output gets a borderless fullscreen window and a camera placed over its own rectangle of a shared world. A word that crosses a seam is clipped by each camera, so it is split across the screens, never shown twice. Both cameras use the same clock sample in each frame.
+
+Coordinates are documented in `crates/spotvisual-core/src/topology.rs`: global layout is in logical px with +y down, the world has +y up with its origin at the canvas centre, and each output converts to physical pixels only at its own viewport. Topology validation rejects overlaps, duplicate IDs and bad sizes, and normalizes negative origins. `bezel_gap` adds virtual space between displays. Routes only run through the shared edge of adjacent displays, never through empty canvas. With one display, or when no route exists, the effects fall back to in-screen variants. The choreography is planned in normalized form, so rearranging monitors never invalidates cached timelines.
+
+**GNOME/Wayland notes.** Windows request `BorderlessFullscreen` on an explicit monitor, and SpotVisual never relies on `set_outer_position`. The first window is pinned to its monitor too: Wayland reports no primary monitor, and two fullscreen windows on one output would hide one of them and stall vsync. On the test machine GNOME reported the real arrangement (HDMI-1 at 0,0, eDP-1 at 290,1080), and words crossed the physical seam correctly. Other compositors may not report true monitor positions. If the detected layout is wrong, set it by hand:
+
+```toml
+[visualizer]
+layout = "shared-canvas"
+[shared_canvas]
+bezel_gap = 0.0
+[[shared_canvas.displays]]
+id = "external"
+bounds = { x = 0.0, y = 0.0, w = 2560.0, h = 1080.0 }
+[[shared_canvas.displays]]
+id = "internal"
+bounds = { x = 320.0, y = 1080.0, w = 1920.0, h = 1200.0 }
+[[displays]]
+monitor = 0   # window 1 -> monitor index 0 (external)
+[[displays]]
+monitor = 1
+```
+
+Press Tab to see each window's display number and its assigned bounds. Calibrate by checking that a dropping word lines up at the seam. `--simulate-stacked --windowed` lets you test the stacked layout on one screen with two windows. If native Wayland fullscreen targeting fails, try XWayland with `WAYLAND_DISPLAY= spotvisual …`. When a monitor is unplugged, its window drops back to windowed mode and the topology is rebuilt. Playback continues.
+
+Consumer 60 Hz displays are not frame-locked. Two windows may present one or more frames apart. SpotVisual does not claim perfect genlock.
+
+## Spotify (official metadata only)
+
+1. Create an app at <https://developer.spotify.com/dashboard> (you do this yourself). Check the access tier, Premium requirements, allowed users and enabled endpoints.
+2. Register the redirect URI `http://127.0.0.1:8888/callback` (an IP address, not `localhost`).
+3. `export SPOTIFY_CLIENT_ID=<your client id>`. This is a public client ID; no client secret is used.
+4. `spotvisual auth spotify` opens the browser for the PKCE (S256) flow, with scopes `user-read-playback-state` and `user-modify-playback-state`; the second is used only when you press play/pause/next/previous. The refresh token goes to the system keyring. If no keyring is available, set `spotify.token_store = "file"` to opt in to a 0600 file. Tokens, the verifier and the callback code are never logged.
+5. `spotvisual auth status`, `spotvisual inspect --provider spotify`, `spotvisual auth logout`.
+
+### Spotify policy
+
+Spotify's developer policy restricts synchronizing Spotify recordings with visual media and combining Spotify with third-party lyrics. Premium or developer access does not grant those rights. So `run --provider spotify` follows playback metadata and shows **title/ambient visuals only**. Synchronized lyrics stay off unless you set `spotify.synchronized_visuals_authorized = true` after you verify you have the rights and approval. If you set it, SpotVisual fetches synced lyrics for the current and upcoming tracks from [LRCLIB](https://lrclib.net), a community database, by title, first artist, album and duration. It falls back to a title/artist search when the exact lookup fails. LRCLIB lyrics are third-party and copyrighted. SpotVisual keeps them in memory only and never writes them to the cache. Tracks without synced lyrics show title/ambient visuals. Setting the flag is your statement that you have the rights to do this; SpotVisual cannot check it. Spotify reports only a playback position, so lyrics can trail the audio by a steady amount (more with Bluetooth). Tune it live with ←/→ (Shift for 100 ms steps), then set it with **Lyrics timing** (±50 ms) on the home screen, which saves it with your other home-screen choices. Without the home screen, use `spotify.offset_ms` in `config.toml`; a value set on the home screen takes precedence. The offset applies to Spotify sessions only. SpotVisual never uses unofficial endpoints, scrapes, or captures Spotify audio. The supported path for synchronized visuals is local media with your own or licensed lyrics.
+
+## projectM (milkdrop/hybrid)
+
+Ubuntu 24.04 only packages projectM 3, which has a different C++ API. Build projectM 4 into a user prefix. This needs no root and changes nothing system-wide:
+
+```bash
+git clone --depth 1 --branch v4.1.8 --recurse-submodules https://github.com/projectM-visualizer/projectm.git
+cmake -S projectm -B projectm/build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+  -DENABLE_SYSTEM_PROJECTM_EVAL=OFF -DCMAKE_INSTALL_PREFIX=$HOME/.local/opt/projectm-4
+ninja -C projectm/build install
+export PKG_CONFIG_PATH=$HOME/.local/opt/projectm-4/lib/pkgconfig   # e.g. in ~/.profile
+cargo run --release --features projectm --bin spotvisual -- demo --mode hybrid
+```
+
+To uninstall, delete `~/.local/opt/projectm-4`. `spotvisual doctor` shows which library it found. It looks in the pkg-config libdir first, then the dynamic loader path (`ldconfig`, `LD_LIBRARY_PATH`).
+
+How it works:
+
+* libprojectM is loaded at runtime with `libloading`, so a build with the feature still starts without the library. A missing library gives a clean fallback.
+* projectM runs on its own thread in a headless EGL context: Mesa's surfaceless platform with OpenGL 3.3 core and an off-screen pbuffer. It needs no window system, so it works on Wayland, X11 and headless.
+* Each frame is read back with `glReadPixels` into a single-slot mailbox (newest frame wins). Bevy uploads it as a texture behind the lyrics. This CPU readback is the bounded GL→wgpu bridge. It holds at most one frame in memory and needs no GL/Vulkan interop.
+* `milkdrop` mode shows the visualizer alone. `hybrid` mode draws native-resolution lyrics on top, with the visualizer at `background_opacity`.
+* Local and demo audio reaches projectM through the same bounded PCM tap the FFT uses. Spotify gives no PCM, so presets still animate but do not react to the music.
+* The visualizer is cover-fitted to each display without stretching. The same image is shown on every display; there is no projectM spanning across the shared canvas.
+
+Settings, all in `[projectm]`:
+
+* `background_fps` sets the visualizer frame rate.
+* `render_scale` sets the internal size as a fraction of the largest window. `max_internal_width` and `max_internal_height` cap it.
+* `background_opacity` sets the visualizer's alpha in hybrid mode.
+* `preset_dirs` lists allowlisted preset directories. Only `.milk` files of 256 KiB or less inside these directories are loaded.
+* Presets rotate every 30 s. With no `preset_dirs` configured, three bundled original presets are used (`assets/presets`, same license as SpotVisual).
+* `enabled` is informational. `--mode milkdrop|hybrid` or `visualizer.mode` starts projectM.
+
+libprojectM is LGPL. It is linked dynamically; include its notices if you distribute it. Third-party presets carry their own licenses.
+
+## Performance
+
+Targets for a Ryzen 7 250 / Radeon 780M at 60 Hz: 60 FPS lyrics, cached handoff within 100 ms of a track change, planning under 100 ms. The Tab overlay shows frame p50/p95. `spotvisual bench` measures planning. The text is rasterized at native resolution and pools are bounded (48 text and 48 rect entities per pool, ≤ 12 timelines kept in the renderer, 32 in scheduler memory, 16k-sample audio ring). Use `vulkaninfo --summary` (it should show RADV, not llvmpipe), `free -h`, `vmstat 1`, `wpctl status` and optionally `amdgpu_top`.
+
+Measured on 2026-12-21 (Radeon 780M, RADV/Vulkan, GNOME Wayland, release build, `--windowed --mute`, 20 s runs with `SPOTVISUAL_EXIT_AFTER_SECS=20`). Peak RSS comes from `/usr/bin/time -f %M`:
+
+| Run | Frames | p50 | p95 | p99 | >20 ms | Peak RSS |
+|-----|--------|-----|-----|-----|--------|----------|
+| `demo` (one window) | 1489 | 13.3 ms | 14.4 ms | 14.7 ms | 10 | 210 MiB |
+| `demo --layout shared-canvas --simulate-stacked` (two windows) | 1485 | 13.4 ms | 14.1 ms | 14.8 ms | 12 | 207 MiB |
+| `bench --iterations 20` (planning) | — | 0.050 ms | 0.064 ms | — | — | — |
+
+The p50 of about 13.3 ms matches the display refresh rate. The frames over 20 ms come at startup, while shaders and fonts warm up.
+
+Fullscreen on the real stacked pair (both outputs at 60 Hz, `--mute --layout shared-canvas`, 8–10 s runs, release build):
+
+| Mode | Frames | p50 | p95 | p99 | >20 ms | Peak RSS |
+|------|--------|-----|-----|-----|--------|----------|
+| `lyrics` | 473 | 16.7 ms | 17.2 ms | 31.9 ms | 7 | — |
+| `hybrid` (projectM 1280×720 at 30 FPS, `--features projectm`) | 595 | 16.7 ms | 17.1 ms | 28.8 ms | 8 | 286 MiB, 37 % of one core |
+| `milkdrop` | 530 | 16.7 ms | 17.7 ms | 30.3 ms | 19 | — |
+
+## Testing
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+cargo build --release --bin spotvisual
+cargo test -p spotvisual-projectm --features projectm   # renders real frames when libprojectM 4 is found, skips otherwise
+```
+
+The tests use only original fixtures (`tests/fixtures/`) and mock HTTP. They never need live credentials. Headless tests check the cross-monitor math, but not physical monitor behaviour.
+
+## Troubleshooting
+
+* **Black window or llvmpipe:** run `spotvisual doctor` and make sure `mesa-vulkan-drivers` is installed. `WGPU_BACKEND=gl` forces OpenGL.
+* **No audio:** use `--mute` to run on the internal clock. Check `wpctl status`.
+* **Shared canvas misaligned:** set `[[shared_canvas.displays]]` bounds and `[[displays]] monitor` by hand (see above).
+* **Corrupt cache:** it is moved aside automatically (`timelines.corrupt-<time>`). `spotvisual cache clear --yes` empties it.
+* **Logs:** `SPOTVISUAL_LOG=debug`. Logs never contain tokens or full lyrics.
+
+## Licenses
+
+Code: MIT ([LICENSE-MIT](LICENSE-MIT)) OR Apache-2.0 ([LICENSE-APACHE](LICENSE-APACHE)), at your option. Font: SIL OFL 1.1 (`assets/fonts/OFL.txt`). Every lyric fixture and the demo audio are original works made for this project.
+
+## Contributing
+
+Contributions are welcome. Read [CONTRIBUTING.md](CONTRIBUTING.md) first, and follow the [Code of Conduct](CODE_OF_CONDUCT.md). Report security problems privately as described in [SECURITY.md](SECURITY.md).
