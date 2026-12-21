@@ -338,6 +338,10 @@ fn render_cfg(
             .flatten()
             .reduce(|a, b| format!("{a}\n{b}")),
         screenshot_dir: std::env::var_os("SPOTVISUAL_SCREENSHOT_DIR").map(PathBuf::from),
+        screenshot_every: std::env::var("SPOTVISUAL_SCREENSHOT_EVERY_MS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map(Duration::from_millis),
         exit_after: std::env::var("SPOTVISUAL_EXIT_AFTER_SECS")
             .ok()
             .and_then(|v| v.parse().ok())

@@ -66,8 +66,10 @@ pub struct RenderConfig {
     pub provider_label: String,
     /// Shown in the overlay (e.g. Spotify sync gate).
     pub notice: Option<String>,
-    /// Diagnostics: save a PNG of every window every 2 s into this directory.
+    /// Diagnostics: save a PNG of every window into this directory...
     pub screenshot_dir: Option<std::path::PathBuf>,
+    /// ...this often (default 2 s; short intervals record animation frames).
+    pub screenshot_every: Option<Duration>,
     /// Diagnostics: exit after this long and log frame-time statistics.
     pub exit_after: Option<Duration>,
 }
@@ -1367,7 +1369,7 @@ fn diagnostics(
         && !windows.is_empty()
         && stats
             .last_shot
-            .is_none_or(|t| now - t >= Duration::from_secs(2))
+            .is_none_or(|t| now - t >= cfg.0.screenshot_every.unwrap_or(Duration::from_secs(2)))
         && now - started >= Duration::from_secs(2)
     {
         stats.last_shot = Some(now);
