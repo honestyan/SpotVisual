@@ -1,0 +1,69 @@
+# SpotVisual configuration example.
+# Copy to ~/.config/spotvisual/config.toml (or $XDG_CONFIG_HOME/spotvisual/config.toml).
+# Never put passwords, tokens or other secrets in this file.
+
+[visualizer]
+fullscreen = true
+target_fps = 60          # informational: frames are vsync-paced (60 Hz displays)
+background_fps = 30      # update rate while unfocused
+mode = "lyrics"          # "lyrics", "milkdrop", "hybrid", "ambient" (milkdrop/hybrid need projectM, see README)
+quality = "balanced"     # "low", "balanced", "high", "auto"
+layout = "single"        # "single", "independent", or "shared-canvas"
+reduced_motion = false
+preset = "adaptive"      # "adaptive", "calm", "energetic"
+offset_ms = 0            # positive = lyrics shown EARLIER
+
+[projectm]               # used by mode = "milkdrop"/"hybrid" (build with --features projectm)
+enabled = false          # informational; the mode setting starts projectM
+background_fps = 30
+render_scale = 0.65
+max_internal_width = 1280
+max_internal_height = 720
+background_opacity = 0.85
+preset_dirs = []         # allowlisted directories of vetted, licensed .milk presets
+
+[audio]
+source = "local"         # only the local/demo player's own PCM is analyzed
+fft_size = 2048
+
+[prefetch]
+depth = 5
+max_concurrent_jobs = 2
+
+[cache]
+max_mb = 500
+missing_ttl_secs = 600   # how long "no lyrics" results are cached
+
+[spotify]
+# client_id = "..."      # public client ID; prefer the SPOTIFY_CLIENT_ID environment variable
+redirect_uri = "http://127.0.0.1:8888/callback"
+playback_poll_ms = 1500
+queue_poll_ms = 12000
+token_store = "keyring"  # or "file" (explicit opt-in: 0600 file in a 0700 directory)
+synchronized_visuals_authorized = false   # true enables LRCLIB synced lyrics; see README "Spotify policy" first
+offset_ms = 0            # Spotify only, added to visualizer.offset_ms; raise if lyrics lag the audio
+
+[ai]
+enabled = false          # optional AI planner is not implemented; procedural planner is used
+
+[shared_canvas]
+bezel_gap = 0.0          # virtual gap (logical px) between adjacent displays; 0 = continuous
+choreography = "adaptive"
+# Optional manual arrangement (logical px, +y down) when monitor positions are
+# unavailable or wrong (e.g. on GNOME Wayland). Example: external above laptop.
+# [[shared_canvas.displays]]
+# id = "external"
+# bounds = { x = 0.0, y = 0.0, w = 2560.0, h = 1080.0 }
+# [[shared_canvas.displays]]
+# id = "internal"
+# bounds = { x = 320.0, y = 1080.0, w = 1920.0, h = 1200.0 }
+
+# Per-window display profiles (independent and shared-canvas layouts).
+# [[displays]]
+# monitor = 0
+# offset_ms = 0
+# palette_shift = 0
+# reduced_motion = false
+# [[displays]]
+# monitor = 1
+# palette_shift = 1

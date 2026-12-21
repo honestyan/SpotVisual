@@ -1,0 +1,371 @@
+//! Home-screen backend: saved preferences, Spotify login, playlist chooser
+//! and session start/stop for the desktop app.
+
+use crate::config::{Config, Layout, Mode, paths};
+use crate::{Engine, ViewArgs, render_cfg, spotify_cfg, start_local, start_spotify, token_store};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use spotvisual_engine::demo::demo_tracks;
+use spotvisual_engine::local::load_playlist;
+use spotvisual_engine::spotify;
+use spotvisual_render::{
+    Backend, Choices, HomeStatus, LayoutMode, Session, Source, SpotifyStatus, StartRequest,
+    VisualChoice,
+};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// What the home screen remembers between launches. Not secret: the client ID
+/// of a PKCE app is public; tokens live in the keyring.
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[serde(default)]
+struct Prefs {
+    client_id: Option<String>,
+    playlist: Option<PathBuf>,
+    mode: Option<Mode>,
+    layout: Option<Layout>,
+    fullscreen: Option<bool>,
+    reduced_motion: Option<bool>,
+    /// Spotify-only lyric offset; overrides spotify.offset_ms in config.toml.
+    spotify_offset_ms: Option<i64>,
+}
+
+struct State {
+    cfg: Config,
+    config_path: PathBuf,
+    prefs: Prefs,
+    spotify: SpotifyStatus,
+    notice: Option<String>,
+    engine: Option<Engine>,
+}
+
+struct AppBackend {
+    state: Arc<Mutex<State>>,
+    prefs_path: PathBuf,
+    /// Runs the browser login; sessions have their own runtimes.
+    rt: tokio::runtime::Runtime,
+    projectm: bool,
+}
+
+pub fn run(mut cfg: Config, config_path: PathBuf) -> Result<()> {
+    let prefs_path = paths()?.app_state;
+    let prefs: Prefs = std::fs::read_to_string(&prefs_path)
+        .ok()
+        .and_then(|s| toml::from_str(&s).ok())
+        .unwrap_or_default();
+    // Env/config.toml win over the saved client ID.
+    if cfg.spotify.client_id.is_none() {
+        cfg.spotify.client_id = prefs.client_id.clone();
+    }
+    let spotify = initial_spotify_status(&cfg);
+    let base = render_cfg(
+        &cfg,
+        &ViewArgs {
+            mode: Some(Mode::Lyrics),
+            windowed: true,
+            ..Default::default()
+        },
+        "home",
+        None,
+    )
+    .0;
+    let backend = AppBackend {
+        state: Arc::new(Mutex::new(State {
+            cfg,
+            config_path,
+            prefs,
+            spotify,
+            notice: None,
+            engine: None,
+        })),
+        prefs_path,
+        rt: crate::runtime()?,
+        projectm: cfg!(feature = "projectm") && spotvisual_projectm::detect().library.is_some(),
+    };
+    let state = backend.state.clone();
+    spotvisual_render::run_home(base, Arc::new(backend));
+    // Window closed during a session: stop the engine too.
+    let engine = state.lock().ok().and_then(|mut s| s.engine.take());
+    if let Some(e) = engine {
+        e.stop();
+    }
+    Ok(())
+}
+
+fn initial_spotify_status(cfg: &Config) -> SpotifyStatus {
+    if cfg.spotify.client_id.is_none() {
+        return SpotifyStatus::NeedsClientId;
+    }
+    match token_store(cfg).map(|s| s.load()) {
+        Ok(Ok(Some(_))) => SpotifyStatus::Connected,
+        _ => SpotifyStatus::Disconnected,
+    }
+}
+
+/// Spotify client IDs are 32 hexadecimal characters.
+fn valid_client_id(id: &str) -> bool {
+    id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+impl AppBackend {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn save_prefs(&self, prefs: &Prefs) {
+        let write = || -> std::io::Result<()> {
+            if let Some(dir) = self.prefs_path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            let text = toml::to_string(prefs).map_err(std::io::Error::other)?;
+            std::fs::write(&self.prefs_path, text)
+        };
+        if let Err(e) = write() {
+            tracing::warn!("could not save preferences: {e}");
+        }
+    }
+}
+
+impl Backend for AppBackend {
+    fn status(&self) -> HomeStatus {
+        let s = self.lock();
+        let p = &s.prefs;
+        HomeStatus {
+            spotify: s.spotify.clone(),
+            playlist: p.playlist.clone(),
+            projectm_available: self.projectm,
+            redirect_uri: s.cfg.spotify.redirect_uri.clone(),
+            choices: Choices {
+                visual: match p.mode.unwrap_or(s.cfg.visualizer.mode) {
+                    Mode::Hybrid if self.projectm => VisualChoice::Hybrid,
+                    Mode::Milkdrop if self.projectm => VisualChoice::Milkdrop,
+                    _ => VisualChoice::Lyrics,
+                },
+                layout: match p.layout.unwrap_or(s.cfg.visualizer.layout) {
+                    Layout::Single => LayoutMode::Single,
+                    Layout::Independent => LayoutMode::Independent,
+                    Layout::SharedCanvas => LayoutMode::SharedCanvas,
+                },
+                fullscreen: p.fullscreen.unwrap_or(s.cfg.visualizer.fullscreen),
+                reduced_motion: p.reduced_motion.unwrap_or(s.cfg.visualizer.reduced_motion),
+                spotify_offset_ms: p.spotify_offset_ms.unwrap_or(s.cfg.spotify.offset_ms),
+            },
+            notice: s.notice.clone(),
+        }
+    }
+
+    fn save_client_id(&self, client_id: &str) -> Result<(), String> {
+        if !valid_client_id(client_id) {
+            return Err(
+                "That does not look like a Client ID (32 letters and digits from your Spotify app's settings)."
+                    .into(),
+            );
+        }
+        let prefs = {
+            let mut s = self.lock();
+            s.prefs.client_id = Some(client_id.to_string());
+            s.cfg.spotify.client_id = Some(client_id.to_string());
+            s.spotify = initial_spotify_status(&s.cfg);
+            s.prefs.clone()
+        };
+        self.save_prefs(&prefs);
+        Ok(())
+    }
+
+    fn forget_client_id(&self) {
+        let prefs = {
+            let mut s = self.lock();
+            s.prefs.client_id = None;
+            // An ID from SPOTIFY_CLIENT_ID or config.toml still applies.
+            s.cfg.spotify.client_id = crate::config::Config::load(&s.config_path)
+                .ok()
+                .and_then(|c| c.spotify.client_id);
+            if s.cfg.spotify.client_id.is_some() {
+                s.notice = Some(
+                    "The Client ID comes from SPOTIFY_CLIENT_ID or config.toml; change it there."
+                        .into(),
+                );
+            }
+            s.spotify = initial_spotify_status(&s.cfg);
+            s.prefs.clone()
+        };
+        self.save_prefs(&prefs);
+    }
+
+    fn connect_spotify(&self) {
+        let (sc, store) = {
+            let mut s = self.lock();
+            if s.spotify == SpotifyStatus::Connecting {
+                return;
+            }
+            let (Ok(sc), Ok(store)) = (spotify_cfg(&s.cfg), token_store(&s.cfg)) else {
+                s.spotify = SpotifyStatus::Error("Spotify is not set up".into());
+                return;
+            };
+            s.spotify = SpotifyStatus::Connecting;
+            (sc, store)
+        };
+        let state = self.state.clone();
+        self.rt.spawn(async move {
+            // The user logs in on Spotify's own page in their browser;
+            // SpotVisual only receives the authorization code on 127.0.0.1.
+            let r = spotify::authorize(
+                &sc,
+                store.as_ref(),
+                |url| spotvisual_render::open_url(url.as_str()),
+                Duration::from_secs(180),
+            )
+            .await;
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            s.spotify = match r {
+                Ok(()) => SpotifyStatus::Connected,
+                Err(e) => SpotifyStatus::Error(e.to_string()),
+            };
+        });
+    }
+
+    fn disconnect_spotify(&self) {
+        let mut s = self.lock();
+        if let Ok(store) = token_store(&s.cfg)
+            && let Err(e) = store.delete()
+        {
+            s.notice = Some(format!("Could not remove the stored login: {e}"));
+            return;
+        }
+        s.spotify = SpotifyStatus::Disconnected;
+    }
+
+    fn choose_playlist(&self) {
+        let state = self.state.clone();
+        let prefs_path = self.prefs_path.clone();
+        std::thread::spawn(move || {
+            let out = std::process::Command::new("zenity")
+                .args([
+                    "--file-selection",
+                    "--title=Choose a SpotVisual playlist",
+                    "--file-filter=Playlist (JSON) | *.json",
+                ])
+                .output();
+            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
+            match out {
+                Ok(o) if o.status.success() => {
+                    let path = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
+                    match load_playlist(&path) {
+                        Ok(t) => {
+                            s.notice = Some(format!("{} tracks ready.", t.len()));
+                            s.prefs.playlist = Some(path);
+                            let prefs = toml::to_string(&s.prefs).unwrap_or_default();
+                            let _ = std::fs::write(&prefs_path, prefs);
+                        }
+                        Err(e) => s.notice = Some(format!("Not a valid playlist: {e:#}")),
+                    }
+                }
+                Ok(_) => {} // cancelled
+                Err(e) => s.notice = Some(format!("No file chooser available (zenity): {e}")),
+            }
+        });
+    }
+
+    fn start(&self, request: &StartRequest) -> Result<Session, String> {
+        let mut s = self.lock();
+        s.notice = None;
+        if let Some(old) = s.engine.take() {
+            old.stop();
+        }
+        let c = request.choices;
+        let view = ViewArgs {
+            mode: Some(match c.visual {
+                VisualChoice::Lyrics => Mode::Lyrics,
+                VisualChoice::Hybrid => Mode::Hybrid,
+                VisualChoice::Milkdrop => Mode::Milkdrop,
+            }),
+            layout: Some(match c.layout {
+                LayoutMode::Single => Layout::Single,
+                LayoutMode::Independent => Layout::Independent,
+                LayoutMode::SharedCanvas => Layout::SharedCanvas,
+            }),
+            windowed: !c.fullscreen,
+            reduced_motion: c.reduced_motion,
+            ..Default::default()
+        };
+        let started = match request.source {
+            Source::Demo => {
+                start_local(&s.cfg, &view, demo_tracks(Duration::from_secs(36)), "demo")
+            }
+            Source::Playlist => match &s.prefs.playlist {
+                Some(p) => load_playlist(p)
+                    .map_err(anyhow::Error::from)
+                    .and_then(|t| start_local(&s.cfg, &view, t, "local")),
+                None => Err(anyhow::anyhow!("Choose a playlist first.")),
+            },
+            Source::Spotify => {
+                let mut cfg = s.cfg.clone();
+                cfg.spotify.offset_ms = c.spotify_offset_ms;
+                start_spotify(&cfg, &view)
+            }
+        };
+        let (config, link, engine) = started.map_err(|e| format!("{e:#}"))?;
+        s.engine = Some(engine);
+        Ok(Session { config, link })
+    }
+
+    fn stop(&self) {
+        let engine = self.lock().engine.take();
+        if let Some(e) = engine {
+            e.stop();
+        }
+    }
+
+    fn save_choices(&self, c: &Choices) {
+        let prefs = {
+            let mut s = self.lock();
+            s.prefs.mode = Some(match c.visual {
+                VisualChoice::Lyrics => Mode::Lyrics,
+                VisualChoice::Hybrid => Mode::Hybrid,
+                VisualChoice::Milkdrop => Mode::Milkdrop,
+            });
+            s.prefs.layout = Some(match c.layout {
+                LayoutMode::Single => Layout::Single,
+                LayoutMode::Independent => Layout::Independent,
+                LayoutMode::SharedCanvas => Layout::SharedCanvas,
+            });
+            s.prefs.fullscreen = Some(c.fullscreen);
+            s.prefs.reduced_motion = Some(c.reduced_motion);
+            s.prefs.spotify_offset_ms = Some(c.spotify_offset_ms);
+            s.prefs.clone()
+        };
+        self.save_prefs(&prefs);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_id_shape() {
+        assert!(valid_client_id("0123456789abcdef0123456789ABCDEF"));
+        assert!(!valid_client_id(""));
+        assert!(!valid_client_id("0123456789abcdef0123456789abcde")); // 31
+        assert!(!valid_client_id("0123456789abcdef0123456789abcdeg"));
+    }
+
+    #[test]
+    fn prefs_round_trip() {
+        let p = Prefs {
+            client_id: Some("0123456789abcdef0123456789abcdef".into()),
+            playlist: Some("/music/list.json".into()),
+            mode: Some(Mode::Hybrid),
+            layout: Some(Layout::SharedCanvas),
+            fullscreen: Some(true),
+            reduced_motion: Some(false),
+            spotify_offset_ms: Some(-120),
+        };
+        let back: Prefs = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
+        assert_eq!(back.mode, Some(Mode::Hybrid));
+        assert_eq!(back.layout, Some(Layout::SharedCanvas));
+        assert_eq!(back.playlist, p.playlist);
+        assert_eq!(back.spotify_offset_ms, Some(-120));
+    }
+}
