@@ -1,0 +1,34 @@
+[package]
+name = "spotvisual-app"
+description = "SpotVisual CLI: config, service wiring, doctor, auth, cache and demo"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+default-run = "spotvisual"
+
+[[bin]]
+name = "spotvisual"
+path = "src/main.rs"
+
+[features]
+projectm = ["spotvisual-projectm/projectm"]
+
+[dependencies]
+spotvisual-core.workspace = true
+spotvisual-engine.workspace = true
+spotvisual-render.workspace = true
+spotvisual-projectm.workspace = true
+serde.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+clap = { version = "4.6", features = ["derive", "env"] }
+directories = "6"
+toml = "1"
+
+[dev-dependencies]
+tempfile = "3"
