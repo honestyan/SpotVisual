@@ -47,6 +47,28 @@ sudo apt install vulkan-tools mesa-utils
 
 SpotVisual never installs packages or changes system settings for you.
 
+## Install
+
+Linux x86_64, one line (installs to `~/.local/bin` and adds an app-menu entry; no `sudo`, no system packages):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/honestyan/SpotVisual/main/install.sh | sh
+```
+
+The installer downloads the latest [release](https://github.com/honestyan/SpotVisual/releases), checks its SHA-256 and installs it. `SPOTVISUAL_VERSION=v0.1.0` pins a version and `PREFIX=...` changes the location. To remove it: `curl -fsSL https://raw.githubusercontent.com/honestyan/SpotVisual/main/install.sh | sh -s -- --uninstall`. You can also read [`install.sh`](install.sh) first, or download the archive from the releases page yourself.
+
+The release build runs on desktops that already have Wayland or X11, ALSA/PipeWire and a Vulkan or OpenGL driver; run `spotvisual doctor` to check. MilkDrop modes also need libprojectM 4 (see [projectM](#projectm-milkdrophybrid)). On other architectures, build from source (below).
+
+### Build from source
+
+Install the packages under [Requirements](#requirements-ubuntu-2404), then:
+
+```bash
+git clone https://github.com/honestyan/SpotVisual && cd SpotVisual
+cargo build --release -p spotvisual-app --features projectm --bin spotvisual
+install -m 0755 target/release/spotvisual ~/.local/bin/
+```
+
 ## Desktop app
 
 Run `spotvisual` with no arguments (or use the SpotVisual entry in the app menu) to open the home screen:
@@ -57,13 +79,7 @@ Run `spotvisual` with no arguments (or use the SpotVisual entry in the app menu)
 
 Esc returns from the visualizer to the home screen. The Client ID, playlist and display choices are saved in `~/.config/spotvisual/app-state.toml`. A Client ID set by `SPOTIFY_CLIENT_ID` or `config.toml` takes precedence.
 
-To install the menu entry yourself:
-
-```bash
-cargo build --release --features projectm --bin spotvisual
-install -m 0755 target/release/spotvisual ~/.local/bin/
-# then create ~/.local/share/applications/spotvisual.desktop with Exec=/home/<you>/.local/bin/spotvisual
-```
+The [installer](#install) adds the app-menu entry. After a source build, create `~/.local/share/applications/spotvisual.desktop` yourself with `Exec=` pointing at the binary.
 
 ## Quick start
 
