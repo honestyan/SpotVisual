@@ -127,6 +127,15 @@ Keep each commit focused on one change, and make sure it builds.
 5. A maintainer reviews it. Please respond to feedback by pushing new commits;
    the branch is squashed or rebased on merge as appropriate.
 
+## Releases (maintainers)
+
+1. Bump `version` in the root `Cargo.toml`, run `cargo check` to refresh
+   `Cargo.lock`, and commit as `chore(release): vX.Y.Z`.
+2. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z`.
+3. The Release workflow tests, builds the Linux x86_64 archive with its
+   SHA-256 file and publishes the GitHub release. `install.sh` always
+   installs the latest release.
+
 ## License
 
 SpotVisual is dual-licensed under [MIT](LICENSE-MIT) or
