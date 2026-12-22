@@ -2,10 +2,12 @@
 //!
 //! * Authorization Code + PKCE (S256), loopback-only listener on 127.0.0.1,
 //!   cryptographically random verifier/state, state validation, timeout.
-//! * Scope: `user-read-playback-state` only. No playback control.
+//! * Scopes: `user-read-playback-state`, plus `user-modify-playback-state`
+//!   used only for the user's own play/pause/next/previous keys.
 //! * Refresh token in the system keyring, or (explicit opt-in) a 0600 file.
 //!   Tokens, verifier and callback code are never logged.
-//! * Only GET /v1/me/player and GET /v1/me/player/queue.
+//! * GET /v1/me/player and /v1/me/player/queue; PUT pause/play and POST
+//!   next/previous on key presses.
 //!
 //! Synchronizing Spotify playback with lyrics/visuals is gated separately by
 //! the app (see README "Spotify policy"); login alone does not enable it.
