@@ -101,7 +101,7 @@ fn song_name(t: &spotvisual_core::Track) -> String {
 }
 
 /// Place the next song and the QR code in the lower corners of each display.
-#[allow(clippy::type_complexity)]
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(crate) fn party_corners(
     pb: Res<Playback>,
     settings: Res<Settings>,
