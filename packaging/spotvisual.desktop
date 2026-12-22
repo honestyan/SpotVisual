@@ -7,3 +7,4 @@ Icon=spotvisual
 Terminal=false
 Categories=AudioVideo;Audio;Player;
 StartupNotify=true
+StartupWMClass=spotvisual
