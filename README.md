@@ -21,7 +21,7 @@ SpotVisual is a native Rust desktop app for Linux. It shows song lyrics as full-
 | Area | State |
 |---|---|
 | Offline demo (3 original songs + 1 instrumental, synthesized audio) | ✅ works, no network or credentials |
-| Styles (adaptive, calm, club, karaoke, book-page match cut) and colour themes (vivid, dark, mono) | ✅ unit-tested; karaoke and match cut checked in the demo |
+| Styles (adaptive, calm, club, karaoke, magazine match cut) and colour themes (vivid, dark, mono) | ✅ unit-tested; karaoke and match cut checked in the demo |
 | Kinetic typography: 8 MVP effects + 5 cross-screen effects, title/ambient | ✅ deterministic, unit-tested |
 | Playback clock (pause/seek/drift/stale/offset) | ✅ unit-tested |
 | LRC (standard + enhanced), word-level JSON, estimated word timing | ✅ unit-tested |
@@ -133,7 +133,7 @@ Pick a **Style** and **Colours** on the home screen, or set `visualizer.preset` 
 
 * `adaptive` (default) mixes effects by line density, repetition and emphasis. `calm` keeps to slow editorial effects. `energetic` ("Club" on the home screen) favours punchy ones.
 * `karaoke`: one steady line at a time. The sung word is highlighted, a rule follows the singing and the next line is previewed below. The palette stays the same for the whole song.
-* `match_cut`: a book-page text match cut. The screen is a page of the song's own lines with the sung word highlighted in the centre; every word cuts to a new page with the next word in the same spot. The background never flashes.
+* `match_cut`: a text match cut in the style of a printed magazine. A paragraph of the song's own lines, in a serif face, has the sung word under a highlighter in the centre. The title and artist run up the side as a vertical headline, with small print around them, and the print blurs toward the edges. Every word cuts to a new layout, with its own slight tilt and zoom, that has the next word in the same spot. In `shared-canvas` the other monitors show the headline and more of the text. The paper never flashes, and reduced motion removes the tilt and zoom. Themes change the paper: `vivid` is white stock with a yellow marker, `dark` is a night page, `mono` marks words in black.
 * Themes: `vivid` (saturated posters), `dark` (light and neon text on dark), `mono` (black, white, grey).
 
 The background leans slightly toward the accent colour on each beat: audio onsets for local files, sung words for Spotify (SpotVisual has no Spotify audio). It is off in reduced motion and in karaoke and match cut.
@@ -198,11 +198,11 @@ Cache identity: `track key + lyrics source revision + schema version + planner v
 
 ## Motion design
 
-Original effects: punch zoom, word focus, editorial highlight (three-colour spans), grapheme-safe letter focus, repetition wall (bounded tiles), geometry tunnel, motion trails (computed from time, so seeking is deterministic), gradient/invert, karaoke and book-page match cut. Cross-screen effects: drop, rise, slide, seam span, bounce. Title and ambient scenes cover intros, gaps and tracks with no lyrics.
+Original effects: punch zoom, word focus, editorial highlight (three-colour spans), grapheme-safe letter focus, repetition wall (bounded tiles), geometry tunnel, motion trails (computed from time, so seeking is deterministic), gradient/invert, karaoke and magazine match cut. Cross-screen effects: drop, rise, slide, seam span, bounce. Title and ambient scenes cover intros, gaps and tracks with no lyrics.
 
 The planner avoids repeating either of the last two effects. It picks effects from line density, repetition, emphasis and duration. Background colour changes at most once every 700 ms and always cross-fades, so the screen never strobes. Palettes keep ≥ 4.5:1 contrast. Reduced motion turns off scale punches, trails, scrolling and travel. Audio features (RMS/onset from the local player's own PCM) only add a small, clamped scale accent and the background pulse described under Styles. SpotVisual makes no beat-sync claims.
 
-The bundled font is Inter Display Black (SIL OFL 1.1, see `assets/fonts/OFL.txt`). It is embedded in the binary.
+The bundled fonts are Inter (SIL OFL 1.1, `assets/fonts/OFL.txt`) and, for the match-cut pages, Playfair Display (SIL OFL 1.1, `assets/fonts/OFL-PlayfairDisplay.txt`). They are embedded in the binary.
 
 ## Multi-monitor and the shared canvas
 
@@ -286,7 +286,7 @@ libprojectM is LGPL. It is linked dynamically; include its notices if you distri
 
 ## Performance
 
-Targets for a Ryzen 7 250 / Radeon 780M at 60 Hz: 60 FPS lyrics, cached handoff within 100 ms of a track change, planning under 100 ms. The Tab overlay shows frame p50/p95. `spotvisual bench` measures planning. The text is rasterized at native resolution and pools are bounded (48 text and 48 rect entities per pool, ≤ 12 timelines kept in the renderer, 32 in scheduler memory, 16k-sample audio ring). Use `vulkaninfo --summary` (it should show RADV, not llvmpipe), `free -h`, `vmstat 1`, `wpctl status` and optionally `amdgpu_top`.
+Targets for a Ryzen 7 250 / Radeon 780M at 60 Hz: 60 FPS lyrics, cached handoff within 100 ms of a track change, planning under 100 ms. The Tab overlay shows frame p50/p95. `spotvisual bench` measures planning. The text is rasterized at native resolution and pools are bounded (64 text and 48 rect entities per pool, ≤ 12 timelines kept in the renderer, 32 in scheduler memory, 16k-sample audio ring). Use `vulkaninfo --summary` (it should show RADV, not llvmpipe), `free -h`, `vmstat 1`, `wpctl status` and optionally `amdgpu_top`.
 
 Measured on 2026-12-21 (Radeon 780M, RADV/Vulkan, GNOME Wayland, release build, `--windowed --mute`, 20 s runs with `SPOTVISUAL_EXIT_AFTER_SECS=20`). Peak RSS comes from `/usr/bin/time -f %M`:
 
@@ -331,7 +331,7 @@ Diagnostics for screenshots and recordings: `SPOTVISUAL_SCREENSHOT_DIR=<dir>` sa
 
 ## Licenses
 
-Code: MIT ([LICENSE-MIT](LICENSE-MIT)) OR Apache-2.0 ([LICENSE-APACHE](LICENSE-APACHE)), at your option. Font: SIL OFL 1.1 (`assets/fonts/OFL.txt`). Every lyric fixture and the demo audio are original works made for this project.
+Code: MIT ([LICENSE-MIT](LICENSE-MIT)) OR Apache-2.0 ([LICENSE-APACHE](LICENSE-APACHE)), at your option. Fonts: SIL OFL 1.1 (`assets/fonts/OFL.txt`, `assets/fonts/OFL-PlayfairDisplay.txt`). Every lyric fixture and the demo audio are original works made for this project.
 
 ## Contributing
 
