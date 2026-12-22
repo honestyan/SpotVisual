@@ -45,6 +45,70 @@ impl GlobalRect {
     }
 }
 
+/// Position for `r` near where it is: edges within `snap` line up with the
+/// `others`, and overlaps are pushed out by the shortest way.
+pub fn place(mut r: GlobalRect, others: &[GlobalRect], snap: f32) -> GlobalRect {
+    let nearest = |at: f32, targets: Vec<f32>| {
+        targets
+            .into_iter()
+            .filter(|t| (t - at).abs() <= snap)
+            .min_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()))
+            .unwrap_or(at)
+    };
+    let columns = |o: &GlobalRect| {
+        let centre = o.center().0 - r.w / 2.0;
+        [o.right(), o.x - r.w, o.x, o.right() - r.w, centre]
+    };
+    let rows = |o: &GlobalRect| {
+        let centre = o.center().1 - r.h / 2.0;
+        [o.bottom(), o.y - r.h, o.y, o.bottom() - r.h, centre]
+    };
+    let (x, y) = (
+        nearest(r.x, others.iter().flat_map(columns).collect()),
+        nearest(r.y, others.iter().flat_map(rows).collect()),
+    );
+    (r.x, r.y) = (x, y);
+    // Pushing out of one display can push into another: then try the spots
+    // around every display and take the closest free one.
+    let free = |c: &GlobalRect| others.iter().all(|o| !c.overlaps(o));
+    if free(&r) {
+        return r;
+    }
+    others
+        .iter()
+        .flat_map(|o| {
+            [
+                (o.right(), r.y),
+                (o.x - r.w, r.y),
+                (r.x, o.bottom()),
+                (r.x, o.y - r.h),
+                (o.right(), o.y),
+                (o.x, o.bottom()),
+            ]
+        })
+        .map(|(x, y)| GlobalRect { x, y, ..r })
+        .filter(free)
+        .min_by(|a, b| {
+            let d = |c: &GlobalRect| (c.x - r.x).powi(2) + (c.y - r.y).powi(2);
+            d(a).total_cmp(&d(b))
+        })
+        .unwrap_or_else(|| GlobalRect {
+            x: others.iter().map(GlobalRect::right).fold(r.x, f32::max),
+            ..r
+        })
+}
+
+/// Move displays that overlap apart, first come first served. Compositors
+/// that mix scale factors can report positions that do not fit together.
+pub fn separate(rects: &[GlobalRect]) -> Vec<GlobalRect> {
+    let mut out: Vec<GlobalRect> = Vec::with_capacity(rects.len());
+    for r in rects {
+        let r = place(*r, &out, 0.0);
+        out.push(r);
+    }
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Rotation {
@@ -65,6 +129,18 @@ pub struct DisplaySpec {
     pub scale: f32,
     #[serde(default)]
     pub rotation: Rotation,
+}
+
+/// A monitor as the user arranged it. Position in canvas (logical) pixels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ScreenSetup {
+    /// Monitor name from the windowing system, e.g. "DP-1".
+    pub name: String,
+    pub on: bool,
+    pub x: f32,
+    pub y: f32,
+    /// Physical pixels per canvas pixel: larger draws everything larger.
+    pub scale: f32,
 }
 
 fn one() -> f32 {
@@ -369,6 +445,31 @@ mod tests {
             scale: 1.0,
             rotation: Rotation::Normal,
         }
+    }
+
+    #[test]
+    fn placing_snaps_and_never_overlaps() {
+        let rect = |x, y, w, h| GlobalRect { x, y, w, h };
+        let big = rect(0.0, 0.0, 2560.0, 1080.0);
+        let small = |x, y| rect(x, y, 1920.0, 1200.0);
+        let at = |x, y| {
+            let r = place(small(x, y), &[big], 40.0);
+            assert!(!r.overlaps(&big), "{r:?}");
+            (r.x, r.y)
+        };
+        assert_eq!(at(300.0, 1_095.0), (320.0, 1_080.0), "centred below");
+        assert_eq!(at(2_590.0, 10.0), (2_560.0, 0.0), "right, tops in line");
+        assert_eq!(at(5_000.0, 700.0), (5_000.0, 700.0), "far away: as dropped");
+        assert_eq!(at(300.0, 900.0).1, 1_080.0, "pushed out");
+        let third = place(small(2_000.0, 600.0), &[big, small(320.0, 1_080.0)], 40.0);
+        assert!(!third.overlaps(&big) && !third.overlaps(&small(320.0, 1_080.0)));
+        // Mixed scale factors: 4K at 200% reported over its neighbour.
+        let fixed = separate(&[big, small(1_280.0, 0.0), rect(100.0, 100.0, 800.0, 600.0)]);
+        for (i, a) in fixed.iter().enumerate() {
+            assert!(fixed[..i].iter().all(|b| !a.overlaps(b)), "{fixed:?}");
+        }
+        let fine = [big, small(320.0, 1_080.0)];
+        assert_eq!(separate(&fine), fine);
     }
 
     #[test]
