@@ -34,11 +34,40 @@ pub enum Preset {
     Calm,
     /// Favors punchy effects.
     Energetic,
+    /// Sing-along: one steady line at a time, sung word highlighted.
+    Karaoke,
+    /// Match cut: every word cuts to the next in the same spot and size.
+    MatchCut,
+}
+
+/// Colour family the planner picks scene palettes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Theme {
+    /// Saturated poster colours.
+    #[default]
+    Vivid,
+    /// Light and neon text on dark backgrounds.
+    Dark,
+    /// Black, white and grey.
+    Mono,
+}
+
+impl Theme {
+    pub fn palettes(self) -> &'static [Palette] {
+        match self {
+            Theme::Vivid => &PALETTES,
+            Theme::Dark => &DARK_PALETTES,
+            Theme::Mono => &MONO_PALETTES,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct PlannerConfig {
     pub preset: Preset,
+    #[serde(default)]
+    pub theme: Theme,
 }
 
 impl PlannerConfig {
@@ -47,6 +76,7 @@ impl PlannerConfig {
         fingerprint(&[
             PLANNER_VERSION.as_bytes(),
             format!("{:?}", self.preset).as_bytes(),
+            format!("{:?}", self.theme).as_bytes(),
         ])
     }
 }
@@ -69,15 +99,16 @@ pub trait TimelinePlanner: Send + Sync {
     ) -> Result<Timeline, PlannerError>;
 }
 
+const fn p(f: u32, b: u32, a: u32) -> Palette {
+    Palette {
+        foreground: Rgb::hex(f),
+        background: Rgb::hex(b),
+        accent: Rgb::hex(a),
+    }
+}
+
 /// Original high-contrast palettes (foreground, background, accent).
 pub const PALETTES: [Palette; 10] = {
-    const fn p(f: u32, b: u32, a: u32) -> Palette {
-        Palette {
-            foreground: Rgb::hex(f),
-            background: Rgb::hex(b),
-            accent: Rgb::hex(a),
-        }
-    }
     [
         p(0x1721EC, 0xE5FA25, 0x0A0A0A), // cobalt on acid yellow
         p(0xF4F1EA, 0x111111, 0xFF4D2E), // paper on ink, vermilion
@@ -91,6 +122,21 @@ pub const PALETTES: [Palette; 10] = {
         p(0xFFFFFF, 0x000000, 0x00E1FF), // white on black, cyan
     ]
 };
+
+pub const DARK_PALETTES: [Palette; 6] = [
+    p(0xF4F1EA, 0x111111, 0xFF4D2E), // paper on ink, vermilion
+    p(0xFFFFFF, 0x000000, 0x00E1FF), // white on black, cyan
+    p(0xE8E6FF, 0x14112B, 0xFF5FA2), // lilac on midnight, pink
+    p(0x3DFFB8, 0x0B1418, 0xFFE14D), // mint on deep teal, yellow
+    p(0xFFE14D, 0x161616, 0x5B9BFF), // yellow on charcoal, blue
+    p(0xEDEDED, 0x0E3B2E, 0xB6FF3B), // fog on forest, lime
+];
+
+pub const MONO_PALETTES: [Palette; 3] = [
+    p(0xF2F2F2, 0x0A0A0A, 0x8C8C8C), // white on black
+    p(0x0A0A0A, 0xF2F2F2, 0x6E6E6E), // black on white
+    p(0xEDE8DD, 0x1C1B19, 0xB5AE9F), // paper on warm black
+];
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProceduralPlanner;
@@ -199,6 +245,11 @@ fn candidates(
     preset: Preset,
 ) -> Vec<(Effect, u32)> {
     use Effect::*;
+    match preset {
+        Preset::Karaoke => return vec![(Karaoke, 1)],
+        Preset::MatchCut => return vec![(MatchCut, 1)],
+        _ => {}
+    }
     if preset == Preset::Calm {
         return vec![(EditorialHighlight, 5), (WordFocus, 4), (GeometryTunnel, 2)];
     }
@@ -340,12 +391,13 @@ impl TimelinePlanner for ProceduralPlanner {
         let lines = lyrics
             .map(|l| normalize_lines(l, duration))
             .unwrap_or_default();
-        let mut palette_idx = rng.below(PALETTES.len());
+        let palettes = config.theme.palettes();
+        let mut palette_idx = rng.below(palettes.len());
         let mut scenes: Vec<Scene> = Vec::new();
         let preset_scale = match config.preset {
-            Preset::Calm => 0.45,
+            Preset::Calm | Preset::Karaoke => 0.45,
             Preset::Adaptive => 0.8,
-            Preset::Energetic => 1.0,
+            Preset::Energetic | Preset::MatchCut => 1.0,
         };
         let push = |scenes: &mut Vec<Scene>, s: Scene| {
             if scenes.len() < MAX_SCENES && s.end_ms > s.start_ms {
@@ -382,7 +434,7 @@ impl TimelinePlanner for ProceduralPlanner {
                 first_word: 0,
                 end_word: 0,
                 effect: Effect::Title,
-                palette: PALETTES[palette_idx],
+                palette: palettes[palette_idx],
                 intensity: 0.5 * preset_scale,
                 transition_ms: 400,
                 variant: rng.below(4) as u32,
@@ -423,10 +475,12 @@ impl TimelinePlanner for ProceduralPlanner {
             if recent.len() > 2 {
                 recent.remove(0);
             }
-            if c.start_ms.saturating_sub(last_bg_change) >= MIN_BACKGROUND_HOLD_MS
+            // Karaoke keeps one palette for the whole song: a steady screen to read.
+            if config.preset != Preset::Karaoke
+                && c.start_ms.saturating_sub(last_bg_change) >= MIN_BACKGROUND_HOLD_MS
                 && dur >= MIN_BACKGROUND_HOLD_MS
             {
-                palette_idx = (palette_idx + 1 + rng.below(PALETTES.len() - 1)) % PALETTES.len();
+                palette_idx = (palette_idx + 1 + rng.below(palettes.len() - 1)) % palettes.len();
                 last_bg_change = c.start_ms;
             }
             let intensity = ((0.55 + 0.45 * rng.unit() + if emphasis { 0.15 } else { 0.0 })
@@ -441,7 +495,7 @@ impl TimelinePlanner for ProceduralPlanner {
                     first_word: c.first as u32,
                     end_word: c.end as u32,
                     effect,
-                    palette: PALETTES[palette_idx],
+                    palette: palettes[palette_idx],
                     intensity,
                     transition_ms: (dur / 4).clamp(120, 400) as u32,
                     variant: rng.below(8) as u32,
@@ -453,7 +507,7 @@ impl TimelinePlanner for ProceduralPlanner {
                     ambient(
                         end_ms,
                         next_start,
-                        PALETTES[palette_idx],
+                        palettes[palette_idx],
                         rng.below(4) as u32,
                     ),
                 );
@@ -465,7 +519,7 @@ impl TimelinePlanner for ProceduralPlanner {
                 ambient(
                     title_end,
                     duration,
-                    PALETTES[(palette_idx + 3) % PALETTES.len()],
+                    palettes[(palette_idx + 3) % palettes.len()],
                     0,
                 ),
             );
@@ -572,6 +626,7 @@ mod tests {
                 Some(&lyrics),
                 &PlannerConfig {
                     preset: Preset::Calm,
+                    ..Default::default()
                 },
             )
             .unwrap();
@@ -642,9 +697,34 @@ mod tests {
 
     #[test]
     fn palettes_are_legible() {
-        for p in PALETTES {
-            assert!(p.foreground.contrast(p.background) >= 4.5, "{p:?}");
+        for theme in [Theme::Vivid, Theme::Dark, Theme::Mono] {
+            for p in theme.palettes() {
+                assert!(p.foreground.contrast(p.background) >= 4.5, "{p:?}");
+                // Accent text must stay readable (the vivid set predates this
+                // rule and uses some accents for decoration only).
+                if theme != Theme::Vivid {
+                    assert!(p.accent.contrast(p.background) >= 3.0, "{p:?}");
+                }
+            }
         }
+    }
+
+    #[test]
+    fn karaoke_uses_one_effect_and_one_palette() {
+        let (lyrics, _) = parse_lrc(LRC, Some(30_000)).unwrap();
+        let cfg = PlannerConfig {
+            preset: Preset::Karaoke,
+            theme: Theme::Dark,
+        };
+        let t = ProceduralPlanner
+            .plan(&track(Some(30_000)), Some(&lyrics), &cfg)
+            .unwrap();
+        let lyric: Vec<_> = t.scenes.iter().filter(|s| s.line.is_some()).collect();
+        assert!(!lyric.is_empty());
+        assert!(lyric.iter().all(|s| s.effect == Effect::Karaoke));
+        assert!(t.scenes.iter().all(|s| s.palette == t.scenes[0].palette));
+        assert!(DARK_PALETTES.contains(&t.scenes[0].palette));
+        assert_ne!(cfg.hash(), PlannerConfig::default().hash());
     }
 
     #[test]

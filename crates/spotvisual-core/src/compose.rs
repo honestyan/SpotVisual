@@ -264,7 +264,7 @@ impl<'a> Ctx<'a> {
         } else {
             1.0 + (peak - 1.0) * (-(t - 70.0) / 180.0).exp()
         };
-        s * (1.0 + 0.05 * self.opts.audio.onset)
+        s * (1.0 + 0.12 * self.opts.audio.onset)
     }
     fn alternating(&self, a: f32) -> Rgba {
         if self.word.is_multiple_of(2) {
@@ -389,6 +389,100 @@ fn editorial(c: &mut Ctx) {
         w: rule_w,
         h: (size * 0.06).max(2.0),
         color: col,
+    });
+}
+
+/// Sing-along line: words already sung, the sung word in the accent and the
+/// rest dimmed, a progress rule under the chunk and the next lyric below.
+fn karaoke(c: &mut Ctx) {
+    let vp = c.vp;
+    let line = c.scene.line.unwrap_or(0) as usize;
+    let (chunk, base) = chunk_text(c.tl, c.scene);
+    let (a, b) = word_byte_range(c.tl, line, c.word);
+    let (a, b) = (a - base, b - base);
+    let size = fit_size(chunk, vp.width * 0.9, vp.height * 0.13);
+    let y = size * 0.45;
+    let item = TextItem {
+        spans: [
+            Span {
+                text: &chunk[..a],
+                color: c.fg(0.9),
+            },
+            Span {
+                text: &chunk[a..b],
+                color: c.accent(1.0),
+            },
+            Span {
+                text: &chunk[b..],
+                color: c.fg(0.35),
+            },
+        ],
+        x: 0.0,
+        y,
+        size_px: size,
+        scale: 1.0,
+        rotation: 0.0,
+        layer: 2,
+    };
+    c.text(item);
+    // Progress through the chunk by time, so the rule moves with the singing.
+    let words = &c.tl.lines[line].words;
+    let (from, to) = (
+        words[c.scene.first_word as usize].start_ms,
+        words[c.scene.end_word as usize - 1].end_ms,
+    );
+    let p = clamp01(c.pos.saturating_sub(from) as f32 / to.saturating_sub(from).max(1) as f32);
+    let full = vp.width * 0.9;
+    let col = c.accent(0.9);
+    c.rect(RectItem {
+        x: -full / 2.0 + full * p / 2.0,
+        y: y - size * 0.75,
+        w: full * p,
+        h: (size * 0.05).max(2.0),
+        color: col,
+    });
+    let next = c
+        .out
+        .scene
+        .and_then(|si| c.tl.scenes[si + 1..].iter().find(|s| s.line.is_some()));
+    if let Some(n) = next {
+        let (text, _) = chunk_text(c.tl, n);
+        let small = fit_size(text, vp.width * 0.8, size * 0.55);
+        let item = TextItem::single(text, c.fg(0.4), 0.0, y - size * 1.5 - small * 0.5, small);
+        c.text(item);
+    }
+}
+
+/// Match cut: each word replaces the last in the same spot, at one size for
+/// the whole chunk (fitted to its longest word), with no easing. A frame and
+/// rule stay fixed so the cut reads as a match. Colours alternate per word;
+/// the background does not (no flashing).
+fn match_cut(c: &mut Ctx) {
+    let vp = c.vp;
+    let line = c.scene.line.unwrap_or(0) as usize;
+    let words = &c.tl.lines[line].words[c.scene.first_word as usize..c.scene.end_word as usize];
+    let longest = words
+        .iter()
+        .map(|w| w.text.as_str())
+        .max_by_key(|t| t.graphemes(true).count())
+        .unwrap_or("");
+    let size = fit_size(longest, vp.width * 0.7, vp.height * 0.3);
+    let w = c.active();
+    c.text(TextItem::single(w, c.alternating(1.0), 0.0, 0.0, size));
+    let col = c.fg(0.85);
+    let thick = (size * 0.035).max(2.0);
+    c.outline(vp.width * 0.82, size * 1.5, thick, col);
+    // Word counter: how far through the chunk we are.
+    let n = words.len().max(1) as f32;
+    let k = (c.word - c.scene.first_word as usize + 1) as f32;
+    let full = vp.width * 0.82;
+    let acc = c.accent(1.0);
+    c.rect(RectItem {
+        x: -full / 2.0 + full * k / n / 2.0,
+        y: -size * 0.75 - thick * 3.0,
+        w: full * k / n,
+        h: thick * 2.0,
+        color: acc,
     });
 }
 
@@ -898,6 +992,19 @@ fn compose_inner<'a>(
         }
         None => (0, 0.0, 1.0),
     };
+    // Beat pulse: the background leans toward the accent on audio onsets
+    // (local playback) or on each sung word (no audio, e.g. Spotify). Small
+    // amplitude, far from a flash, and off in reduced motion.
+    let background = if opts.reduced_motion || scene.line.is_none() {
+        background
+    } else {
+        let word_pulse = (-word_t / 160.0).exp();
+        let beat = opts.audio.onset.max(word_pulse).clamp(0.0, 1.0);
+        background.lerp(
+            Rgba::from_rgb(pal.accent, 1.0),
+            0.07 * beat * scene.intensity,
+        )
+    };
     let mut c = Ctx {
         tl,
         scene,
@@ -936,6 +1043,8 @@ fn compose_inner<'a>(
         | Effect::CrossScreenSlide
         | Effect::CrossScreenBounce => cross_travel(&mut c),
         Effect::SeamSpan => seam_span(&mut c),
+        Effect::Karaoke => karaoke(&mut c),
+        Effect::MatchCut => match_cut(&mut c),
     }
     c.out.texts.sort_by_key(|t| t.layer);
     c.out
@@ -1055,6 +1164,60 @@ mod tests {
             assert!(line.text.contains(&joined));
             assert_eq!(main.spans[1].text, line.words[f.word.unwrap()].text);
         }
+    }
+
+    #[test]
+    fn karaoke_highlights_sung_word_and_previews_next_line() {
+        let tl = with_effect(timeline(), Effect::Karaoke);
+        let f = compose(&tl, 2500, VPS[1], ComposeOptions::default());
+        let main = &f
+            .texts
+            .iter()
+            .find(|t| !t.spans[1].text.is_empty())
+            .unwrap();
+        let line = &tl.lines[f.line.unwrap()];
+        assert_eq!(main.spans[1].text, line.words[f.word.unwrap()].text);
+        let joined: String = main.spans.iter().map(|s| s.text).collect();
+        assert_eq!(joined, line.text);
+        // The next line is shown below, smaller.
+        let next = &tl.lines[f.line.unwrap() + 1].text;
+        let preview = f.texts.iter().find(|t| t.spans[0].text == next).unwrap();
+        assert!(preview.y < main.y && preview.size_px < main.size_px);
+        assert_eq!(f.rects.len(), 1, "progress rule");
+    }
+
+    #[test]
+    fn match_cut_keeps_one_spot_and_size_per_chunk() {
+        let tl = with_effect(timeline(), Effect::MatchCut);
+        let s = tl.scenes.iter().find(|s| s.line.is_some()).unwrap();
+        let mut seen = Vec::new();
+        for pos in (s.start_ms..s.end_ms).step_by(40) {
+            let f = compose(&tl, pos, VPS[0], ComposeOptions::default());
+            let t = f.texts[0];
+            seen.push((t.spans[0].text, t.x, t.y, t.size_px, t.scale));
+        }
+        assert!(
+            seen.iter()
+                .all(|v| (v.1, v.2, v.3, v.4) == (seen[0].1, seen[0].2, seen[0].3, 1.0))
+        );
+        assert!(seen.iter().any(|v| v.0 != seen[0].0), "words cut");
+    }
+
+    #[test]
+    fn background_pulses_on_words_except_in_reduced_motion() {
+        let tl = with_effect(timeline(), Effect::EditorialHighlight);
+        let onset = tl.lines[0].words[1].start_ms;
+        let bg = |pos, reduced_motion| {
+            let opts = ComposeOptions {
+                reduced_motion,
+                ..Default::default()
+            };
+            compose(&tl, pos, VPS[0], opts).background
+        };
+        assert_ne!(bg(onset, false), bg(onset + 400, false));
+        // Reduced motion: no pulse once the scene's crossfade has finished.
+        let settled = onset.max(tl.scenes[1].start_ms + 900);
+        assert_eq!(bg(settled, true), bg(settled + 50, true));
     }
 
     #[test]

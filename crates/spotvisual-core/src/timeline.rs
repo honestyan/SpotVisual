@@ -88,6 +88,11 @@ pub enum Effect {
     SeamSpan,
     /// Drop with decaying bounces on arrival.
     CrossScreenBounce,
+    /// Steady sing-along line: the sung word is highlighted, the next line
+    /// is previewed below.
+    Karaoke,
+    /// Hard cuts between words in one fixed spot and size.
+    MatchCut,
     /// Track title card (intro, missing lyrics).
     Title,
     /// Instrumental gaps / no lyrics: calm procedural background.
@@ -95,7 +100,7 @@ pub enum Effect {
 }
 
 impl Effect {
-    pub const LYRIC_EFFECTS: [Effect; 13] = [
+    pub const LYRIC_EFFECTS: [Effect; 15] = [
         Effect::PunchZoom,
         Effect::WordFocus,
         Effect::EditorialHighlight,
@@ -109,6 +114,8 @@ impl Effect {
         Effect::CrossScreenSlide,
         Effect::SeamSpan,
         Effect::CrossScreenBounce,
+        Effect::Karaoke,
+        Effect::MatchCut,
     ];
 
     /// Spatial effects resolved against the display topology at render time
