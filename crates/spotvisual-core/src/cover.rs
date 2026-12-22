@@ -1,6 +1,6 @@
 //! Palettes from an album cover: its main colours, adjusted to be readable.
 
-use crate::timeline::{Palette, Rgb};
+use crate::timeline::{Effect, Palette, Rgb};
 
 const WHITE: Rgb = Rgb::hex(0xF7F5F0);
 const INK: Rgb = Rgb::hex(0x101010);
@@ -36,6 +36,61 @@ fn readable(c: Rgb, background: Rgb, contrast: f32) -> Rgb {
         .map(|i| mix(c, end, i as f32 / 10.0))
         .find(|c| c.contrast(background) >= contrast)
         .unwrap_or(end)
+}
+
+/// `p` for the second singer of a duet, or a later one: the same background
+/// with text in a colour of their own.
+pub(crate) fn singer(p: Palette, voice: u8, effect: Effect, mono: bool) -> Palette {
+    const HUES: [Rgb; 5] = [
+        Rgb::hex(0xFF7AB8), // pink
+        Rgb::hex(0x4FD8FF), // blue
+        Rgb::hex(0xFFB03A), // orange
+        Rgb::hex(0x8CF07A), // green
+        Rgb::hex(0xB99BFF), // violet
+    ];
+    let nth = usize::from(voice.saturating_sub(2));
+    // A highlighter needs contrast with the ink on it, not with the paper.
+    let marker = effect == Effect::MatchCut;
+    let wanted = |c: Rgb| {
+        if marker {
+            c
+        } else {
+            readable(c, p.background, TEXT_CONTRAST)
+        }
+    };
+    let hue = if mono {
+        readable(
+            mix(p.foreground, p.background, 0.45),
+            p.background,
+            TEXT_CONTRAST,
+        )
+    } else {
+        // Clear of the colours the first singer has here.
+        let free: Vec<Rgb> = HUES
+            .into_iter()
+            .map(wanted)
+            .filter(|c| {
+                [p.foreground, p.accent]
+                    .iter()
+                    .all(|o| distance(*o, *c) > 90 * 90)
+            })
+            .collect();
+        match free.len() {
+            0 => wanted(HUES[nth % HUES.len()]),
+            n => free[nth % n],
+        }
+    };
+    let tint = readable(mix(hue, WHITE, 0.75), p.background, TEXT_CONTRAST);
+    let (foreground, accent) = match effect {
+        Effect::MatchCut => (p.foreground, hue),
+        Effect::Neon => (tint, hue), // the tube has the colour, its core is pale
+        _ => (hue, tint),
+    };
+    Palette {
+        foreground,
+        accent,
+        ..p
+    }
 }
 
 /// The most common clearly different colours, strongest first.
