@@ -117,7 +117,8 @@ jobs:
           path: pictures
 
   macos-universal:
-    runs-on: macos-15
+    # Intel: the Apple silicon runners are often out of capacity. Builds both.
+    runs-on: macos-15-intel
     env:
       MACOSX_DEPLOYMENT_TARGET: "11.0"
     steps:
