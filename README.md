@@ -21,6 +21,7 @@ SpotVisual is a native Rust desktop app for Linux. It shows song lyrics as full-
 | Area | State |
 |---|---|
 | Offline demo (3 original songs + 1 instrumental, synthesized audio) | ✅ works, no network or credentials |
+| Styles (adaptive, calm, club, karaoke, book-page match cut) and colour themes (vivid, dark, mono) | ✅ unit-tested; karaoke and match cut checked in the demo |
 | Kinetic typography: 8 MVP effects + 5 cross-screen effects, title/ambient | ✅ deterministic, unit-tested |
 | Playback clock (pause/seek/drift/stale/offset) | ✅ unit-tested |
 | LRC (standard + enhanced), word-level JSON, estimated word timing | ✅ unit-tested |
@@ -32,6 +33,7 @@ SpotVisual is a native Rust desktop app for Linux. It shows song lyrics as full-
 | projectM (`milkdrop` / `hybrid`, `--features projectm`) | ✅ tested with libprojectM 4.1.8 built from source, a real Mesa EGL context and both monitors. Falls back to lyrics with a notice when unavailable. |
 | Desktop home screen (Spotify login, source picker, display options; Esc returns) | ✅ tested on GNOME (XWayland input injection): client ID entry and validation, demo and hybrid sessions on both monitors, return and re-entry. Spotify login itself is untested without a real Client ID. |
 | LRCLIB synced lyrics for Spotify (opt-in via `synchronized_visuals_authorized`) | ✅ unit-tested against a mocked API; live lookup checked, including word-level timing. Not yet watched end to end with a real Spotify session. |
+| Lyrics folder, choosing another LRCLIB match (L), per-device offsets, session log | ✅ unit-tested; not yet tried in a real Spotify session |
 | Optional AI planner, forced alignment, MPRIS | ⏭ not implemented (optional or future phases) |
 
 ## Requirements (Ubuntu 24.04)
@@ -117,12 +119,24 @@ spotvisual bench [--iterations 200]          # procedural planning benchmark
 | Tab | diagnostics overlay (FPS, frame p50/p95, clock, queue readiness, displays) |
 | ← / → | visual lyrics offset −/+ 20 ms (Shift: 100 ms); the label says "earlier" or "later" |
 | R | toggle reduced motion |
+| L | Spotify with LRCLIB: use the next lyrics match for this track (remembered) |
 | Space / media Play | play/pause (demo, local; Spotify needs Premium) |
 | N / P, media Next / Previous | next / previous (demo, local; Spotify needs Premium) |
 | [ / ] | seek −5 s / +5 s (demo/local) |
 | O / S | reorder the queue: rotate upcoming / swap the next two (demo/local) |
 
-SpotVisual never controls Spotify playback.
+Spotify playback is controlled only when you press these keys, through the official Web API.
+
+## Styles and colours
+
+Pick a **Style** and **Colours** on the home screen, or set `visualizer.preset` and `visualizer.theme` in `config.toml`:
+
+* `adaptive` (default) mixes effects by line density, repetition and emphasis. `calm` keeps to slow editorial effects. `energetic` ("Club" on the home screen) favours punchy ones.
+* `karaoke`: one steady line at a time. The sung word is highlighted, a rule follows the singing and the next line is previewed below. The palette stays the same for the whole song.
+* `match_cut`: a book-page text match cut. The screen is a page of the song's own lines with the sung word highlighted in the centre; every word cuts to a new page with the next word in the same spot. The background never flashes.
+* Themes: `vivid` (saturated posters), `dark` (light and neon text on dark), `mono` (black, white, grey).
+
+The background leans slightly toward the accent colour on each beat: audio onsets for local files, sung words for Spotify (SpotVisual has no Spotify audio). It is off in reduced motion and in karaoke and match cut.
 
 ## Offset sign
 
@@ -184,9 +198,9 @@ Cache identity: `track key + lyrics source revision + schema version + planner v
 
 ## Motion design
 
-Original effects: punch zoom, word focus, editorial highlight (three-colour spans), grapheme-safe letter focus, repetition wall (bounded tiles), geometry tunnel, motion trails (computed from time, so seeking is deterministic), gradient/invert. Cross-screen effects: drop, rise, slide, seam span, bounce. Title and ambient scenes cover intros, gaps and tracks with no lyrics.
+Original effects: punch zoom, word focus, editorial highlight (three-colour spans), grapheme-safe letter focus, repetition wall (bounded tiles), geometry tunnel, motion trails (computed from time, so seeking is deterministic), gradient/invert, karaoke and book-page match cut. Cross-screen effects: drop, rise, slide, seam span, bounce. Title and ambient scenes cover intros, gaps and tracks with no lyrics.
 
-The planner avoids repeating either of the last two effects. It picks effects from line density, repetition, emphasis and duration. Background colour changes at most once every 700 ms and always cross-fades, so the screen never strobes. Palettes keep ≥ 4.5:1 contrast. Reduced motion turns off scale punches, trails, scrolling and travel. Audio features (RMS/onset from the local player's own PCM) only add a small, clamped scale accent. SpotVisual makes no beat-sync claims.
+The planner avoids repeating either of the last two effects. It picks effects from line density, repetition, emphasis and duration. Background colour changes at most once every 700 ms and always cross-fades, so the screen never strobes. Palettes keep ≥ 4.5:1 contrast. Reduced motion turns off scale punches, trails, scrolling and travel. Audio features (RMS/onset from the local player's own PCM) only add a small, clamped scale accent and the background pulse described under Styles. SpotVisual makes no beat-sync claims.
 
 The bundled font is Inter Display Black (SIL OFL 1.1, see `assets/fonts/OFL.txt`). It is embedded in the binary.
 
@@ -231,7 +245,9 @@ Consumer 60 Hz displays are not frame-locked. Two windows may present one or mor
 
 ### Spotify policy
 
-Spotify's developer policy restricts synchronizing Spotify recordings with visual media and combining Spotify with third-party lyrics. Premium or developer access does not grant those rights. So `run --provider spotify` follows playback metadata and shows **title/ambient visuals only**. Synchronized lyrics stay off unless you set `spotify.synchronized_visuals_authorized = true` after you verify you have the rights and approval. If you set it, SpotVisual fetches synced lyrics for the current and upcoming tracks from [LRCLIB](https://lrclib.net), a community database, by title, first artist, album and duration. It falls back to a title/artist search when the exact lookup fails. When an upload has word-level timing, SpotVisual uses it so each word lands when it is sung, and prefers such an upload over a line-only match. Otherwise it spreads each line's words with a syllable estimate. LRCLIB lyrics are third-party and copyrighted. SpotVisual keeps them in memory only and never writes them to the cache. Tracks without synced lyrics show title/ambient visuals. Setting the flag is your statement that you have the rights to do this; SpotVisual cannot check it. Spotify reports only a playback position, so lyrics can trail the audio by a steady amount (more with Bluetooth). Tune it live with ←/→ (Shift for 100 ms steps), then set it with **Lyrics timing** (±50 ms) on the home screen, which saves it with your other home-screen choices. Without the home screen, use `spotify.offset_ms` in `config.toml`; a value set on the home screen takes precedence. The offset applies to Spotify sessions only. SpotVisual never uses unofficial endpoints, scrapes, or captures Spotify audio. The supported path for synchronized visuals is local media with your own or licensed lyrics.
+Spotify's developer policy restricts synchronizing Spotify recordings with visual media and combining Spotify with third-party lyrics. Premium or developer access does not grant those rights. So `run --provider spotify` follows playback metadata and shows **title/ambient visuals only**. Synchronized lyrics stay off unless you set `spotify.synchronized_visuals_authorized = true` after you verify you have the rights and approval. If you set it, SpotVisual fetches synced lyrics for the current and upcoming tracks from [LRCLIB](https://lrclib.net), a community database, by title, first artist, album and duration. It falls back to a title/artist search when the exact lookup fails. When an upload has word-level timing, SpotVisual uses it so each word lands when it is sung, and prefers such an upload over a line-only match. Otherwise it spreads each line's words with a syllable estimate. LRCLIB lyrics are third-party and copyrighted. SpotVisual keeps them in memory only and never writes them to the cache. Tracks without synced lyrics show title/ambient visuals. Setting the flag is your statement that you have the rights to do this; SpotVisual cannot check it. Spotify reports only a playback position, so lyrics can trail the audio by a steady amount (more with Bluetooth). Tune it live with ←/→ (Shift for 100 ms steps), then set it with **Lyrics timing** (±50 ms) on the home screen, which saves it with your other home-screen choices. Without the home screen, use `spotify.offset_ms` in `config.toml`; a value set on the home screen takes precedence. The offset applies to Spotify sessions only. Tuning it with ←/→ also saves it for the current playback device (`device-offsets.toml` in the config folder), and SpotVisual restores it whenever that device plays again; the home-screen value is the starting point for new devices.
+
+At the start of each track a short notice says whether its lyrics are word-synced, line-synced (word timing estimated) or missing. If the lyrics are wrong or out of sync, press **L** to switch to the next LRCLIB upload for that track; the choice is remembered. To use your own lyrics for a track, put a file in the lyrics folder (`~/.config/spotvisual/lyrics/`, shown by `spotvisual doctor`) named `Artist - Title.lrc` (first artist, as Spotify shows it) or `<Spotify track ID>.lrc`. `.json` in the word-level format also works. Your file replaces LRCLIB for that track. SpotVisual never uses unofficial endpoints, scrapes, or captures Spotify audio. The supported path for synchronized visuals is local media with your own or licensed lyrics.
 
 ## projectM (milkdrop/hybrid)
 
@@ -311,6 +327,7 @@ Diagnostics for screenshots and recordings: `SPOTVISUAL_SCREENSHOT_DIR=<dir>` sa
 * **Shared canvas misaligned:** set `[[shared_canvas.displays]]` bounds and `[[displays]] monitor` by hand (see above).
 * **Corrupt cache:** it is moved aside automatically (`timelines.corrupt-<time>`). `spotvisual cache clear --yes` empties it.
 * **Logs:** `SPOTVISUAL_LOG=debug`. Logs never contain tokens or full lyrics.
+* **Lyrics timing reports:** set `[diagnostics] session_log = true`. SpotVisual then appends one JSON object per line to `session-log.jsonl` (path in `spotvisual doctor`): the lyric timing source of each track, how far Spotify's reported position drifted between polls, offset changes, lyric failures and provider errors. It logs track IDs, not titles, and nothing leaves your machine. Attach it to a bug report after reading it.
 
 ## Licenses
 
