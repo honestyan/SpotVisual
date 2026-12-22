@@ -6,7 +6,7 @@ use crate::screens::{self, MAX_SCALE, MIN_SCALE, MapView, Screen};
 use crate::{Cfg, EngineLink, LayoutMode, Link, RenderConfig, Shell, SleepTimer};
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::input_focus::tab_navigation::{TabGroup, TabIndex};
-use bevy::input_focus::{AutoFocus, InputFocus};
+use bevy::input_focus::{AutoFocus, InputFocus, InputFocusVisible};
 use bevy::picking::events::{PointerDrag, PointerDragEnd, PointerPress};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
@@ -173,6 +173,8 @@ impl Home {
 
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
 enum Action {
+    /// Start with Spotify, or log in first. Also the Enter key.
+    Go,
     SaveClientId,
     OpenDashboard,
     Connect,
@@ -245,7 +247,10 @@ pub(crate) fn plugin(app: &mut App) {
         .resource_mut::<Assets<Font>>()
         .insert(AssetId::default(), Font::from_bytes(UI_FONT.to_vec()));
     app.add_systems(PostStartup, spawn_home)
-        .add_systems(Update, (refresh_home, scroll_home, refresh_screens))
+        .add_systems(
+            Update,
+            (refresh_home, scroll_home, refresh_screens, enter_key),
+        )
         .add_observer(on_activate)
         .add_observer(on_screen_press)
         .add_observer(on_screen_drag)
@@ -355,10 +360,11 @@ fn spawn_home(
             .with_children(|col| {
                 col.spawn(title);
                 col.spawn(label(
-                    "See the sound. Pick a source to start. Esc returns here, H shows all keys.",
+                    "See the sound. Press Enter to start with Spotify. Esc returns here, H shows all keys.",
                     16.0,
                     MUTED,
                 ));
+                col.spawn(row()).with_child(button(Action::Go, ""));
                 col.spawn((MessageText, label("", 15.0, ACCENT)));
                 col.spawn((UpdateRow, row())).with_children(|r| {
                     r.spawn(label("A new version of SpotVisual is out.", 15.0, ACCENT));
@@ -430,7 +436,6 @@ fn spawn_home(
                 // Source
                 col.spawn(card("PLAY")).with_children(|c| {
                     c.spawn(row()).with_children(|r| {
-                        r.spawn(button(Action::Start(Source::Spotify), "Spotify (now playing)"));
                         r.spawn(button(Action::Start(Source::Players), "Other players"));
                         r.spawn(button(Action::Start(Source::Playlist), "Local playlist"));
                         r.spawn(button(Action::ChoosePlaylist, "Choose playlist…"));
@@ -836,7 +841,10 @@ fn refresh_home(
                 !needs_id && status.spotify != SpotifyStatus::Connecting,
                 false,
             ),
-            Action::Start(Source::Spotify) => (connected, false),
+            Action::Go => (
+                !needs_id && status.spotify != SpotifyStatus::Connecting,
+                false,
+            ),
             Action::Start(Source::Playlist) => (status.playlist.is_some(), false),
             Action::Visual(v) => (
                 v == VisualChoice::Lyrics || status.projectm_available,
@@ -865,6 +873,15 @@ fn refresh_home(
             }
         }
         let caption = match *action {
+            Action::Go => Some(
+                match status.spotify {
+                    SpotifyStatus::Connected => "Start Spotify visuals (Enter)",
+                    SpotifyStatus::NeedsClientId => "Set up Spotify below to start",
+                    SpotifyStatus::Connecting => "Finish logging in in your browser",
+                    _ => "Log in with Spotify (Enter)",
+                }
+                .into(),
+            ),
             Action::Mix(k) => Some(mix_label(k, c.mix.get(k))),
             Action::OpenUpdate => status.update.as_ref().map(|u| format!("Get {}", u.0)),
             _ => None,
@@ -881,6 +898,7 @@ fn refresh_home(
         let color = match (enabled, selected) {
             (false, _) => DISABLED,
             (true, true) => SELECTED,
+            _ if *action == Action::Go => ACCENT,
             _ if pressed || hovered.get() => BUTTON_HOVER,
             _ => BUTTON,
         };
@@ -890,6 +908,7 @@ fn refresh_home(
         let text = match (enabled, selected) {
             (false, _) => MUTED.with_alpha(0.6),
             (true, true) => BG,
+            _ if *action == Action::Go => BG,
             _ => TEXT,
         };
         for k in kids {
@@ -902,21 +921,66 @@ fn refresh_home(
     }
 }
 
+/// Enter saves the client ID being typed, and otherwise starts with Spotify.
+/// A button reached with Tab handles the key itself.
+fn enter_key(
+    keys: Res<ButtonInput<KeyCode>>,
+    shell: Res<Shell>,
+    home: Res<Home>,
+    focus: Res<InputFocus>,
+    inputs: Query<(), With<ClientIdInput>>,
+    buttons: Query<(Entity, &Action, Has<InteractionDisabled>)>,
+    mut commands: Commands,
+) {
+    if shell.running || !keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) {
+        return;
+    }
+    let focused = focus.get();
+    if focused.is_some_and(|e| buttons.contains(e)) {
+        return;
+    }
+    let typing = focused.is_some_and(|e| inputs.contains(e))
+        && home.backend.status().spotify == SpotifyStatus::NeedsClientId;
+    let wanted = if typing {
+        Action::SaveClientId
+    } else {
+        Action::Go
+    };
+    for (entity, action, disabled) in &buttons {
+        if *action == wanted && !disabled {
+            commands.trigger(Activate { entity });
+        }
+    }
+}
+
 fn on_activate(
     ev: On<Activate>,
     actions: Query<&Action>,
     mut home: ResMut<Home>,
     inputs: Query<&EditableText, With<ClientIdInput>>,
     mut focus: ResMut<InputFocus>,
+    by_keyboard: Res<InputFocusVisible>,
     mut commands: Commands,
 ) {
     let Ok(action) = actions.get(ev.entity) else {
         return;
     };
+    // A clicked button would keep the focus, and Enter would press it again.
+    if !by_keyboard.0 {
+        focus.clear();
+    }
     tracing::debug!(?action, "home action");
     let backend = home.backend.clone();
     home.message = None;
-    match *action {
+    let action = match *action {
+        Action::Go if backend.status().spotify == SpotifyStatus::Connected => {
+            Action::Start(Source::Spotify)
+        }
+        Action::Go => Action::Connect,
+        a => a,
+    };
+    match action {
+        Action::Go => {}
         Action::SaveClientId => {
             let id: String = inputs
                 .single()
@@ -1062,5 +1126,112 @@ fn set_home_visible(world: &mut World, root: Option<Entity>, camera: Option<Enti
         && let Some(mut cam) = world.get_mut::<Camera>(c)
     {
         cam.is_active = on;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// Records what the home screen asks for.
+    struct Fake {
+        spotify: Mutex<SpotifyStatus>,
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl Fake {
+        fn ask(&self, what: impl Into<String>) {
+            self.asked.lock().unwrap().push(what.into());
+        }
+    }
+
+    impl Backend for Fake {
+        fn status(&self) -> HomeStatus {
+            HomeStatus {
+                spotify: self.spotify.lock().unwrap().clone(),
+                playlist: None,
+                projectm_available: false,
+                redirect_uri: String::new(),
+                choices: Choices {
+                    visual: VisualChoice::Lyrics,
+                    layout: LayoutMode::Single,
+                    fullscreen: false,
+                    reduced_motion: false,
+                    spotify_offset_ms: 0,
+                    preset: Preset::default(),
+                    theme: Theme::default(),
+                    mix: EffectMix::default(),
+                    sleep_timer_min: 0,
+                    check_updates: false,
+                },
+                notice: None,
+                screens: Vec::new(),
+                update: None,
+            }
+        }
+        fn save_client_id(&self, _: &str) -> Result<(), String> {
+            self.ask("save");
+            Ok(())
+        }
+        fn forget_client_id(&self) {}
+        fn connect_spotify(&self) {
+            self.ask("connect");
+        }
+        fn disconnect_spotify(&self) {}
+        fn choose_playlist(&self) {}
+        fn start(&self, request: &StartRequest) -> Result<Session, String> {
+            self.ask(format!("start {:?}", request.source));
+            Err("no engine here".into())
+        }
+        fn stop(&self) {}
+        fn save_choices(&self, _: &Choices) {}
+        fn save_screens(&self, _: &[ScreenSetup]) {}
+    }
+
+    #[test]
+    fn enter_takes_the_next_step_toward_spotify() {
+        let fake = Arc::new(Fake {
+            spotify: Mutex::new(SpotifyStatus::NeedsClientId),
+            asked: Mutex::default(),
+        });
+        let mut app = App::new();
+        app.insert_resource(Home::new(fake.clone()))
+            .insert_resource(Shell {
+                running: false,
+                has_home: true,
+            })
+            .init_resource::<InputFocus>()
+            .init_resource::<InputFocusVisible>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_systems(Update, enter_key)
+            .add_observer(on_activate);
+        app.world_mut().spawn(Action::Go);
+        app.world_mut().spawn(Action::SaveClientId);
+        let input = app
+            .world_mut()
+            .spawn((ClientIdInput, EditableText::default()))
+            .id();
+        let other = app.world_mut().spawn(Action::Start(Source::Demo)).id();
+        let mut enter = |focus: Option<Entity>, status: SpotifyStatus| {
+            *fake.spotify.lock().unwrap() = status;
+            let mut f = app.world_mut().resource_mut::<InputFocus>();
+            f.clear();
+            if let Some(e) = focus {
+                f.set(e, bevy::input_focus::FocusCause::Navigated);
+            }
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(KeyCode::Enter);
+            app.update();
+            std::mem::take(&mut *fake.asked.lock().unwrap())
+        };
+        assert_eq!(enter(Some(input), SpotifyStatus::NeedsClientId), ["save"]);
+        assert_eq!(enter(None, SpotifyStatus::Disconnected), ["connect"]);
+        // The hidden input may still have the focus.
+        let started = ["start Spotify"];
+        assert_eq!(enter(Some(input), SpotifyStatus::Connected), started);
+        assert_eq!(enter(None, SpotifyStatus::Connected), started);
+        assert!(enter(Some(other), SpotifyStatus::Connected).is_empty());
     }
 }
