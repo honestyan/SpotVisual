@@ -16,6 +16,7 @@ use spotvisual_engine::local::{
     LocalLyrics, LocalPlayer, PlayerCommand, PlayerTrack, load_playlist,
 };
 use spotvisual_engine::lrclib::Lrclib;
+use spotvisual_engine::mpris::{Mpris, SongsOnly};
 use spotvisual_engine::overrides::WithOverrides;
 use spotvisual_engine::provider::{LyricsProvider, NoLyrics, PlaybackError, PlaybackProvider};
 use spotvisual_engine::scheduler::{Deps, SchedulerConfig, spawn_scheduler};
@@ -86,7 +87,7 @@ enum Command {
     Run {
         #[command(flatten)]
         view: ViewArgs,
-        #[arg(long, value_parser = ["local", "spotify"])]
+        #[arg(long, value_parser = ["local", "spotify", "mpris"])]
         provider: String,
         /// Local playlist JSON (provider=local).
         #[arg(long)]
@@ -155,7 +156,11 @@ fn main() -> Result<()> {
     init_logging();
     let p = paths()?;
     let cfg_path = cli.config.clone().unwrap_or_else(|| p.config_file.clone());
-    let cfg = Config::load(&cfg_path)?;
+    let mut cfg = Config::load(&cfg_path)?;
+    // A client ID entered on the home screen works for the commands too.
+    if cfg.spotify.client_id.is_none() {
+        cfg.spotify.client_id = home::load_prefs(&p.app_state).client_id;
+    }
     let Some(command) = cli.command else {
         return home::run(cfg, cfg_path);
     };
@@ -180,7 +185,8 @@ fn main() -> Result<()> {
                 let tracks = load_playlist(&pl)?;
                 run_local(&cfg, &view, tracks, "local")
             }
-            _ => run_spotify(&cfg, &view),
+            "mpris" => run_remote(start_mpris(&cfg, &view)?),
+            _ => run_remote(start_spotify(&cfg, &view)?),
         },
         Command::Doctor => doctor(&cfg, &cfg_path),
         Command::Auth { action } => auth(&cfg, action),
@@ -218,10 +224,7 @@ fn scheduler_cfg(cfg: &Config) -> SchedulerConfig {
         prefetch_depth: cfg.prefetch.depth,
         max_concurrent_jobs: cfg.prefetch.max_concurrent_jobs,
         missing_ttl: Duration::from_secs(cfg.cache.missing_ttl_secs),
-        planner: PlannerConfig {
-            preset: cfg.visualizer.preset,
-            theme: cfg.visualizer.theme,
-        },
+        planner: cfg.planner(),
         ..Default::default()
     }
 }
@@ -352,6 +355,7 @@ fn render_cfg(
             .and_then(|v| v.parse().ok())
             .map(Duration::from_secs),
         lyrics_matches: false,
+        style: cfg.planner(),
     };
     (rc, visual)
 }
@@ -530,16 +534,14 @@ fn spotify_client(cfg: &Config) -> Result<SpotifyClient> {
     Ok(SpotifyClient::new(sc, tokens))
 }
 
-fn run_spotify(cfg: &Config, view: &ViewArgs) -> Result<()> {
-    let (rc, link, engine) = start_spotify(cfg, view)?;
+fn run_remote((rc, link, engine): (RenderConfig, EngineLink, Engine)) -> Result<()> {
     spotvisual_render::run(rc, link);
     engine.stop();
     Ok(())
 }
 
 fn start_spotify(cfg: &Config, view: &ViewArgs) -> Result<(RenderConfig, EngineLink, Engine)> {
-    let spotify = Arc::new(spotify_client(cfg)?);
-    let client: Arc<dyn PlaybackProvider> = spotify.clone();
+    let client = Arc::new(spotify_client(cfg)?);
     // Synchronized lyrics stay disabled unless the user marks them authorized;
     // then synced lyrics come from the user's own files or LRCLIB
     // (third-party, fetched, never stored).
@@ -559,8 +561,86 @@ fn start_spotify(cfg: &Config, view: &ViewArgs) -> Result<(RenderConfig, EngineL
             Arc::new(NoLyrics),
         ),
     };
+    let (mut rc, link, engine) = start_remote(
+        cfg,
+        view,
+        Remote {
+            label: "spotify",
+            rt: runtime()?,
+            client,
+            lyrics,
+            lrclib,
+            watch: WatchConfig::spotify(cfg.spotify.playback_poll_ms, cfg.spotify.queue_poll_ms),
+            notice,
+        },
+    )?;
+    rc.global_offset_ms = (rc.global_offset_ms + cfg.spotify.offset_ms).clamp(-10_000, 10_000);
+    Ok((rc, link, engine))
+}
+
+/// Follow another media player on this computer through MPRIS.
+fn start_mpris(cfg: &Config, view: &ViewArgs) -> Result<(RenderConfig, EngineLink, Engine)> {
     let rt = runtime()?;
-    let (sink, rx, log) = engine_events(cfg, "spotify");
+    let client = Arc::new(rt.block_on(Mpris::connect())?);
+    let p = paths()?;
+    let lrclib = cfg.mpris.online_lyrics.then(|| {
+        Arc::new(
+            Lrclib::new(spotvisual_engine::lrclib::DEFAULT_BASE).with_choices(p.lyrics_choices),
+        )
+    });
+    let online: Arc<dyn LyricsProvider> = match &lrclib {
+        Some(l) => l.clone(),
+        None => Arc::new(NoLyrics),
+    };
+    let lyrics = Arc::new(SongsOnly {
+        inner: Arc::new(WithOverrides::new(p.lyrics_dir, online)),
+        spotify_authorized: cfg.spotify.synchronized_visuals_authorized,
+    });
+    start_remote(
+        cfg,
+        view,
+        Remote {
+            label: "mpris",
+            rt,
+            client,
+            lyrics,
+            lrclib,
+            watch: WatchConfig::mpris(),
+            notice: if cfg.mpris.online_lyrics {
+                "Media players: titles and artists of songs are looked up on LRCLIB ([mpris] online_lyrics)."
+            } else {
+                "Media players: lyrics come only from your lyrics folder."
+            },
+        },
+    )
+}
+
+/// A player SpotVisual only follows: no audio and nothing cached on disk.
+struct Remote {
+    label: &'static str,
+    rt: tokio::runtime::Runtime,
+    client: Arc<dyn PlaybackProvider>,
+    lyrics: Arc<dyn LyricsProvider>,
+    lrclib: Option<Arc<Lrclib>>,
+    watch: WatchConfig,
+    notice: &'static str,
+}
+
+fn start_remote(
+    cfg: &Config,
+    view: &ViewArgs,
+    remote: Remote,
+) -> Result<(RenderConfig, EngineLink, Engine)> {
+    let Remote {
+        label,
+        rt,
+        client,
+        lyrics,
+        lrclib,
+        watch: wc,
+        notice,
+    } = remote;
+    let (sink, rx, log) = engine_events(cfg, label);
     let cancel = CancellationToken::new();
     let scheduler = {
         let _guard = rt.enter();
@@ -574,9 +654,8 @@ fn start_spotify(cfg: &Config, view: &ViewArgs) -> Result<(RenderConfig, EngineL
             },
             Arc::new(move |e| s2(EngineEvent::Prepared(e))),
         );
-        let wc = WatchConfig::spotify(cfg.spotify.playback_poll_ms, cfg.spotify.queue_poll_ms);
         rt.spawn(watch(
-            client,
+            client.clone(),
             scheduler.clone(),
             wc,
             sink.clone(),
@@ -584,7 +663,7 @@ fn start_spotify(cfg: &Config, view: &ViewArgs) -> Result<(RenderConfig, EngineL
         ));
         scheduler
     };
-    // Play/pause/skip keys: forwarded to the official player API one at a time.
+    // Play/pause/skip keys: forwarded to the player one at a time.
     // L picks another LRCLIB match for the current track.
     let (commands, command_rx) = std::sync::mpsc::channel::<PlayerCommand>();
     {
@@ -597,13 +676,15 @@ fn start_spotify(cfg: &Config, view: &ViewArgs) -> Result<(RenderConfig, EngineL
                 }
                 if cmd == PlayerCommand::NextLyricsMatch {
                     let msg = match &lrclib {
-                        Some(l) => handle.block_on(next_lyrics_match(&spotify, l, &scheduler)),
-                        None => "Lyrics matches need LRCLIB (see README, Spotify policy).".into(),
+                        Some(l) => {
+                            handle.block_on(next_lyrics_match(client.as_ref(), l, &scheduler))
+                        }
+                        None => "Lyrics matches need LRCLIB (see README).".into(),
                     };
                     sink(EngineEvent::Notice(msg));
                     continue;
                 }
-                if let Err(e) = handle.block_on(spotify.control(&cmd)) {
+                if let Err(e) = handle.block_on(client.control(&cmd)) {
                     let hint = match e {
                         PlaybackError::Forbidden(_) | PlaybackError::Unauthorized(_) => {
                             " (needs Spotify Premium; log out and log in again to grant playback control)"
@@ -617,9 +698,8 @@ fn start_spotify(cfg: &Config, view: &ViewArgs) -> Result<(RenderConfig, EngineL
             }
         });
     }
-    // No PCM from Spotify: presets still animate, but do not react to the music.
-    let (mut rc, visual) = render_cfg(cfg, view, "spotify", Some(notice.into()));
-    rc.global_offset_ms = (rc.global_offset_ms + cfg.spotify.offset_ms).clamp(-10_000, 10_000);
+    // No PCM from other players: presets still animate, but do not react to the music.
+    let (mut rc, visual) = render_cfg(cfg, view, label, Some(notice.into()));
     rc.lyrics_matches = lrclib.is_some();
     let link = EngineLink {
         events: rx,
@@ -643,11 +723,11 @@ fn start_spotify(cfg: &Config, view: &ViewArgs) -> Result<(RenderConfig, EngineL
 /// L key: switch the current track to the next LRCLIB upload and prepare it
 /// again. Returns the message to flash.
 async fn next_lyrics_match(
-    spotify: &SpotifyClient,
+    player: &dyn PlaybackProvider,
     lrclib: &Lrclib,
     scheduler: &spotvisual_engine::scheduler::SchedulerHandle,
 ) -> String {
-    let track = match spotify.current().await {
+    let track = match player.current().await {
         Ok(s) => s.track,
         Err(e) => return format!("Could not read the current track: {e}"),
     };
@@ -919,7 +999,14 @@ fn doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<()> {
         "  runtime library: {}",
         d.library.as_deref().unwrap_or("not found")
     );
-    println!("  milkdrop/hybrid modes: unavailable (GL bridge not implemented; see README)");
+    println!(
+        "  milkdrop/hybrid modes: {}",
+        match (d.feature_enabled, d.library.is_some()) {
+            (true, true) => "available",
+            (true, false) => "need libprojectM 4 (see README)",
+            (false, _) => "need a build with the `projectm` feature",
+        }
+    );
     println!("\n[memory]");
     if let Ok(mi) = std::fs::read_to_string("/proc/meminfo") {
         for l in mi.lines().filter(|l| {
@@ -959,6 +1046,13 @@ fn doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<()> {
         cfg.prefetch.depth,
         cfg.prefetch.max_concurrent_jobs
     );
+    println!("\n[media players]");
+    match runtime()?.block_on(async { Mpris::connect().await?.current().await }) {
+        // The player's name only: titles stay private.
+        Ok(s) if s.track.is_some() => println!("  following {} ({:?})", s.source_id, s.status),
+        Ok(_) => println!("  no MPRIS player is playing or paused"),
+        Err(e) => println!("  {e}"),
+    }
     println!("\n[spotify]");
     println!(
         "  client id: {}",

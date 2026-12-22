@@ -8,10 +8,10 @@ use crate::timeline::{
     TimelineError,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
 
-pub const PLANNER_VERSION: &str = "procedural-v4";
+pub const PLANNER_VERSION: &str = "procedural-v5";
 
 /// Lines with more words are split into chunks of `CHUNK_WORDS`.
 const SPLIT_ABOVE_WORDS: usize = 8;
@@ -41,6 +41,31 @@ pub enum Preset {
     MatchCut,
 }
 
+impl Preset {
+    pub const ALL: [Preset; 5] = [
+        Preset::Adaptive,
+        Preset::Calm,
+        Preset::Energetic,
+        Preset::Karaoke,
+        Preset::MatchCut,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Preset::Adaptive => "Adaptive",
+            Preset::Calm => "Calm",
+            Preset::Energetic => "Club",
+            Preset::Karaoke => "Karaoke",
+            Preset::MatchCut => "Match cut",
+        }
+    }
+
+    /// Whether the style mixes effects, so that the effect mix applies.
+    pub fn is_mixed(self) -> bool {
+        !matches!(self, Preset::Karaoke | Preset::MatchCut)
+    }
+}
+
 /// Colour family the planner picks scene palettes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -55,6 +80,16 @@ pub enum Theme {
 }
 
 impl Theme {
+    pub const ALL: [Theme; 3] = [Theme::Vivid, Theme::Dark, Theme::Mono];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Theme::Vivid => "Vivid",
+            Theme::Dark => "Dark",
+            Theme::Mono => "Mono",
+        }
+    }
+
     pub fn palettes(self) -> &'static [Palette] {
         match self {
             Theme::Vivid => &PALETTES,
@@ -95,11 +130,138 @@ fn print_palettes(theme: Theme) -> &'static [Palette] {
     }
 }
 
+/// Groups of effects the user can turn off or ask for more often.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectKind {
+    BigWords,
+    Lines,
+    WordWall,
+    Tunnel,
+    Trails,
+    ColourFlip,
+    Travel,
+    Karaoke,
+    MatchCut,
+}
+
+impl EffectKind {
+    pub const ALL: [EffectKind; 9] = [
+        EffectKind::BigWords,
+        EffectKind::Lines,
+        EffectKind::WordWall,
+        EffectKind::Tunnel,
+        EffectKind::Trails,
+        EffectKind::ColourFlip,
+        EffectKind::Travel,
+        EffectKind::Karaoke,
+        EffectKind::MatchCut,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            EffectKind::BigWords => "Big words",
+            EffectKind::Lines => "Full lines",
+            EffectKind::WordWall => "Word wall",
+            EffectKind::Tunnel => "Tunnel",
+            EffectKind::Trails => "Trails",
+            EffectKind::ColourFlip => "Colour flip",
+            EffectKind::Travel => "Moving words",
+            EffectKind::Karaoke => "Karaoke",
+            EffectKind::MatchCut => "Match cut",
+        }
+    }
+
+    fn of(e: Effect) -> Option<Self> {
+        Some(match e {
+            Effect::PunchZoom | Effect::WordFocus | Effect::LetterFocus => EffectKind::BigWords,
+            Effect::EditorialHighlight => EffectKind::Lines,
+            Effect::RepetitionWall => EffectKind::WordWall,
+            Effect::GeometryTunnel => EffectKind::Tunnel,
+            Effect::MotionTrails => EffectKind::Trails,
+            Effect::GradientInvert => EffectKind::ColourFlip,
+            Effect::CrossScreenDrop
+            | Effect::CrossScreenRise
+            | Effect::CrossScreenSlide
+            | Effect::CrossScreenBounce
+            | Effect::SeamSpan => EffectKind::Travel,
+            Effect::Karaoke => EffectKind::Karaoke,
+            Effect::MatchCut => EffectKind::MatchCut,
+            Effect::Title | Effect::Ambient => return None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Amount {
+    Off,
+    #[default]
+    Normal,
+    More,
+}
+
+impl Amount {
+    pub fn next(self) -> Self {
+        match self {
+            Amount::Normal => Amount::More,
+            Amount::More => Amount::Off,
+            Amount::Off => Amount::Normal,
+        }
+    }
+}
+
+/// How often the mixed styles use each effect group. Serialized as a table
+/// that lists only what differs from `normal`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(
+    from = "BTreeMap<EffectKind, Amount>",
+    into = "BTreeMap<EffectKind, Amount>"
+)]
+pub struct EffectMix([Amount; EffectKind::ALL.len()]);
+
+impl EffectMix {
+    pub fn get(&self, k: EffectKind) -> Amount {
+        self.0[k as usize]
+    }
+    pub fn set(&mut self, k: EffectKind, a: Amount) {
+        self.0[k as usize] = a;
+    }
+    fn weight(&self, e: Effect) -> u32 {
+        match EffectKind::of(e).map(|k| self.get(k)) {
+            Some(Amount::Off) => 0,
+            Some(Amount::More) => 4,
+            _ => 1,
+        }
+    }
+}
+
+impl From<BTreeMap<EffectKind, Amount>> for EffectMix {
+    fn from(m: BTreeMap<EffectKind, Amount>) -> Self {
+        let mut mix = Self::default();
+        m.into_iter().for_each(|(k, a)| mix.set(k, a));
+        mix
+    }
+}
+
+impl From<EffectMix> for BTreeMap<EffectKind, Amount> {
+    fn from(mix: EffectMix) -> Self {
+        EffectKind::ALL
+            .into_iter()
+            .map(|k| (k, mix.get(k)))
+            .filter(|(_, a)| *a != Amount::Normal)
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct PlannerConfig {
     pub preset: Preset,
     #[serde(default)]
     pub theme: Theme,
+    /// Karaoke and match cut have one effect and ignore this.
+    #[serde(default)]
+    pub mix: EffectMix,
 }
 
 impl PlannerConfig {
@@ -109,6 +271,7 @@ impl PlannerConfig {
             PLANNER_VERSION.as_bytes(),
             format!("{:?}", self.preset).as_bytes(),
             format!("{:?}", self.theme).as_bytes(),
+            format!("{:?}", self.mix).as_bytes(),
         ])
     }
 }
@@ -172,6 +335,93 @@ pub const MONO_PALETTES: [Palette; 3] = [
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ProceduralPlanner;
+
+/// Plan an existing timeline again in another style, from the lyrics it
+/// already carries. Gives the same result as planning the track from scratch.
+pub fn restyle(tl: &Timeline, config: &PlannerConfig) -> Result<Timeline, PlannerError> {
+    let track = Track {
+        key: tl.track_key.clone(),
+        title: tl.title.clone(),
+        artists: vec![tl.artists.clone()],
+        album: None,
+        duration_ms: Some(tl.duration_ms),
+        art: None,
+    };
+    let lyrics = TimedLyrics {
+        lines: tl.lines.clone(),
+        instrumental: tl.instrumental,
+        fingerprint: tl.source_fingerprint.clone(),
+        format: String::new(),
+    };
+    ProceduralPlanner.plan(&track, Some(&lyrics), config)
+}
+
+/// Words of a line without case and punctuation, to recognise repeats.
+fn plain_text(line: &TimedLine) -> String {
+    line.words
+        .iter()
+        .map(|w| {
+            w.text
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect::<String>()
+        })
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Which lines belong to a chorus: two or more consecutive lines that come
+/// back later. All false when the song has no such structure (nothing or
+/// nearly everything repeats).
+fn chorus_lines(texts: &[String]) -> Vec<bool> {
+    let mut starts: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
+    for (i, w) in texts.windows(2).enumerate() {
+        if !w[0].is_empty() && !w[1].is_empty() {
+            starts.entry((&w[0], &w[1])).or_default().push(i);
+        }
+    }
+    let mut chorus = vec![false; texts.len()];
+    for at in starts.values() {
+        // The same pair again, not only a line repeated back to back.
+        if at[at.len() - 1] - at[0] >= 2 {
+            for i in at {
+                chorus[*i] = true;
+                chorus[i + 1] = true;
+            }
+        }
+    }
+    let n = chorus.iter().filter(|c| **c).count();
+    if n * 5 > texts.len() * 4 {
+        chorus.fill(false);
+    }
+    chorus
+}
+
+/// Part of the song a line belongs to, when the planner can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Section {
+    Unknown,
+    Verse,
+    Chorus,
+}
+
+impl Section {
+    /// Adaptive keeps verses calm and saves the big effects for the chorus.
+    fn weight(self, e: Effect) -> u32 {
+        use Effect::*;
+        let calm = matches!(
+            e,
+            EditorialHighlight | WordFocus | GeometryTunnel | Karaoke | LetterFocus
+        );
+        match (self, calm) {
+            (Section::Unknown, _) => 1,
+            (Section::Verse, true) | (Section::Chorus, false) => 3,
+            _ => 1,
+        }
+    }
+}
 
 struct Chunk {
     line: usize,
@@ -365,9 +615,6 @@ fn candidates(
             }
         }
     }
-    if c.is_empty() {
-        c.push((WordFocus, 1));
-    }
     c
 }
 
@@ -497,6 +744,14 @@ impl TimelinePlanner for ProceduralPlanner {
         let mut recent: Vec<Effect> = Vec::new();
         let mut last_bg_change = 0u64;
         let mut was_print = false;
+        let texts: Vec<String> = lines.iter().map(plain_text).collect();
+        let chorus = match config.preset {
+            Preset::Adaptive => chorus_lines(&texts),
+            _ => vec![false; lines.len()],
+        };
+        let has_chorus = chorus.contains(&true);
+        // A chorus line looks the same every time it returns.
+        let mut looks: HashMap<(&str, usize), (Effect, Palette, usize, u32)> = HashMap::new();
         for (i, c) in chunks.iter().enumerate() {
             let line = &lines[c.line];
             let words: Vec<&str> = line.words[c.first..c.end]
@@ -512,7 +767,8 @@ impl TimelinePlanner for ProceduralPlanner {
                 c.end_ms
             };
             let dur = end_ms - c.start_ms;
-            let repeated = c.first == 0 && !seen.insert(line.text.as_str());
+            // A word wall suits a line that repeats (known ahead for a chorus).
+            let repeated = c.first == 0 && (!seen.insert(line.text.as_str()) || chorus[c.line]);
             let emphasis = line.text.ends_with('!')
                 || words.iter().any(|w| {
                     w.chars().count() > 2
@@ -521,11 +777,33 @@ impl TimelinePlanner for ProceduralPlanner {
                 });
             let held = c.start_ms.saturating_sub(last_bg_change) >= MIN_BACKGROUND_HOLD_MS;
             let mut cands = candidates(&words, dur, repeated, emphasis, config.preset);
-            if !match_cut && !held {
-                // Going to paper changes the background.
-                cands.retain(|(e, _)| *e != Effect::MatchCut);
+            let section = match (has_chorus, chorus[c.line]) {
+                (false, _) => Section::Unknown,
+                (_, false) => Section::Verse,
+                (_, true) => Section::Chorus,
+            };
+            if config.preset.is_mixed() {
+                for (e, w) in &mut cands {
+                    *w *= config.mix.weight(*e) * section.weight(*e);
+                    if *e == Effect::MatchCut && !held {
+                        *w = 0; // going to paper changes the background
+                    }
+                }
+                cands.retain(|(_, w)| *w > 0);
+                if cands.is_empty() {
+                    cands.push((Effect::WordFocus, 1));
+                }
             }
-            let effect = pick(&mut rng, &cands, &recent);
+            // The same line sung twice in a row still changes effect.
+            let echo = i > 0 && texts[chunks[i - 1].line] == texts[c.line];
+            let look_key = (texts[c.line].as_str(), c.first);
+            let look = (section == Section::Chorus)
+                .then(|| looks.get(&look_key).copied())
+                .flatten()
+                .filter(|(e, ..)| {
+                    cands.iter().any(|(c, _)| c == e) && (!echo || recent.last() != Some(e))
+                });
+            let effect = look.map_or_else(|| pick(&mut rng, &cands, &recent), |l| l.0);
             recent.push(effect);
             if recent.len() > 2 {
                 recent.remove(0);
@@ -536,19 +814,33 @@ impl TimelinePlanner for ProceduralPlanner {
                 && held
                 && (dur >= MIN_BACKGROUND_HOLD_MS || was_print)
             {
-                palette_idx = (palette_idx + 1 + rng.below(palettes.len() - 1)) % palettes.len();
+                palette_idx = match look {
+                    Some(l) => l.2,
+                    None => (palette_idx + 1 + rng.below(palettes.len() - 1)) % palettes.len(),
+                };
                 last_bg_change = c.start_ms;
             }
             was_print = effect == Effect::MatchCut && !match_cut;
-            let palette = if was_print {
+            let palette = if let (Some(l), true) = (look, was_print) {
+                l.1
+            } else if was_print {
                 let print = print_palettes(config.theme);
                 print[rng.below(print.len())]
             } else {
                 palettes[palette_idx]
             };
-            let intensity = ((0.55 + 0.45 * rng.unit() + if emphasis { 0.15 } else { 0.0 })
+            let lift = match section {
+                Section::Unknown => 0.0,
+                Section::Verse => -0.15,
+                Section::Chorus => 0.25,
+            };
+            let intensity = ((0.55 + 0.45 * rng.unit() + lift + if emphasis { 0.15 } else { 0.0 })
                 * preset_scale)
                 .clamp(0.0, 1.0);
+            let variant = look.map_or_else(|| rng.below(8) as u32, |l| l.3);
+            looks
+                .entry(look_key)
+                .or_insert((effect, palette, palette_idx, variant));
             push(
                 &mut scenes,
                 Scene {
@@ -561,7 +853,7 @@ impl TimelinePlanner for ProceduralPlanner {
                     palette,
                     intensity,
                     transition_ms: (dur / 4).clamp(120, 400) as u32,
-                    variant: rng.below(8) as u32,
+                    variant,
                 },
             );
             if end_ms < next_start {
@@ -794,6 +1086,7 @@ mod tests {
         let cfg = PlannerConfig {
             preset: Preset::Karaoke,
             theme: Theme::Dark,
+            ..Default::default()
         };
         let t = ProceduralPlanner
             .plan(&track(Some(30_000)), Some(&lyrics), &cfg)
@@ -819,8 +1112,8 @@ mod tests {
                 .collect();
             let (lyrics, _) = parse_lrc(&src, Some(360_000)).unwrap();
             let cfg = PlannerConfig {
-                preset: Preset::Adaptive,
                 theme,
+                ..Default::default()
             };
             let t = ProceduralPlanner
                 .plan(&track(Some(360_000)), Some(&lyrics), &cfg)
@@ -845,6 +1138,140 @@ mod tests {
                     assert!(last.is_none_or(|l| at - l >= MIN_BACKGROUND_HOLD_MS));
                     last = Some(at);
                 }
+            }
+        }
+    }
+
+    /// Placeholder song: verse, chorus, verse, chorus, verse, chorus.
+    fn structured() -> TimedLyrics {
+        let chorus = ["shine on and on", "we are here tonight", "Go higher!"];
+        let mut src = String::new();
+        let mut t = 1;
+        for part in 0..3 {
+            for i in 0..6 {
+                src += &format!("[00:{t:02}.00]verse {part} says thing number {i}\n");
+                t += 2;
+            }
+            for l in chorus {
+                src += &format!("[00:{t:02}.00]{l}\n");
+                t += 2;
+            }
+        }
+        parse_lrc(&src, Some(60_000)).unwrap().0
+    }
+
+    #[test]
+    fn chorus_is_found_only_in_structured_songs() {
+        let text =
+            |l: &TimedLyrics| chorus_lines(&l.lines.iter().map(plain_text).collect::<Vec<_>>());
+        let found = text(&structured());
+        let expected: Vec<bool> = (0..27).map(|i| i % 9 >= 6).collect();
+        assert_eq!(found, expected);
+        let of = |v: &[&str]| chorus_lines(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert!(!of(&["a", "b", "c", "d"]).contains(&true), "no repeats");
+        assert!(!of(&["a", "b", "a", "b"]).contains(&true), "all repeats");
+        assert!(!of(&["a", "a", "b", "c", "d"]).contains(&true), "echo");
+        assert!(of(&[]).is_empty() && !of(&["a"])[0]);
+    }
+
+    #[test]
+    fn adaptive_keeps_the_chorus_look_and_saves_big_effects_for_it() {
+        let lyrics = structured();
+        let calm = |e: Effect| Section::Verse.weight(e) > 1;
+        let (mut calm_verse, mut verse, mut calm_chorus, mut chorus) = (0, 0, 0, 0);
+        for id in 0..20 {
+            let mut track = track(Some(60_000));
+            track.key.id = format!("song-{id}");
+            let t = ProceduralPlanner
+                .plan(&track, Some(&lyrics), &PlannerConfig::default())
+                .unwrap();
+            let at = |line: u32| {
+                let s = t.scenes.iter().find(|s| s.line == Some(line)).unwrap();
+                (s.effect, s.palette, s.variant)
+            };
+            // Lines 1 and 2 of the chorus always follow the same line.
+            for l in [7, 8] {
+                assert_eq!(at(l), at(l + 9), "song {id} line {l}");
+                assert_eq!(at(l), at(l + 18), "song {id} line {l}");
+            }
+            for s in t.scenes.iter().filter(|s| s.line.is_some()) {
+                let c = usize::from(calm(s.effect));
+                if s.line.unwrap() % 9 >= 6 {
+                    (calm_chorus, chorus) = (calm_chorus + c, chorus + 1);
+                } else {
+                    (calm_verse, verse) = (calm_verse + c, verse + 1);
+                }
+            }
+        }
+        assert!(
+            calm_verse * 2 > verse,
+            "{calm_verse} of {verse} verse lines calm"
+        );
+        assert!(
+            calm_chorus * 4 < chorus,
+            "{calm_chorus} of {chorus} chorus lines calm"
+        );
+    }
+
+    #[test]
+    fn effect_mix_turns_groups_off_and_up() {
+        let lyrics = structured();
+        let count = |mix: EffectMix, kind| {
+            let cfg = PlannerConfig {
+                mix,
+                ..Default::default()
+            };
+            (0..20)
+                .flat_map(|id| {
+                    let mut track = track(Some(60_000));
+                    track.key.id = format!("song-{id}");
+                    ProceduralPlanner
+                        .plan(&track, Some(&lyrics), &cfg)
+                        .unwrap()
+                        .scenes
+                })
+                .filter(|s| EffectKind::of(s.effect) == Some(kind))
+                .count()
+        };
+        for kind in EffectKind::ALL {
+            let [off, normal, more] = [Amount::Off, Amount::Normal, Amount::More].map(|a| {
+                let mut mix = EffectMix::default();
+                mix.set(kind, a);
+                count(mix, kind)
+            });
+            assert!(
+                off == 0 && normal > 0 && more > normal,
+                "{kind:?} {off} {normal} {more}"
+            );
+        }
+        // Everything off still shows the words.
+        let mut none = EffectMix::default();
+        EffectKind::ALL
+            .into_iter()
+            .for_each(|k| none.set(k, Amount::Off));
+        assert!(count(none, EffectKind::BigWords) > 0);
+        // Only the differences are written.
+        let mut mix = EffectMix::default();
+        mix.set(EffectKind::MatchCut, Amount::More);
+        let json = serde_json::to_string(&mix).unwrap();
+        assert_eq!(json, r#"{"match_cut":"more"}"#);
+        assert_eq!(serde_json::from_str::<EffectMix>(&json).unwrap(), mix);
+    }
+
+    #[test]
+    fn restyle_equals_planning_from_scratch() {
+        let (lyrics, _) = parse_lrc(LRC, Some(30_000)).unwrap();
+        for lyrics in [Some(&lyrics), None] {
+            for dur in [Some(30_000), None] {
+                let plan =
+                    |cfg: &PlannerConfig| ProceduralPlanner.plan(&track(dur), lyrics, cfg).unwrap();
+                let to = PlannerConfig {
+                    preset: Preset::MatchCut,
+                    theme: Theme::Dark,
+                    ..Default::default()
+                };
+                let from = plan(&PlannerConfig::default());
+                assert_eq!(restyle(&from, &to).unwrap(), plan(&to));
             }
         }
     }

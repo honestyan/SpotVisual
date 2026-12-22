@@ -3,6 +3,7 @@
 //! [`Backend`] for a session and switches to the visualizer; Esc comes back.
 
 use crate::{Cfg, EngineLink, LayoutMode, Link, RenderConfig, Shell};
+use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::input_focus::tab_navigation::{TabGroup, TabIndex};
 use bevy::input_focus::{AutoFocus, InputFocus};
 use bevy::picking::hover::Hovered;
@@ -10,7 +11,7 @@ use bevy::prelude::*;
 use bevy::text::EditableText;
 use bevy::ui::{InteractionDisabled, Pressed};
 use bevy::ui_widgets::{Activate, Button as UiButton, TextInput};
-use spotvisual_core::planner::{Preset, Theme};
+use spotvisual_core::planner::{Amount, EffectKind, EffectMix, PlannerConfig, Preset, Theme};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -60,6 +61,8 @@ pub struct HomeStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Source {
     Spotify,
+    /// Any other media player on this computer (MPRIS).
+    Players,
     Playlist,
     Demo,
 }
@@ -83,6 +86,8 @@ pub struct Choices {
     pub preset: Preset,
     /// Colour family.
     pub theme: Theme,
+    /// Effect groups used more, or not at all, by the mixed styles.
+    pub mix: EffectMix,
 }
 
 pub struct StartRequest {
@@ -105,6 +110,13 @@ pub(crate) struct Home {
 }
 
 impl Home {
+    /// Keep a style picked during a session as the home-screen choice.
+    pub(crate) fn save_style(&mut self, style: &PlannerConfig) {
+        self.choices.preset = style.preset;
+        self.choices.theme = style.theme;
+        self.backend.save_choices(&self.choices);
+    }
+
     pub(crate) fn new(backend: Arc<dyn Backend>) -> Self {
         let choices = backend.status().choices;
         Self {
@@ -134,6 +146,8 @@ enum Action {
     SpotifyOffset(i64),
     Style(Preset),
     Colours(Theme),
+    /// Cycle an effect group: normal, more, off.
+    Mix(EffectKind),
 }
 
 #[derive(Component)]
@@ -168,7 +182,7 @@ pub(crate) fn plugin(app: &mut App) {
         .resource_mut::<Assets<Font>>()
         .insert(AssetId::default(), Font::from_bytes(UI_FONT.to_vec()));
     app.add_systems(PostStartup, spawn_home)
-        .add_systems(Update, refresh_home)
+        .add_systems(Update, (refresh_home, scroll_home))
         .add_observer(on_activate);
 }
 
@@ -246,7 +260,7 @@ fn spawn_home(
         .id();
     let title = (
         Text::new("SpotVisual"),
-        TextFont::from(font.0.clone()).with_font_size(FontSize::Px(64.0)),
+        TextFont::from(font.0.clone()).with_font_size(FontSize::Px(48.0)),
         TextColor(TEXT),
     );
     let root = commands
@@ -258,7 +272,7 @@ fn spawn_home(
                 flex_direction: FlexDirection::Column,
                 align_items: AlignItems::Center,
                 overflow: Overflow::scroll_y(),
-                padding: UiRect::axes(px(24), px(28)),
+                padding: UiRect::axes(px(24), px(16)),
                 ..default()
             },
             BackgroundColor(BG),
@@ -267,8 +281,8 @@ fn spawn_home(
         .with_children(|r| {
             r.spawn(Node {
                 flex_direction: FlexDirection::Column,
-                row_gap: px(14),
-                width: px(720),
+                row_gap: px(12),
+                width: px(960),
                 max_width: percent(100),
                 ..default()
             })
@@ -347,10 +361,17 @@ fn spawn_home(
                 col.spawn(card("PLAY")).with_children(|c| {
                     c.spawn(row()).with_children(|r| {
                         r.spawn(button(Action::Start(Source::Spotify), "Spotify (now playing)"));
+                        r.spawn(button(Action::Start(Source::Players), "Other players"));
                         r.spawn(button(Action::Start(Source::Playlist), "Local playlist"));
                         r.spawn(button(Action::ChoosePlaylist, "Choose playlist…"));
                         r.spawn(button(Action::Start(Source::Demo), "Demo"));
                     });
+                    c.spawn(label(
+                        "Other players: follows VLC, mpv, a browser and most other players on this \
+                         computer. Song titles and artists are looked up on lrclib.net for lyrics.",
+                        13.0,
+                        MUTED,
+                    ));
                     c.spawn((PlaylistText, label("", 14.0, MUTED)));
                 });
 
@@ -360,27 +381,36 @@ fn spawn_home(
                         r.spawn(button(Action::Visual(VisualChoice::Lyrics), "Lyrics"));
                         r.spawn(button(Action::Visual(VisualChoice::Hybrid), "Lyrics + MilkDrop"));
                         r.spawn(button(Action::Visual(VisualChoice::Milkdrop), "MilkDrop"));
-                    });
-                    c.spawn(row()).with_children(|r| {
+                        r.spawn(Node {
+                            width: px(14),
+                            ..default()
+                        });
                         r.spawn(button(Action::Layout(LayoutMode::Single), "One screen"));
                         r.spawn(button(Action::Layout(LayoutMode::SharedCanvas), "Across screens"));
                         r.spawn(button(Action::Layout(LayoutMode::Independent), "Each screen"));
                     });
                     c.spawn(row()).with_children(|r| {
                         r.spawn(label("Style", 16.0, TEXT));
-                        r.spawn(button(Action::Style(Preset::Adaptive), "Adaptive"));
-                        r.spawn(button(Action::Style(Preset::Calm), "Calm"));
-                        r.spawn(button(Action::Style(Preset::Energetic), "Club"));
-                        r.spawn(button(Action::Style(Preset::Karaoke), "Karaoke"));
-                        r.spawn(button(Action::Style(Preset::MatchCut), "Match cut"));
+                        for p in Preset::ALL {
+                            r.spawn(button(Action::Style(p), p.label()));
+                        }
+                    });
+                    c.spawn(row()).with_children(|r| {
+                        r.spawn(label("Mix", 16.0, TEXT));
+                        for k in EffectKind::ALL {
+                            r.spawn(button(Action::Mix(k), k.label()));
+                        }
+                        r.spawn(label("Click for more, again for off.", 13.0, MUTED));
                     });
                     c.spawn(row()).with_children(|r| {
                         r.spawn(label("Colours", 16.0, TEXT));
-                        r.spawn(button(Action::Colours(Theme::Vivid), "Vivid"));
-                        r.spawn(button(Action::Colours(Theme::Dark), "Dark"));
-                        r.spawn(button(Action::Colours(Theme::Mono), "Mono"));
-                    });
-                    c.spawn(row()).with_children(|r| {
+                        for t in Theme::ALL {
+                            r.spawn(button(Action::Colours(t), t.label()));
+                        }
+                        r.spawn(Node {
+                            width: px(14),
+                            ..default()
+                        });
                         r.spawn(button(Action::Fullscreen, "Fullscreen"));
                         r.spawn(button(Action::ReducedMotion, "Reduced motion"));
                     });
@@ -393,6 +423,29 @@ fn spawn_home(
     home.camera = Some(camera);
 }
 
+/// Mouse wheel, for windows too small for the whole page.
+fn scroll_home(
+    home: Res<Home>,
+    shell: Res<Shell>,
+    mut wheel: MessageReader<MouseWheel>,
+    mut nodes: Query<(&mut ScrollPosition, &ComputedNode)>,
+) {
+    let delta: f32 = wheel
+        .read()
+        .map(|e| match e.unit {
+            MouseScrollUnit::Line => e.y * 40.0,
+            MouseScrollUnit::Pixel => e.y,
+        })
+        .sum();
+    if shell.running || delta == 0.0 {
+        return;
+    }
+    if let Some((mut pos, node)) = home.root.and_then(|r| nodes.get_mut(r).ok()) {
+        let hidden = (node.content_size().y - node.size().y) * node.inverse_scale_factor();
+        pos.y = (pos.y - delta).clamp(0.0, hidden.max(0.0));
+    }
+}
+
 #[allow(clippy::type_complexity)]
 fn refresh_home(
     home: Res<Home>,
@@ -403,6 +456,7 @@ fn refresh_home(
         Query<&mut Text, With<PlaylistText>>,
         Query<&mut Text, With<MessageText>>,
         Query<&mut Text, With<SpotifyOffsetText>>,
+        Query<&mut Text>, // button captions
     )>,
     mut id_row: Query<&mut Node, With<ClientIdRow>>,
     mut buttons: Query<(
@@ -492,6 +546,7 @@ fn refresh_home(
             Action::ReducedMotion => (true, c.reduced_motion),
             Action::Style(p) => (true, c.preset == p),
             Action::Colours(t) => (true, c.theme == t),
+            Action::Mix(k) => (c.preset.is_mixed(), c.mix.get(k) == Amount::More),
             _ => (true, false),
         };
         if enabled == disabled {
@@ -499,6 +554,16 @@ fn refresh_home(
                 commands.entity(e).remove::<InteractionDisabled>();
             } else {
                 commands.entity(e).insert(InteractionDisabled);
+            }
+        }
+        if let Action::Mix(k) = *action {
+            let caption = mix_label(k, c.mix.get(k));
+            for kid in kids {
+                if let Ok(mut t) = texts.p4().get_mut(*kid)
+                    && t.0 != caption
+                {
+                    t.0.clone_from(&caption);
+                }
             }
         }
         let color = match (enabled, selected) {
@@ -562,6 +627,10 @@ fn on_activate(
         Action::ReducedMotion => home.choices.reduced_motion = !home.choices.reduced_motion,
         Action::Style(p) => home.choices.preset = p,
         Action::Colours(t) => home.choices.theme = t,
+        Action::Mix(k) => {
+            let next = home.choices.mix.get(k).next();
+            home.choices.mix.set(k, next);
+        }
         Action::SpotifyOffset(d) => {
             home.choices.spotify_offset_ms =
                 (home.choices.spotify_offset_ms + d).clamp(-MAX_OFFSET_MS, MAX_OFFSET_MS);
@@ -588,8 +657,17 @@ fn on_activate(
             | Action::SpotifyOffset(_)
             | Action::Style(_)
             | Action::Colours(_)
+            | Action::Mix(_)
     ) {
         backend.save_choices(&home.choices);
+    }
+}
+
+fn mix_label(k: EffectKind, a: Amount) -> String {
+    match a {
+        Amount::Off => format!("{}: off", k.label()),
+        Amount::Normal => k.label().into(),
+        Amount::More => format!("{}: more", k.label()),
     }
 }
 

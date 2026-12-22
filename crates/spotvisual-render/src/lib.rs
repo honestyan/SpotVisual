@@ -18,6 +18,7 @@ use bevy::window::{
 use bevy::winit::{UpdateMode, WinitSettings};
 use spotvisual_core::clock::{ClockConfig, PlaybackClock};
 use spotvisual_core::compose::{self, ComposeOptions, Frame, MAX_RECTS, MAX_TEXTS, Rgba, Viewport};
+use spotvisual_core::planner::{PlannerConfig, Preset, Theme, restyle};
 use spotvisual_core::timeline::Timeline;
 use spotvisual_core::topology::{DisplaySpec, DisplayTopology, GlobalRect, Rotation};
 use spotvisual_core::{DisplayProfile, PreparationState, QueueSnapshot, TrackKey};
@@ -75,6 +76,8 @@ pub struct RenderConfig {
     pub exit_after: Option<Duration>,
     /// The lyrics source can switch to another match (L key).
     pub lyrics_matches: bool,
+    /// Style and colours the engine plans with; V and C change them live.
+    pub style: PlannerConfig,
 }
 
 pub struct EngineLink {
@@ -189,6 +192,7 @@ struct Settings {
     fullscreen: bool,
     /// Current playback device, when per-device offsets are on.
     device: Option<String>,
+    style: PlannerConfig,
 }
 
 const FLASH: Duration = Duration::from_secs(2);
@@ -308,7 +312,28 @@ fn settings_from(cfg: &RenderConfig) -> Settings {
         flash: None,
         fullscreen: cfg.fullscreen,
         device: None,
+        style: cfg.style.clone(),
     }
+}
+
+/// The timeline in the wanted style. The engine keeps planning in the style
+/// it started with; planning again takes well under a millisecond.
+fn in_style(tl: Arc<Timeline>, style: &PlannerConfig) -> Arc<Timeline> {
+    if tl.config_hash == style.hash() {
+        return tl;
+    }
+    match restyle(&tl, style) {
+        Ok(t) => Arc::new(t),
+        Err(e) => {
+            tracing::warn!("could not change the style: {e}");
+            tl
+        }
+    }
+}
+
+fn next_of<T: Copy + PartialEq>(all: &[T], current: T) -> T {
+    let i = all.iter().position(|t| *t == current).unwrap_or(0);
+    all[(i + 1) % all.len()]
 }
 
 fn new_playback() -> Playback {
@@ -817,7 +842,7 @@ fn ingest(
                     "observation"
                 );
                 if let Some(d) = link.devices.as_ref()
-                    && snap.source_id != "spotify:none"
+                    && !snap.source_id.ends_with(":none")
                     && settings.device.as_deref() != Some(snap.source_id.as_str())
                 {
                     settings.device = Some(snap.source_id.clone());
@@ -843,6 +868,7 @@ fn ingest(
                 if pb.clock.track_key() == Some(&key) {
                     pb.announced = None; // new lyrics for the current track
                 }
+                let timeline = in_style(timeline, &settings.style);
                 if pb.timelines.insert(key.clone(), timeline).is_none() {
                     pb.inserted.push_back(key);
                 }
@@ -911,6 +937,8 @@ fn input(
     mut exit: MessageWriter<AppExit>,
     shell: Res<Shell>,
     mut commands: Commands,
+    mut pb: ResMut<Playback>,
+    home: Option<ResMut<home::Home>>,
 ) {
     if !shell.running {
         return; // home screen: keys belong to the UI
@@ -993,6 +1021,30 @@ fn input(
         settings.reduced_motion = !settings.reduced_motion;
         let m = if settings.reduced_motion { "on" } else { "off" };
         flash(&mut settings, format!("Reduced motion {m}"), FLASH);
+    }
+    let (v, c) = (
+        keys.just_pressed(KeyCode::KeyV),
+        keys.just_pressed(KeyCode::KeyC),
+    );
+    if v || c {
+        if v {
+            settings.style.preset = next_of(&Preset::ALL, settings.style.preset);
+        }
+        if c {
+            settings.style.theme = next_of(&Theme::ALL, settings.style.theme);
+        }
+        for tl in pb.timelines.values_mut() {
+            *tl = in_style(tl.clone(), &settings.style);
+        }
+        if let Some(mut h) = home {
+            h.save_style(&settings.style);
+        }
+        let msg = format!(
+            "Style: {} · Colours: {}",
+            settings.style.preset.label(),
+            settings.style.theme.label()
+        );
+        flash(&mut settings, msg, FLASH);
     }
     if keys.just_pressed(KeyCode::KeyL) {
         send(PlayerCommand::NextLyricsMatch);
@@ -1600,7 +1652,7 @@ fn overlay(
         if let Some(s) = &pb.status {
             lines.push(format!("status: {s}"));
         }
-        lines.push("Tab overlay · ←/→ offset · R reduced motion · F11 fullscreen · Space pause · N/P skip · [ ] seek · O/S reorder · L lyrics match · Q quit".into());
+        lines.push("Tab overlay · ←/→ offset · R reduced motion · V style · C colours · F11 fullscreen · Space pause · N/P skip · [ ] seek · O/S reorder · L lyrics match · Q quit".into());
         Some(lines.join("\n"))
     } else {
         settings.flash.as_ref().map(|(m, _)| m.clone())
@@ -1689,6 +1741,70 @@ fn diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn style_keys_cycle_and_replan() {
+        assert_eq!(next_of(&Theme::ALL, Theme::Mono), Theme::Vivid);
+        assert_eq!(next_of(&Preset::ALL, Preset::Adaptive), Preset::Calm);
+        let demo = &spotvisual_engine::demo::demo_tracks(Duration::from_secs(20))[0];
+        let from = PlannerConfig::default();
+        let planner = spotvisual_core::planner::ProceduralPlanner;
+        let tl =
+            spotvisual_core::planner::TimelinePlanner::plan(&planner, &demo.track, None, &from);
+        let tl = Arc::new(tl.unwrap());
+        assert!(Arc::ptr_eq(&in_style(tl.clone(), &from), &tl), "unchanged");
+        let dark = PlannerConfig {
+            theme: Theme::Dark,
+            ..from
+        };
+        assert_eq!(in_style(tl, &dark).config_hash, dark.hash());
+    }
+
+    #[test]
+    fn v_and_c_keys_restyle_the_loaded_timelines() {
+        let demo = &spotvisual_engine::demo::demo_tracks(Duration::from_secs(20))[0];
+        let style = PlannerConfig::default();
+        let planner = spotvisual_core::planner::ProceduralPlanner;
+        let tl =
+            spotvisual_core::planner::TimelinePlanner::plan(&planner, &demo.track, None, &style);
+        let mut pb = new_playback();
+        pb.timelines
+            .insert(demo.track.key.clone(), Arc::new(tl.unwrap()));
+        let mut app = App::new();
+        app.add_message::<AppExit>()
+            .insert_resource(pb)
+            .insert_resource(Link(Mutex::new(idle_link())))
+            .insert_resource(Stages::default())
+            .insert_resource(Shell {
+                running: true,
+                has_home: false,
+            })
+            .insert_resource(Settings {
+                offset_ms: 0,
+                reduced_motion: false,
+                overlay: false,
+                flash: None,
+                fullscreen: false,
+                device: None,
+                style,
+            })
+            .add_systems(Update, input);
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::KeyV);
+        keys.press(KeyCode::KeyC);
+        app.insert_resource(keys);
+        app.update();
+        let want = PlannerConfig {
+            preset: Preset::Calm,
+            theme: Theme::Dark,
+            ..Default::default()
+        };
+        let world = app.world();
+        let flash = &world.resource::<Settings>().flash;
+        assert_eq!(flash.as_ref().unwrap().0, "Style: Calm · Colours: Dark");
+        let tl = &world.resource::<Playback>().timelines[&demo.track.key];
+        assert_eq!(tl.config_hash, want.hash());
+    }
 
     #[test]
     fn cover_rect_crops_without_stretching() {
