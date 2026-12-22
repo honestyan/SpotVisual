@@ -18,7 +18,8 @@ By participating you agree to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## Development setup
 
-SpotVisual targets Linux (Ubuntu 24.04 is the reference system). The Rust
+SpotVisual targets Linux first (Ubuntu 24.04 is the reference system); CI also
+checks and tests it on Windows and macOS. The Rust
 toolchain is pinned in `rust-toolchain.toml`; `rustup` installs it on first
 build. Install the system packages listed under
 [Requirements](README.md#requirements-ubuntu-2404) in the README.
@@ -132,8 +133,10 @@ Keep each commit focused on one change, and make sure it builds.
 1. Bump `version` in the root `Cargo.toml`, run `cargo check` to refresh
    `Cargo.lock`, and commit as `chore(release): vX.Y.Z`.
 2. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z`.
-3. The Release workflow tests, builds the Linux x86_64 archive with its
-   SHA-256 file and publishes the GitHub release. `install.sh` always
+3. The Release workflow builds the packages for Linux, Windows and macOS with
+   their SHA-256 files and publishes the GitHub release once all of them are
+   ready. A pull request that changes the workflow or `packaging/` builds them
+   without publishing. `install.sh` always
    installs the latest release.
 
 ## License

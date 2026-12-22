@@ -1,6 +1,6 @@
 # SpotVisual — See the sound.
 
-SpotVisual is a native Rust desktop app for Linux. It shows song lyrics as full-screen kinetic typography. It renders every frame on the GPU with Bevy/wgpu. While one song plays, it prepares the animation timelines for the next songs in the background.
+SpotVisual is a native Rust desktop app. It is made for Linux and also builds for [Windows and macOS](#windows-and-macos). It shows song lyrics as full-screen kinetic typography. It renders every frame on the GPU with Bevy/wgpu. While one song plays, it prepares the animation timelines for the next songs in the background.
 
 <table>
 <tr>
@@ -52,6 +52,7 @@ SpotVisual is a native Rust desktop app for Linux. It shows song lyrics as full-
 | Lyrics folder, choosing another LRCLIB match (L), per-device offsets, session log | ✅ unit-tested; not yet tried in a real Spotify session |
 | Other media players (MPRIS) | ✅ tested over a private D-Bus and end to end with a simulated player that refreshes its position once per second; a real music player and Chrome were detected and followed, but their lyrics timing has not been judged by ear |
 | AppImage and Arch package (`spotvisual-bin`) | ✅ AppImage built and started on Ubuntu; package built, installed and started in an Arch container. Not published on the AUR yet. |
+| Windows and macOS builds | 🧪 experimental: every release is built, started and closed again on GitHub's machines. Nobody has used them on a real computer yet, so sound, several screens and the Spotify login are untested there. |
 | Optional AI planner, forced alignment | ⏭ not implemented (optional or future phases) |
 
 ## Requirements (Ubuntu 24.04)
@@ -83,6 +84,21 @@ The release build runs on desktops that already have Wayland or X11, ALSA/PipeWi
 
 * **AppImage:** download `SpotVisual-<version>-x86_64.AppImage`, make it executable (`chmod +x`) and run it. Nothing is installed.
 * **Arch Linux:** download `PKGBUILD` into an empty folder and run `makepkg -si`.
+
+### Windows and macOS
+
+Experimental, on the [releases page](https://github.com/honestyan/SpotVisual/releases) for versions after 0.4.0. The files are not signed with a paid certificate, so both systems warn you the first time. Only continue with a file from that page.
+
+* **Windows 10 or 11 (x86_64):** unpack `SpotVisual-<version>-windows-x86_64.zip` and open `spotvisual.exe`. If SmartScreen appears, choose *More info*, then *Run anyway*.
+* **macOS 11 or later (Apple silicon and Intel):** open `SpotVisual-<version>-macos-universal.dmg` and drag SpotVisual to *Applications*. The first start is refused; allow it under *System Settings › Privacy & Security › Open Anyway*.
+
+What works differently there:
+
+* *Other players* is missing: it uses MPRIS, which only Linux has. Spotify, local playlists and the demo are available.
+* MilkDrop is missing: the projectM part needs Linux graphics interfaces for now.
+* Settings are in `%APPDATA%\spotvisual\config` on Windows and `~/Library/Application Support/spotvisual` on macOS. `spotvisual doctor` prints the exact paths. The Spotify login is kept in the Windows Credential Manager or the macOS keychain.
+
+To build it yourself you only need [Rust](https://rustup.rs) and, on Windows, the Visual Studio C++ build tools: `cargo build --release -p spotvisual-app --bin spotvisual`.
 
 ### Build from source
 
