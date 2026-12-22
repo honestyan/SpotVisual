@@ -121,6 +121,7 @@ pub(crate) struct Home {
     root: Option<Entity>,
     camera: Option<Entity>,
     message: Option<String>,
+    advanced: bool,
     /// Arrangement as saved, unplugged monitors included.
     saved_screens: Vec<ScreenSetup>,
     /// Attached monitors as arranged.
@@ -167,6 +168,7 @@ impl Home {
             root: None,
             camera: None,
             message: None,
+            advanced: false,
         }
     }
 }
@@ -192,7 +194,10 @@ enum Action {
     Colours(Theme),
     /// Cycle an effect group: normal, more, off.
     Mix(EffectKind),
-    SleepTimer(u32),
+    /// Next length of the sleep timer.
+    SleepTimer,
+    /// Show or hide the rarely used settings.
+    Advanced,
     CheckUpdates,
     OpenUpdate,
     /// Use the selected monitor or leave it free.
@@ -212,13 +217,22 @@ struct ScreenMap;
 struct ScreenBox(usize);
 #[derive(Component)]
 struct ScreenText;
-#[derive(Component)]
-struct UpdateRow;
+/// Parts of the home screen that show only when they are of use.
+#[derive(Component, Clone, Copy)]
+enum When {
+    NeedsClientId,
+    LoggedOut,
+    LoggedIn,
+    /// Spotify is set up, logged in or not.
+    HasClientId,
+    UpdateOut,
+    MilkdropWorks,
+    ManyScreens,
+    Advanced,
+}
 
 #[derive(Component)]
 struct ClientIdInput;
-#[derive(Component)]
-struct ClientIdRow;
 #[derive(Component)]
 struct SpotifyStatusText;
 #[derive(Component)]
@@ -366,7 +380,7 @@ fn spawn_home(
                 ));
                 col.spawn(row()).with_child(button(Action::Go, ""));
                 col.spawn((MessageText, label("", 15.0, ACCENT)));
-                col.spawn((UpdateRow, row())).with_children(|r| {
+                col.spawn((When::UpdateOut, row())).with_children(|r| {
                     r.spawn(label("A new version of SpotVisual is out.", 15.0, ACCENT));
                     r.spawn(button(Action::OpenUpdate, "Open download page"));
                 });
@@ -374,7 +388,7 @@ fn spawn_home(
                 // Spotify
                 col.spawn(card("SPOTIFY")).with_children(|c| {
                     c.spawn((SpotifyStatusText, label("", 18.0, TEXT)));
-                    c.spawn((ClientIdRow, row())).with_children(|r| {
+                    c.spawn((When::NeedsClientId, row())).with_children(|r| {
                         r.spawn(label(
                             format!(
                                 "SpotVisual needs your own Spotify app. Create one in the Spotify developer \
@@ -406,31 +420,10 @@ fn spawn_home(
                         r.spawn(button(Action::OpenDashboard, "Open dashboard"));
                     });
                     c.spawn(row()).with_children(|r| {
-                        r.spawn(button(Action::Connect, "Log in with Spotify"));
-                        r.spawn(button(Action::Disconnect, "Log out"));
-                        r.spawn(button(Action::ChangeApp, "Change app ID"));
+                        r.spawn((When::LoggedOut, button(Action::Connect, "Log in with Spotify")));
+                        r.spawn((When::LoggedIn, button(Action::Disconnect, "Log out")));
+                        r.spawn((When::HasClientId, button(Action::ChangeApp, "Change app ID")));
                     });
-                    c.spawn(row()).with_children(|r| {
-                        r.spawn(label("Lyrics timing", 16.0, TEXT));
-                        r.spawn(button(Action::SpotifyOffset(-50), "−50 ms"));
-                        // Fixed width so the +50 button does not move as the value changes.
-                        r.spawn(Node {
-                            width: px(150),
-                            justify_content: JustifyContent::Center,
-                            ..default()
-                        })
-                        .with_child((SpotifyOffsetText, label("", 16.0, ACCENT)));
-                        r.spawn(button(Action::SpotifyOffset(50), "+50 ms"));
-                    });
-                    c.spawn(label(
-                        "Raise it if lyrics come after the singing, lower it if they come before. \
-                         Fine-tune during playback with ←/→ (Shift = 100 ms), then copy the shown \
-                         change here. Lyrics need spotify.synchronized_visuals_authorized in \
-                         config.toml (see README, Spotify policy); otherwise Spotify sessions show \
-                         the track title with ambient or MilkDrop visuals.",
-                        13.0,
-                        MUTED,
-                    ));
                 });
 
                 // Source
@@ -440,6 +433,7 @@ fn spawn_home(
                         r.spawn(button(Action::Start(Source::Playlist), "Local playlist"));
                         r.spawn(button(Action::ChoosePlaylist, "Choose playlist…"));
                         r.spawn(button(Action::Start(Source::Demo), "Demo"));
+                        r.spawn(button(Action::SleepTimer, ""));
                     });
                     c.spawn(label(
                         "Other players: follows VLC, mpv, a browser and most other players on this \
@@ -448,32 +442,15 @@ fn spawn_home(
                         MUTED,
                     ));
                     c.spawn((PlaylistText, label("", 14.0, MUTED)));
-                    c.spawn(row()).with_children(|r| {
-                        r.spawn(label("Sleep timer", 16.0, TEXT));
-                        for m in SleepTimer::STEPS {
-                            let caption = match m {
-                                0 => "Off".into(),
-                                m => format!("{m} min"),
-                            };
-                            r.spawn(button(Action::SleepTimer(m), &caption));
-                        }
-                        r.spawn(label("Pauses the song, then the screen may turn off.", 13.0, MUTED));
-                    });
                 });
 
                 // Visuals
                 col.spawn(card("VISUALS")).with_children(|c| {
-                    c.spawn(row()).with_children(|r| {
+                    c.spawn((When::MilkdropWorks, row())).with_children(|r| {
+                        r.spawn(label("Show", 16.0, TEXT));
                         r.spawn(button(Action::Visual(VisualChoice::Lyrics), "Lyrics"));
                         r.spawn(button(Action::Visual(VisualChoice::Hybrid), "Lyrics + MilkDrop"));
                         r.spawn(button(Action::Visual(VisualChoice::Milkdrop), "MilkDrop"));
-                        r.spawn(Node {
-                            width: px(14),
-                            ..default()
-                        });
-                        r.spawn(button(Action::Layout(LayoutMode::Single), "One screen"));
-                        r.spawn(button(Action::Layout(LayoutMode::SharedCanvas), "Across screens"));
-                        r.spawn(button(Action::Layout(LayoutMode::Independent), "Each screen"));
                     });
                     c.spawn(row()).with_children(|r| {
                         r.spawn(label("Style", 16.0, TEXT));
@@ -482,29 +459,20 @@ fn spawn_home(
                         }
                     });
                     c.spawn(row()).with_children(|r| {
-                        r.spawn(label("Mix", 16.0, TEXT));
-                        for k in EffectKind::ALL {
-                            r.spawn(button(Action::Mix(k), k.label()));
-                        }
-                        r.spawn(label("Click for more, again for off.", 13.0, MUTED));
-                    });
-                    c.spawn(row()).with_children(|r| {
                         r.spawn(label("Colours", 16.0, TEXT));
                         for t in Theme::ALL {
                             r.spawn(button(Action::Colours(t), t.label()));
                         }
-                        r.spawn(Node {
-                            width: px(14),
-                            ..default()
-                        });
-                        r.spawn(button(Action::Fullscreen, "Fullscreen"));
-                        r.spawn(button(Action::ReducedMotion, "Reduced motion"));
-                        r.spawn(button(Action::CheckUpdates, "Check for updates"));
                     });
                 });
 
                 // Screens
-                col.spawn(card("SCREENS")).with_children(|c| {
+                col.spawn((When::ManyScreens, card("SCREENS"))).with_children(|c| {
+                    c.spawn(row()).with_children(|r| {
+                        r.spawn(button(Action::Layout(LayoutMode::Single), "One screen"));
+                        r.spawn(button(Action::Layout(LayoutMode::SharedCanvas), "Across screens"));
+                        r.spawn(button(Action::Layout(LayoutMode::Independent), "Each screen"));
+                    });
                     c.spawn(label(
                         "Drag the screens to where they stand on your desk. Across screens and Each \
                          screen use all that are on; One screen uses the first.",
@@ -537,6 +505,43 @@ fn spawn_home(
                     });
                 });
 
+                // Rarely used
+                col.spawn(row()).with_child(button(Action::Advanced, ""));
+                col.spawn((When::Advanced, card("ADVANCED"))).with_children(|c| {
+                    c.spawn(row()).with_children(|r| {
+                        r.spawn(button(Action::Fullscreen, "Fullscreen"));
+                        r.spawn(button(Action::ReducedMotion, "Reduced motion"));
+                        r.spawn(button(Action::CheckUpdates, "Check for updates"));
+                    });
+                    c.spawn(row()).with_children(|r| {
+                        r.spawn(label("Mix", 16.0, TEXT));
+                        for k in EffectKind::ALL {
+                            r.spawn(button(Action::Mix(k), k.label()));
+                        }
+                        r.spawn(label("Click for more, again for off.", 13.0, MUTED));
+                    });
+                    c.spawn(row()).with_children(|r| {
+                        r.spawn(label("Lyrics timing", 16.0, TEXT));
+                        r.spawn(button(Action::SpotifyOffset(-50), "−50 ms"));
+                        // Fixed width so the +50 button does not move as the value changes.
+                        r.spawn(Node {
+                            width: px(150),
+                            justify_content: JustifyContent::Center,
+                            ..default()
+                        })
+                        .with_child((SpotifyOffsetText, label("", 16.0, ACCENT)));
+                        r.spawn(button(Action::SpotifyOffset(50), "+50 ms"));
+                    });
+                    c.spawn(label(
+                        "Raise it if lyrics come after the singing, lower it if they come before. \
+                         Fine-tune during playback with ←/→ (Shift = 100 ms), then copy the shown \
+                         change here. Lyrics need spotify.synchronized_visuals_authorized in \
+                         config.toml (see README, Spotify policy); otherwise Spotify sessions show \
+                         the track title with ambient or MilkDrop visuals.",
+                        13.0,
+                        MUTED,
+                    ));
+                });
             });
         })
         .id();
@@ -754,8 +759,7 @@ fn refresh_home(
         Query<&mut Text, With<SpotifyOffsetText>>,
         Query<&mut Text>, // button captions
     )>,
-    mut id_row: Query<&mut Node, (With<ClientIdRow>, Without<UpdateRow>)>,
-    mut update_row: Query<&mut Node, With<UpdateRow>>,
+    mut parts: Query<(&When, &mut Node)>,
     mut buttons: Query<(
         Entity,
         &Action,
@@ -809,26 +813,23 @@ fn refresh_home(
         t.0 = offset_line;
     }
     let needs_id = status.spotify == SpotifyStatus::NeedsClientId;
-    if let Ok(mut n) = id_row.single_mut() {
-        let display = if needs_id {
-            Display::Flex
-        } else {
-            Display::None
-        };
-        if n.display != display {
-            n.display = display;
-        }
-    }
-    if let Ok(mut n) = update_row.single_mut() {
-        let display = match status.update {
-            Some(_) => Display::Flex,
-            None => Display::None,
-        };
-        if n.display != display {
-            n.display = display;
-        }
-    }
     let connected = status.spotify == SpotifyStatus::Connected;
+    for (when, mut node) in &mut parts {
+        let shown = match when {
+            When::NeedsClientId => needs_id,
+            When::HasClientId => !needs_id,
+            When::LoggedOut => !needs_id && !connected,
+            When::LoggedIn => connected,
+            When::UpdateOut => status.update.is_some(),
+            When::MilkdropWorks => status.projectm_available,
+            When::ManyScreens => home.screens.len() > 1,
+            When::Advanced => home.advanced,
+        };
+        let display = if shown { Display::Flex } else { Display::None };
+        if node.display != display {
+            node.display = display;
+        }
+    }
     for (e, action, mut bg, hovered, pressed, disabled, kids) in &mut buttons {
         let c = home.choices;
         let (enabled, selected) = match *action {
@@ -856,7 +857,8 @@ fn refresh_home(
             Action::Style(p) => (true, c.preset == p),
             Action::Colours(t) => (true, c.theme == t),
             Action::Mix(k) => (c.preset.is_mixed(), c.mix.get(k) == Amount::More),
-            Action::SleepTimer(m) => (true, c.sleep_timer_min == m),
+            Action::SleepTimer => (true, c.sleep_timer_min > 0),
+            Action::Advanced => (true, home.advanced),
             Action::CheckUpdates => (true, c.check_updates),
             Action::ScreenOn => {
                 let s = home.screens.get(home.selected);
@@ -883,6 +885,18 @@ fn refresh_home(
                 .into(),
             ),
             Action::Mix(k) => Some(mix_label(k, c.mix.get(k))),
+            Action::SleepTimer => Some(match c.sleep_timer_min {
+                0 => "Sleep timer: off".into(),
+                m => format!("Sleep timer: {m} min"),
+            }),
+            Action::Advanced => Some(
+                if home.advanced {
+                    "Hide advanced settings"
+                } else {
+                    "Advanced settings"
+                }
+                .into(),
+            ),
             Action::OpenUpdate => status.update.as_ref().map(|u| format!("Get {}", u.0)),
             _ => None,
         };
@@ -992,7 +1006,11 @@ fn on_activate(
             }
             focus.clear();
         }
-        Action::SleepTimer(m) => home.choices.sleep_timer_min = m,
+        Action::SleepTimer => {
+            home.choices.sleep_timer_min =
+                crate::next_of(&SleepTimer::STEPS, home.choices.sleep_timer_min);
+        }
+        Action::Advanced => home.advanced = !home.advanced,
         Action::CheckUpdates => home.choices.check_updates = !home.choices.check_updates,
         Action::OpenUpdate => {
             if let Some((_, page)) = backend.status().update {
@@ -1045,7 +1063,7 @@ fn on_activate(
             | Action::Style(_)
             | Action::Colours(_)
             | Action::Mix(_)
-            | Action::SleepTimer(_)
+            | Action::SleepTimer
             | Action::CheckUpdates
     ) {
         backend.save_choices(&home.choices);

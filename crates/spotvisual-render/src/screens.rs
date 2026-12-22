@@ -104,7 +104,8 @@ impl MapView {
             min = min.min(Vec2::new(b.x, b.y));
             max = max.max(Vec2::new(b.right(), b.bottom()));
         }
-        if screens.is_empty() {
+        // No size yet, or the map is hidden.
+        if screens.is_empty() || size.min_element() <= 0.0 {
             return Self::default();
         }
         let span = (max - min).max(Vec2::ONE);
@@ -193,6 +194,8 @@ mod tests {
         (s[1].setup.x, s[1].setup.y) = (2_530.0, 25.0);
         settle(&mut s, 1, true);
         assert_eq!((s[1].setup.x, s[1].setup.y), (2_560.0, 0.0));
+        let (at, dim) = MapView::fit(&s, Vec2::ZERO).rect(s[0].bounds());
+        assert!(at.is_finite() && dim.is_finite(), "hidden map");
         let size = Vec2::new(900.0, 200.0);
         let view = MapView::fit(&s, size);
         for s in &s {
