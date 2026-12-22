@@ -168,7 +168,8 @@ impl Backend for AppBackend {
             redirect_uri: s.cfg.spotify.redirect_uri.clone(),
             choices: Choices {
                 source: Source::ALL
-                    .into_iter()
+                    .iter()
+                    .copied()
                     .find(|v| p.source.as_deref() == Some(v.label()))
                     .unwrap_or_default(),
                 visual: match p.mode.unwrap_or(s.cfg.visualizer.mode) {
@@ -289,16 +290,11 @@ impl Backend for AppBackend {
         let state = self.state.clone();
         let prefs_path = self.prefs_path.clone();
         std::thread::spawn(move || {
-            let out = std::process::Command::new("zenity")
-                .args([
-                    "--file-selection",
-                    "--title=Choose a SpotVisual playlist",
-                    "--file-filter=Playlist (JSON) | *.json",
-                ])
-                .output();
+            let (mut chooser, name) = file_chooser();
+            let out = chooser.output();
             let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
             match out {
-                Ok(o) if o.status.success() => {
+                Ok(o) if o.status.success() && !o.stdout.trim_ascii().is_empty() => {
                     let path = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
                     match load_playlist(&path) {
                         Ok(t) => {
@@ -311,7 +307,7 @@ impl Backend for AppBackend {
                     }
                 }
                 Ok(_) => {} // cancelled
-                Err(e) => s.notice = Some(format!("No file chooser available (zenity): {e}")),
+                Err(e) => s.notice = Some(format!("No file chooser available ({name}): {e}")),
             }
         });
     }
@@ -411,6 +407,41 @@ impl Backend for AppBackend {
         };
         self.save_prefs(&prefs);
     }
+}
+
+/// The system's own dialog, through a program that prints the chosen path.
+fn file_chooser() -> (std::process::Command, &'static str) {
+    let (name, args): (_, &[&str]) = if cfg!(windows) {
+        let script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+             Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.OpenFileDialog; \
+             $d.Title = 'Choose a SpotVisual playlist'; \
+             $d.Filter = 'Playlist (JSON)|*.json'; \
+             if ($d.ShowDialog() -eq 'OK') { $d.FileName }";
+        ("powershell", &["-NoProfile", "-STA", "-Command", script])
+    } else if cfg!(target_os = "macos") {
+        let script = "POSIX path of (choose file with prompt \
+             \"Choose a SpotVisual playlist\" of type {\"public.json\"})";
+        ("osascript", &["-e", script])
+    } else {
+        (
+            "zenity",
+            &[
+                "--file-selection",
+                "--title=Choose a SpotVisual playlist",
+                "--file-filter=Playlist (JSON) | *.json",
+            ],
+        )
+    };
+    let mut command = std::process::Command::new(name);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command.args(args);
+    (command, name)
 }
 
 #[cfg(test)]

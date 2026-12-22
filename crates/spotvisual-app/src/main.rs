@@ -166,6 +166,8 @@ fn main() -> Result<()> {
         cfg.spotify.client_id = home::load_prefs(&p.app_state).client_id;
     }
     let Some(command) = cli.command else {
+        #[cfg(windows)]
+        close_own_console();
         return home::run(cfg, cfg_path);
     };
     match command {
@@ -197,6 +199,25 @@ fn main() -> Result<()> {
         Command::Inspect { show_titles, .. } => inspect(&cfg, show_titles),
         Command::Cache { action } => cache_cmd(&cfg, action),
         Command::Bench { iterations } => bench(iterations),
+    }
+}
+
+/// Windows opens a console for a double click on the program. Leave it, which
+/// closes it, unless it belongs to a shell too.
+#[cfg(windows)]
+fn close_own_console() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetConsoleProcessList(list: *mut u32, count: u32) -> u32;
+        fn FreeConsole() -> i32;
+    }
+    let mut users = [0u32; 2];
+    // SAFETY: the pointer and length describe `users`; `FreeConsole` takes
+    // nothing, and Rust ignores writes to a console that is gone.
+    unsafe {
+        if GetConsoleProcessList(users.as_mut_ptr(), 2) == 1 {
+            FreeConsole();
+        }
     }
 }
 
@@ -880,11 +901,7 @@ fn auth(cfg: &Config, action: AuthAction) -> Result<()> {
                 store.as_ref(),
                 |url| {
                     println!("If the browser does not open, visit:\n  {url}");
-                    let _ = std::process::Command::new("xdg-open")
-                        .arg(url.as_str())
-                        .stdout(std::process::Stdio::null())
-                        .stderr(std::process::Stdio::null())
-                        .spawn();
+                    spotvisual_render::open_url(url.as_str());
                 },
                 Duration::from_secs(180),
             ))?;

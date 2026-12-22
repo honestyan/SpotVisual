@@ -79,8 +79,10 @@ pub enum Source {
 }
 
 impl Source {
-    pub const ALL: [Source; 4] = [
+    /// What this system offers: other players are followed over D-Bus.
+    pub const ALL: &[Source] = &[
         Source::Spotify,
+        #[cfg(not(any(windows, target_os = "macos")))]
         Source::Players,
         Source::Playlist,
         Source::Demo,
@@ -556,8 +558,17 @@ pub(crate) fn offset_label(ms: i64) -> String {
     }
 }
 
+/// Open a web page in the user's browser.
 pub fn open_url(url: &str) {
-    let _ = std::process::Command::new("xdg-open")
+    let (command, first): (_, &[&str]) = if cfg!(windows) {
+        ("rundll32", &["url.dll,FileProtocolHandler"])
+    } else if cfg!(target_os = "macos") {
+        ("open", &[])
+    } else {
+        ("xdg-open", &[])
+    };
+    let _ = std::process::Command::new(command)
+        .args(first)
         .arg(url)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

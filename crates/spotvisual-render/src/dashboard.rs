@@ -482,7 +482,11 @@ impl Kit {
         parent.spawn((
             When::NoMilkdrop,
             label(
-                "MilkDrop needs the projectM library (see README).",
+                if cfg!(any(windows, target_os = "macos")) {
+                    "MilkDrop is only available on Linux for now."
+                } else {
+                    "MilkDrop needs the projectM library (see README)."
+                },
                 13.0,
                 MUTED,
             ),
@@ -871,7 +875,7 @@ impl Kit {
 
     fn source_tiles(&self, parent: &mut Parent<'_>) {
         parent.spawn(wrap(8.0)).with_children(|r| {
-            for s in Source::ALL {
+            for &s in Source::ALL {
                 press(
                     r,
                     Action::Source(s),
@@ -1222,14 +1226,16 @@ impl Kit {
                         MUTED,
                     ));
                 });
-                self.card(p, full(), icon::PLAY, "Other players", |c| {
-                    c.spawn(label(
-                        "Follows VLC, mpv, a browser and most other players on this computer. \
-                         Song titles and artists are looked up on lrclib.net for lyrics.",
-                        15.0,
-                        MUTED,
-                    ));
-                });
+                if Source::ALL.contains(&Source::Players) {
+                    self.card(p, full(), icon::PLAY, "Other players", |c| {
+                        c.spawn(label(
+                            "Follows VLC, mpv, a browser and most other players on this computer. \
+                             Song titles and artists are looked up on lrclib.net for lyrics.",
+                            15.0,
+                            MUTED,
+                        ));
+                    });
+                }
                 self.card(p, full(), icon::LIST, "Local playlist", |c| {
                     c.spawn((Live::Playlist, label("", 15.0, MUTED)));
                     c.spawn(row(10.0)).with_children(|r| {

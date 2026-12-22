@@ -226,7 +226,7 @@ async fn read_callback(
 }
 
 /// Full interactive login. `open_browser` receives the authorization URL (the
-/// app opens it with xdg-open and prints it). Stores the refresh token.
+/// app opens it in the browser and prints it). Stores the refresh token.
 pub async fn authorize(
     cfg: &SpotifyConfig,
     store: &dyn TokenStore,
@@ -318,7 +318,8 @@ impl TokenStore for KeyringStore {
     }
 }
 
-/// Explicit opt-in fallback: 0600 file in a 0700 directory.
+/// Explicit opt-in fallback: 0600 file in a 0700 directory. On Windows the
+/// user profile it is in already keeps other users out.
 pub struct FileStore {
     pub path: PathBuf,
 }
@@ -333,22 +334,28 @@ impl TokenStore for FileStore {
     }
     fn save(&self, t: &str) -> Result<(), String> {
         use std::io::Write;
+        #[cfg(unix)]
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
         if let Some(dir) = self.path.parent() {
-            std::fs::DirBuilder::new()
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder
                 .recursive(true)
-                .mode(0o700)
                 .create(dir)
                 .map_err(|e| e.to_string())?;
+            #[cfg(unix)]
             std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
                 .map_err(|e| e.to_string())?;
         }
         let tmp = self.path.with_extension("tmp");
-        let mut f = std::fs::OpenOptions::new()
+        let mut options = std::fs::OpenOptions::new();
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut f = options
             .write(true)
             .create(true)
             .truncate(true)
-            .mode(0o600)
             .open(&tmp)
             .map_err(|e| e.to_string())?;
         f.write_all(t.as_bytes())
@@ -1143,6 +1150,7 @@ mod tests {
         assert_eq!(c.tokens.refreshes.load(Ordering::Relaxed), 1);
     }
 
+    #[cfg(unix)]
     #[test]
     fn file_store_is_private() {
         use std::os::unix::fs::PermissionsExt;
