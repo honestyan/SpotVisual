@@ -286,7 +286,7 @@ libprojectM is LGPL. It is linked dynamically; include its notices if you distri
 
 ## Performance
 
-Targets for a Ryzen 7 250 / Radeon 780M at 60 Hz: 60 FPS lyrics, cached handoff within 100 ms of a track change, planning under 100 ms. The Tab overlay shows frame p50/p95. `spotvisual bench` measures planning. The text is rasterized at native resolution and pools are bounded (64 text and 48 rect entities per pool, ≤ 12 timelines kept in the renderer, 32 in scheduler memory, 16k-sample audio ring). Use `vulkaninfo --summary` (it should show RADV, not llvmpipe), `free -h`, `vmstat 1`, `wpctl status` and optionally `amdgpu_top`.
+Targets for a Ryzen 7 250 / Radeon 780M at 60 Hz: 60 FPS lyrics, cached handoff within 100 ms of a track change, planning under 100 ms. The Tab overlay shows frame p50/p95. `spotvisual bench` measures planning. The text is rasterized at native resolution and pools are bounded (112 text and 48 rect entities per pool, ≤ 12 timelines kept in the renderer, 32 in scheduler memory, 16k-sample audio ring). Use `vulkaninfo --summary` (it should show RADV, not llvmpipe), `free -h`, `vmstat 1`, `wpctl status` and optionally `amdgpu_top`.
 
 Measured on 2026-12-21 (Radeon 780M, RADV/Vulkan, GNOME Wayland, release build, `--windowed --mute`, 20 s runs with `SPOTVISUAL_EXIT_AFTER_SECS=20`). Peak RSS comes from `/usr/bin/time -f %M`:
 

@@ -8,7 +8,7 @@ use crate::timeline::{Effect, Page, Palette, Rgb, Scene, Timeline};
 use crate::topology::{DisplayTopology, Route, RouteKind};
 use unicode_segmentation::UnicodeSegmentation;
 
-pub const MAX_TEXTS: usize = 64;
+pub const MAX_TEXTS: usize = 112;
 pub const MAX_RECTS: usize = 48;
 const MAX_TRAILS: usize = 5;
 const WALL_ROWS: usize = 6;
@@ -148,8 +148,20 @@ pub struct Frame<'a> {
     pub effect: Option<Effect>,
     pub line: Option<usize>,
     pub word: Option<usize>,
-    /// Printed look: the renderer adds paper grain and a vignette.
-    pub paper: bool,
+    /// 0..1 printed look: strength of the renderer's paper grain and vignette.
+    pub paper: f32,
+}
+
+impl Frame<'_> {
+    fn fade(&mut self, alpha: f32) {
+        for t in &mut self.texts {
+            t.spans.iter_mut().for_each(|s| s.color.a *= alpha);
+            if let Some(m) = &mut t.marked {
+                m.a *= alpha;
+            }
+        }
+        self.rects.iter_mut().for_each(|r| r.color.a *= alpha);
+    }
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -1024,7 +1036,7 @@ pub fn idle_frame<'a>(title: Option<&'a str>, subtitle: &'a str, vp: Viewport) -
         effect: None,
         line: None,
         word: None,
-        paper: false,
+        paper: 0.0,
     }
 }
 
@@ -1035,7 +1047,71 @@ pub fn compose<'a>(
     vp: Viewport,
     opts: ComposeOptions,
 ) -> Frame<'a> {
-    compose_inner(tl, lyric_pos_ms, vp, opts, None, Vec::new())
+    dissolve(tl, lyric_pos_ms, opts, |pos| {
+        compose_inner(tl, pos, vp, opts, None, Vec::new())
+    })
+}
+
+/// Whether scene `i` starts by going onto or off a printed page.
+fn is_paper_edge(tl: &Timeline, i: usize) -> bool {
+    let print = |i: usize| tl.scenes[i].effect == Effect::MatchCut;
+    i > 0 && i < tl.scenes.len() && print(i) != print(i - 1)
+}
+
+/// Dissolve between a printed page and the scene next to it: the old print
+/// fades out while the background, the paper and the new print fade in. Starts
+/// a little early so the first new word is readable when it is sung. `at`
+/// composes a single scene; the one that is not playing is held still.
+fn dissolve<'a>(
+    tl: &'a Timeline,
+    lyric_pos_ms: u64,
+    opts: ComposeOptions,
+    at: impl Fn(u64) -> Frame<'a>,
+) -> Frame<'a> {
+    let pos = lyric_pos_ms.min(tl.duration_ms.saturating_sub(1));
+    let live = at(pos);
+    let Some(si) = live.scene else {
+        return live;
+    };
+    let total = if opts.reduced_motion { 900 } else { 450 };
+    let lead = total / 3;
+    let edge = |i: usize| is_paper_edge(tl, i).then(|| tl.scenes[i].start_ms);
+    let (start, mut old, mut new, playing_new) = match (edge(si), edge(si + 1)) {
+        (Some(s), _) if pos < s + total - lead => (s, at(s - 1), live, true),
+        (_, Some(s)) if pos + lead >= s => (s, live, at(s), false),
+        _ => return live,
+    };
+    let p = (pos + lead - start.min(pos + lead)) as f32 / total as f32;
+    old.fade(1.0 - smoothstep(p / 0.55));
+    new.fade(smoothstep((p - 0.2) / 0.5));
+    let t = smoothstep(p);
+    let (background, paper) = (
+        old.background.lerp(new.background, t),
+        lerp(old.paper, new.paper, t),
+    );
+    // Old before new on both sides of the edge, so that items keep their slot
+    // (and text layout) in the renderer when the new scene starts.
+    let mut texts = old.texts;
+    texts.append(&mut new.texts);
+    texts.truncate(MAX_TEXTS);
+    let mut rects = old.rects;
+    rects.append(&mut new.rects);
+    rects.truncate(MAX_RECTS);
+    let (scene, effect, line, word) = if playing_new {
+        (new.scene, new.effect, new.line, new.word)
+    } else {
+        (old.scene, old.effect, old.line, old.word)
+    };
+    Frame {
+        background,
+        rects,
+        texts,
+        scene,
+        effect,
+        line,
+        word,
+        paper,
+    }
 }
 
 /// In-screen variant of a cross-screen route for a single viewport.
@@ -1070,6 +1146,17 @@ fn route_kind(effect: Effect, variant: u32) -> RouteKind {
 /// each display's camera sits at `topology.world_center(i)` and clips to its
 /// own rectangle, so a word crossing a seam is split, never duplicated.
 pub fn compose_canvas<'a>(
+    tl: &'a Timeline,
+    lyric_pos_ms: u64,
+    topo: &DisplayTopology,
+    opts: ComposeOptions,
+) -> Frame<'a> {
+    dissolve(tl, lyric_pos_ms, opts, |pos| {
+        canvas_scene(tl, pos, topo, opts)
+    })
+}
+
+fn canvas_scene<'a>(
     tl: &'a Timeline,
     lyric_pos_ms: u64,
     topo: &DisplayTopology,
@@ -1199,20 +1286,19 @@ fn compose_inner<'a>(
             }
         })
         .unwrap_or(pal.background);
-    // Quick on and off paper: ink and light text are unreadable on the way.
-    let print = |i: usize| tl.scenes[i].effect == Effect::MatchCut;
     let fade_ms = if opts.reduced_motion {
         900.0
-    } else if print(si) || si.checked_sub(1).is_some_and(print) {
-        150.0
     } else {
         (scene.transition_ms as f32).max(250.0)
     };
     let since = (pos - scene.start_ms) as f32;
-    let background = Rgba::from_rgb(prev_bg, 1.0).lerp(
-        Rgba::from_rgb(pal.background, 1.0),
-        smoothstep(since / fade_ms),
-    );
+    // `dissolve` does the whole transition on and off paper.
+    let fade = if is_paper_edge(tl, si) {
+        1.0
+    } else {
+        smoothstep(since / fade_ms)
+    };
+    let background = Rgba::from_rgb(prev_bg, 1.0).lerp(Rgba::from_rgb(pal.background, 1.0), fade);
 
     let (word, word_t, linger) = match scene.line {
         Some(l) => {
@@ -1263,7 +1349,7 @@ fn compose_inner<'a>(
             effect: Some(scene.effect),
             line: scene.line.map(|l| l as usize),
             word: scene.line.map(|_| word),
-            paper: scene.effect == Effect::MatchCut,
+            paper: f32::from(u8::from(scene.effect == Effect::MatchCut)),
         },
     };
     match scene.effect {
@@ -1435,7 +1521,7 @@ mod tests {
                 let f = at(w.start_ms);
                 let top = f.texts.last().unwrap();
                 assert_eq!((top.spans[0].text, top.x, top.y), (&*w.text, 0.0, 0.0));
-                assert!(top.marked.is_some() && f.paper);
+                assert!(top.marked.is_some());
                 // The paragraph below it has the same word on the same spot.
                 let body = f.texts.iter().find(|t| t.pivot).unwrap();
                 assert_eq!((body.spans[1].text, body.x, body.y), (&*w.text, 0.0, 0.0));
@@ -1451,7 +1537,7 @@ mod tests {
             }
         }
         assert!(cuts.windows(2).all(|w| w[0] != w[1]), "each word cuts");
-        let start = tl.lines[0].words[0].start_ms;
+        let start = tl.lines[0].words[2].start_ms; // after the dissolve
         assert_eq!(at(start).texts, at(start + 10).texts, "no motion in a cut");
     }
 
@@ -1530,6 +1616,54 @@ mod tests {
         }
         assert!(tl.scenes.iter().any(|s| s.effect == Effect::MatchCut));
         background_is_smooth(&tl);
+    }
+
+    #[test]
+    fn paper_dissolves_in_both_directions() {
+        // Paper on every other lyric line.
+        let mut tl = timeline();
+        for s in &mut tl.scenes {
+            if let Some(l) = s.line {
+                s.effect = [Effect::MatchCut, Effect::Karaoke][l as usize % 2];
+            }
+        }
+        let topo = DisplayTopology::stacked_example();
+        let opts = ComposeOptions::default();
+        // Strongest text of each face: print and display.
+        let ink = |f: &Frame, serif: bool| {
+            let of_face = f.texts.iter().filter(|t| t.serif == serif);
+            of_face.fold(0.0_f32, |a, t| a.max(t.spans[0].color.a))
+        };
+        let edges: Vec<usize> = (0..tl.scenes.len())
+            .filter(|i| is_paper_edge(&tl, *i))
+            .collect();
+        assert!(edges.len() >= 3);
+        for e in edges {
+            let start = tl.scenes[e].start_ms;
+            let onto = tl.scenes[e].effect == Effect::MatchCut;
+            for canvas in [false, true] {
+                let at = |p| match canvas {
+                    true => compose_canvas(&tl, p, &topo, opts),
+                    false => compose(&tl, p, VPS[0], opts),
+                };
+                let mut prev = at(start - 200);
+                assert_eq!(prev.paper, f32::from(u8::from(!onto)));
+                for p in (start - 184..start + 400).step_by(16) {
+                    let f = at(p);
+                    assert!((f.paper - prev.paper).abs() < 0.2, "paper pops at {p}");
+                    assert!(f.texts.len() < MAX_TEXTS, "nothing was dropped");
+                    prev = f;
+                }
+                assert_eq!(prev.paper, f32::from(u8::from(onto)));
+                // Both scenes are on screen at the edge, and the new one is
+                // readable soon after it.
+                let f = at(start);
+                assert!(ink(&f, true) > 0.0 && ink(&f, false) > 0.0);
+                if tl.scenes[e].line.is_some() {
+                    assert!(ink(&at(start + 120), onto) > 0.7);
+                }
+            }
+        }
     }
 
     fn background_is_smooth(tl: &Timeline) {
