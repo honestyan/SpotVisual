@@ -40,6 +40,7 @@ jobs:
           mkdir "$dir"
           cp target/release/spotvisual README.md LICENSE-MIT LICENSE-APACHE config.example.toml "$dir/"
           cp assets/fonts/OFL.txt "$dir/OFL-Inter.txt"
+          cp assets/fonts/OFL-PlayfairDisplay.txt "$dir/"
           tar -czf "$dir.tar.gz" "$dir"
           sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"
       - name: Publish release

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use thiserror::Error;
 
-pub const PLANNER_VERSION: &str = "procedural-v2";
+pub const PLANNER_VERSION: &str = "procedural-v3";
 
 /// Lines with more words are split into chunks of `CHUNK_WORDS`.
 const SPLIT_ABOVE_WORDS: usize = 8;
@@ -60,6 +60,37 @@ impl Theme {
             Theme::Vivid => &PALETTES,
             Theme::Dark => &DARK_PALETTES,
             Theme::Mono => &MONO_PALETTES,
+        }
+    }
+}
+
+/// Printed pages for the match cut (ink, paper, highlighter).
+fn print_palettes(theme: Theme) -> &'static [Palette] {
+    match theme {
+        Theme::Vivid => {
+            const {
+                &[
+                    p(0x0B0B0B, 0xF6F6F4, 0xF2FF45), // white stock, lime marker
+                    p(0x0B0B0B, 0xEBEBE8, 0xF2FF45), // grey stock
+                    p(0x12100C, 0xF4EFE2, 0xFFE93B), // warm stock, yellow marker
+                ]
+            }
+        }
+        Theme::Dark => {
+            const {
+                &[
+                    p(0xEDEDE8, 0x161616, 0xF2FF45),
+                    p(0xE8E4DA, 0x1B1915, 0xFFE93B),
+                ]
+            }
+        }
+        Theme::Mono => {
+            const {
+                &[
+                    p(0x101010, 0xF6F6F6, 0x101010),
+                    p(0x101010, 0xE6E6E6, 0x101010),
+                ]
+            }
         }
     }
 }
@@ -392,7 +423,18 @@ impl TimelinePlanner for ProceduralPlanner {
         let lines = lyrics
             .map(|l| normalize_lines(l, duration))
             .unwrap_or_default();
-        let palettes = config.theme.palettes();
+        let match_cut = config.preset == Preset::MatchCut;
+        let palettes = if match_cut {
+            print_palettes(config.theme)
+        } else {
+            config.theme.palettes()
+        };
+        // Highlighter colours are not readable as text on paper, so title and
+        // ambient scenes of a printed page use ink only.
+        let plain = |p: Palette| Palette {
+            accent: if match_cut { p.foreground } else { p.accent },
+            ..p
+        };
         let mut palette_idx = rng.below(palettes.len());
         let mut scenes: Vec<Scene> = Vec::new();
         let preset_scale = match config.preset {
@@ -435,7 +477,7 @@ impl TimelinePlanner for ProceduralPlanner {
                 first_word: 0,
                 end_word: 0,
                 effect: Effect::Title,
-                palette: palettes[palette_idx],
+                palette: plain(palettes[palette_idx]),
                 intensity: 0.5 * preset_scale,
                 transition_ms: 400,
                 variant: rng.below(4) as u32,
@@ -508,7 +550,7 @@ impl TimelinePlanner for ProceduralPlanner {
                     ambient(
                         end_ms,
                         next_start,
-                        palettes[palette_idx],
+                        plain(palettes[palette_idx]),
                         rng.below(4) as u32,
                     ),
                 );
@@ -520,7 +562,7 @@ impl TimelinePlanner for ProceduralPlanner {
                 ambient(
                     title_end,
                     duration,
-                    palettes[(palette_idx + 3) % palettes.len()],
+                    plain(palettes[(palette_idx + 3) % palettes.len()]),
                     0,
                 ),
             );
@@ -541,6 +583,7 @@ impl TimelinePlanner for ProceduralPlanner {
             lyrics_available: !lines.is_empty(),
             lines,
             scenes,
+            page: Default::default(),
         };
         timeline.validate()?;
         Ok(timeline)
@@ -706,6 +749,21 @@ mod tests {
                 if theme != Theme::Vivid {
                     assert!(p.accent.contrast(p.background) >= 3.0, "{p:?}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn printed_pages_are_legible() {
+        for theme in [Theme::Vivid, Theme::Dark, Theme::Mono] {
+            for p in print_palettes(theme) {
+                assert!(p.foreground.contrast(p.background) >= 7.0, "{p:?}");
+                // The marked word uses ink or paper, whichever reads better.
+                let on_marker = p
+                    .accent
+                    .contrast(p.foreground)
+                    .max(p.accent.contrast(p.background));
+                assert!(on_marker >= 7.0, "{p:?}");
             }
         }
     }

@@ -11,7 +11,7 @@ use bevy::camera::visibility::RenderLayers;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::sprite::Anchor;
-use bevy::text::{TextBackgroundColor, TextLayoutInfo};
+use bevy::text::{FontSource, LineHeight, TextBackgroundColor, TextLayoutInfo};
 use bevy::window::{
     Monitor, MonitorSelection, PresentMode, PrimaryWindow, WindowMode, WindowRef, WindowResolution,
 };
@@ -155,6 +155,15 @@ struct Cfg(RenderConfig);
 #[derive(Resource)]
 struct FontHandle(Handle<Font>);
 
+/// Print face for the match cut (Playfair Display, OFL).
+#[derive(Resource)]
+struct SerifHandle(Handle<Font>);
+
+#[derive(Resource)]
+struct PaperTexture(Handle<Image>);
+
+const SERIF_FONT: &[u8] = include_bytes!("../../../assets/fonts/PlayfairDisplay.ttf");
+
 #[derive(Resource)]
 struct Playback {
     clock: PlaybackClock,
@@ -233,12 +242,15 @@ struct Stage {
     profile: DisplayProfile,
     pool: usize,
     overlay: Entity,
+    paper: Entity,
     monitor: Option<Entity>,
 }
 
 struct Pool {
     texts: Vec<(Entity, [Entity; 2])>,
     rects: Vec<Entity>,
+    /// Highlighter behind the frame's marked text.
+    marker: Entity,
 }
 
 #[derive(Resource, Default)]
@@ -252,9 +264,16 @@ struct Stages {
 
 #[derive(Component)]
 struct PoolText;
-/// Span 1 of this pool text is the marked word, centred on the item's x.
-#[derive(Component, Default)]
-struct Marked(bool);
+/// Corrections that need this frame's measured text layout.
+#[derive(Component)]
+struct Measured {
+    /// Centre span 1, not the whole block, on the item's position.
+    pivot: bool,
+    /// Highlighter sprite of this pool, when it belongs to this text.
+    marker: Option<Entity>,
+}
+#[derive(Component)]
+struct PaperSprite;
 #[derive(Component)]
 struct PoolSpan;
 #[derive(Component)]
@@ -343,6 +362,7 @@ fn teardown_stages(world: &mut World) {
     for p in &st.pools {
         doomed.extend(p.texts.iter().map(|(root, _)| *root));
         doomed.extend(&p.rects);
+        doomed.push(p.marker);
     }
     for e in doomed {
         if let Ok(em) = world.get_entity_mut(e) {
@@ -404,6 +424,7 @@ fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) 
     })
     .init_resource::<Stages>()
     .init_resource::<Stats>()
+    .init_resource::<Paper>()
     .add_systems(
         Startup,
         move |mut fonts: ResMut<Assets<Font>>,
@@ -414,6 +435,10 @@ fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) 
                 .map(|b| fonts.add(Font::from_bytes(b)))
                 .unwrap_or_default();
             commands.insert_resource(FontHandle(handle));
+            commands.insert_resource(PaperTexture(images.add(paper_image())));
+            commands.insert_resource(SerifHandle(
+                fonts.add(Font::from_bytes(SERIF_FONT.to_vec())),
+            ));
             if let Some(layer) = visual.take() {
                 let image = images.add(visual_image(2, 2, vec![0; 16]));
                 commands.insert_resource(Visual {
@@ -434,6 +459,7 @@ fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) 
             input,
             draw,
             update_visual,
+            update_paper,
             overlay,
             diagnostics,
         )
@@ -443,7 +469,7 @@ fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) 
     // measured text and lands before rendering.
     app.add_systems(
         PostUpdate,
-        centre_marked
+        apply_measured
             .after(bevy::sprite::update_text2d_layout)
             .after(bevy::transform::TransformSystems::Propagate),
     );
@@ -467,10 +493,14 @@ fn spawn_pool(commands: &mut Commands, layer: usize, font: &Handle<Font>) -> Poo
             let root = commands
                 .spawn((
                     PoolText,
-                    Marked::default(),
+                    Measured {
+                        pivot: false,
+                        marker: None,
+                    },
                     Text2d::new(""),
                     font.clone(),
-                    TextLayout::justify(Justify::Center),
+                    TextLayout::justify(Justify::Left),
+                    LineHeight::RelativeToFont(compose::LINE_HEIGHT_EM),
                     layers.clone(),
                     Visibility::Hidden,
                 ))
@@ -481,7 +511,7 @@ fn spawn_pool(commands: &mut Commands, layer: usize, font: &Handle<Font>) -> Poo
                                 PoolSpan,
                                 TextSpan::new(""),
                                 font.clone(),
-                                TextBackgroundColor(Color::NONE),
+                                LineHeight::RelativeToFont(compose::LINE_HEIGHT_EM),
                             ))
                             .id();
                     }
@@ -490,7 +520,7 @@ fn spawn_pool(commands: &mut Commands, layer: usize, font: &Handle<Font>) -> Poo
             (root, spans)
         })
         .collect();
-    let rects = (0..MAX_RECTS)
+    let mut rects: Vec<Entity> = (0..=MAX_RECTS)
         .map(|_| {
             commands
                 .spawn((
@@ -502,7 +532,12 @@ fn spawn_pool(commands: &mut Commands, layer: usize, font: &Handle<Font>) -> Poo
                 .id()
         })
         .collect();
-    Pool { texts, rects }
+    let marker = rects.pop().expect("MAX_RECTS + 1 rects");
+    Pool {
+        texts,
+        rects,
+        marker,
+    }
 }
 
 fn spawn_camera(commands: &mut Commands, window: Entity, layers: &[usize], order: isize) -> Entity {
@@ -523,6 +558,8 @@ fn spawn_overlay(commands: &mut Commands, layer: usize, font: &Handle<Font>) -> 
             Text2d::new(""),
             TextFont::from(font.clone()).with_font_size(FontSize::Px(18.0)),
             TextColor(Color::WHITE),
+            // Readable on light backgrounds too (paper, vivid palettes).
+            TextBackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.7)),
             Anchor::TOP_LEFT,
             RenderLayers::layer(layer),
             Transform::from_xyz(0.0, 0.0, 900.0),
@@ -590,6 +627,7 @@ fn build_stages(
     mut st: ResMut<Stages>,
     cfg: Res<Cfg>,
     font: Res<FontHandle>,
+    texture: Res<PaperTexture>,
     mut primary: Query<(Entity, &mut Window), With<PrimaryWindow>>,
     monitors: Query<(Entity, &Monitor)>,
     mut visual: Option<ResMut<Visual>>,
@@ -675,6 +713,16 @@ fn build_stages(
             i as isize,
         );
         let overlay = spawn_overlay(&mut commands, overlay_layer, &font.0);
+        let paper = commands
+            .spawn((
+                PaperSprite,
+                Sprite::from_image(texture.0.clone()),
+                RenderLayers::layer(overlay_layer),
+                Transform::from_xyz(0.0, 0.0, -890.0),
+                Visibility::Hidden,
+                ChildOf(camera),
+            ))
+            .id();
         if let Some(v) = visual.as_mut() {
             // Behind all lyric content; only this stage's camera sees the layer.
             let sprite = commands
@@ -699,6 +747,7 @@ fn build_stages(
             profile,
             pool,
             overlay,
+            paper,
             monitor,
         });
     }
@@ -980,7 +1029,7 @@ type TextQ<'w, 's> = Query<
         &'static mut TextColor,
         &'static mut Transform,
         &'static mut Visibility,
-        &'static mut Marked,
+        &'static mut Measured,
     ),
     (
         With<PoolText>,
@@ -996,7 +1045,6 @@ type SpanQ<'w, 's> = Query<
         &'static mut TextSpan,
         &'static mut TextFont,
         &'static mut TextColor,
-        &'static mut TextBackgroundColor,
     ),
     (With<PoolSpan>, Without<PoolText>),
 >;
@@ -1026,9 +1074,16 @@ type CamQ<'w, 's> = Query<
     (Without<PoolText>, Without<PoolRect>, Without<OverlayText>),
 >;
 
-fn apply(frame: &Frame, pool: &Pool, texts: &mut TextQ, spans: &mut SpanQ, rects: &mut RectQ) {
+fn apply(
+    frame: &Frame,
+    pool: &Pool,
+    (display, serif): (&FontSource, &FontSource),
+    texts: &mut TextQ,
+    spans: &mut SpanQ,
+    rects: &mut RectQ,
+) {
     for (i, (root, kids)) in pool.texts.iter().enumerate() {
-        let Ok((mut text, mut font, mut tcolor, mut tf, mut vis, mut marked)) =
+        let Ok((mut text, mut font, mut tcolor, mut tf, mut vis, mut measured)) =
             texts.get_mut(*root)
         else {
             continue;
@@ -1036,6 +1091,7 @@ fn apply(frame: &Frame, pool: &Pool, texts: &mut TextQ, spans: &mut SpanQ, rects
         let Some(item) = frame.texts.get(i) else {
             if *vis != Visibility::Hidden {
                 *vis = Visibility::Hidden;
+                measured.marker = None; // or it would keep resizing the marker
             }
             continue;
         };
@@ -1052,6 +1108,10 @@ fn apply(frame: &Frame, pool: &Pool, texts: &mut TextQ, spans: &mut SpanQ, rects
         if font.font_size != size {
             font.font_size = size;
         }
+        let face = if item.serif { serif } else { display };
+        if font.font != *face {
+            font.font = face.clone();
+        }
         tcolor.0 = color(item.spans[0].color);
         *tf = Transform::from_xyz(
             item.x,
@@ -1061,18 +1121,18 @@ fn apply(frame: &Frame, pool: &Pool, texts: &mut TextQ, spans: &mut SpanQ, rects
         .with_scale(Vec3::splat(item.scale.clamp(0.05, 8.0) * extra_scale))
         .with_rotation(Quat::from_rotation_z(item.rotation));
         *vis = Visibility::Inherited;
-        if marked.0 != item.marked.is_some() {
-            marked.0 = item.marked.is_some();
-        }
+        measured.pivot = item.pivot;
+        measured.marker = item.marked.map(|c| {
+            if let Ok((mut sprite, mut mtf, mut mvis)) = rects.get_mut(pool.marker) {
+                sprite.color = color(c);
+                *mtf = *tf;
+                mtf.translation.z = 15.0; // under all print, like ink on paper
+                *mvis = Visibility::Inherited;
+            }
+            pool.marker
+        });
         for (k, span_e) in kids.iter().enumerate() {
-            if let Ok((mut span, mut sfont, mut scolor, mut sbg)) = spans.get_mut(*span_e) {
-                let bg = match item.marked {
-                    Some(c) if k == 0 => color(c),
-                    _ => Color::NONE,
-                };
-                if sbg.0 != bg {
-                    sbg.0 = bg;
-                }
+            if let Ok((mut span, mut sfont, mut scolor)) = spans.get_mut(*span_e) {
                 let src = item.spans[k + 1];
                 if span.0 != src.text {
                     span.0.clear();
@@ -1081,9 +1141,18 @@ fn apply(frame: &Frame, pool: &Pool, texts: &mut TextQ, spans: &mut SpanQ, rects
                 if sfont.font_size != size {
                     sfont.font_size = size;
                 }
+                if sfont.font != *face {
+                    sfont.font = face.clone();
+                }
                 scolor.0 = color(src.color);
             }
         }
+    }
+    if frame.texts.iter().all(|t| t.marked.is_none())
+        && let Ok((_, _, mut vis)) = rects.get_mut(pool.marker)
+        && *vis != Visibility::Hidden
+    {
+        *vis = Visibility::Hidden;
     }
     for (i, e) in pool.rects.iter().enumerate() {
         let Ok((mut sprite, mut tf, mut vis)) = rects.get_mut(*e) else {
@@ -1118,7 +1187,15 @@ fn draw(
     time: Res<Time>,
     mut stats: ResMut<Stats>,
     visual: Option<Res<Visual>>,
+    (display, serif): (Res<FontHandle>, Res<SerifHandle>),
+    mut paper: ResMut<Paper>,
 ) {
+    paper.0 = false;
+    let (display, serif) = (
+        FontSource::from(display.0.clone()),
+        FontSource::from(serif.0.clone()),
+    );
+    let faces = (&display, &serif);
     let dt_ms = time.delta_secs() * 1000.0;
     stats.frames += 1;
     if dt_ms > 20.0 {
@@ -1182,7 +1259,15 @@ fn draw(
                 f
             }
         };
-        apply(&frame, &st.pools[0], &mut texts, &mut spans, &mut rects);
+        paper.0 = frame.paper;
+        apply(
+            &frame,
+            &st.pools[0],
+            faces,
+            &mut texts,
+            &mut spans,
+            &mut rects,
+        );
         for (i, s) in st.stages.iter().enumerate() {
             let Some(d) = topo.displays().get(i) else {
                 continue;
@@ -1220,9 +1305,11 @@ fn draw(
             _ => compose::idle_frame(title.as_deref(), &waiting, vp),
         };
         tracing::trace!(pos = ?pos, effect = ?frame.effect, texts = frame.texts.len(), "draw");
+        paper.0 |= frame.paper;
         apply(
             &frame,
             &st.pools[s.pool],
+            faces,
             &mut texts,
             &mut spans,
             &mut rects,
@@ -1237,23 +1324,84 @@ fn draw(
     }
 }
 
-/// Shift texts with a marked word so that word, not the whole line, sits on
-/// the item's x. Uses the text layout Bevy measured this frame.
-fn centre_marked(
-    mut q: Query<(&Marked, &TextLayoutInfo, &Transform, &mut GlobalTransform), With<PoolText>>,
+/// Apply [`Measured`]: uses the text layout Bevy measured this frame.
+fn apply_measured(
+    mut texts: Query<
+        (&Measured, &TextLayoutInfo, &Transform, &mut GlobalTransform),
+        With<PoolText>,
+    >,
+    mut markers: Query<&mut Sprite, With<PoolRect>>,
 ) {
-    for (marked, info, tf, mut gt) in &mut q {
-        if !marked.0 {
-            continue;
+    for (m, info, tf, mut gt) in &mut texts {
+        let size = info.size / info.scale_factor.max(1e-3);
+        if let Some(mut sprite) = m.marker.and_then(|e| markers.get_mut(e).ok()) {
+            // Side padding like a marker stroke that overshoots the word.
+            sprite.custom_size = Some(size + Vec2::new(size.y * 0.4, size.y * 0.06));
         }
         // Section 0 is the root text, section 1 the first child span.
-        let Some(run) = info.run_geometry.iter().find(|r| r.section_index == 1) else {
+        if m.pivot
+            && let Some(run) = info.run_geometry.iter().find(|r| r.section_index == 1)
+        {
+            let off = size / 2.0 - run.bounds.center(); // layout y points down
+            let mut t = *tf; // pool texts have no parent: global = local
+            t.translation += tf.rotation * (Vec3::new(off.x, -off.y, 0.0) * tf.scale);
+            *gt = GlobalTransform::from(t);
+        }
+    }
+}
+
+/// Paper grain and vignette: black with varying alpha, laid over the
+/// background colour and under the text.
+fn paper_image() -> Image {
+    let (w, h) = (960u32, 540u32);
+    let noise = |x: u32, y: u32, salt: u32| {
+        let n = (x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77) ^ salt)
+            .wrapping_mul(0xC2B2_AE3D);
+        ((n ^ (n >> 15)) & 0xFFFF) as f32 / 65_535.0
+    };
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let (u, v) = (
+                x as f32 / w as f32 * 2.0 - 1.0,
+                y as f32 / h as f32 * 2.0 - 1.0,
+            );
+            let edge = (((u * u + v * v).sqrt() - 0.5) / 0.9).clamp(0.0, 1.0);
+            // Short horizontal fibres plus fine grain.
+            let grain = 0.6 * noise((x + y * 7) / 4, y / 2, 1) + 0.4 * noise(x, y, 2);
+            let a = 0.32 * edge * edge + 0.045 * grain;
+            rgba.extend([0, 0, 0, (a * 255.0) as u8]);
+        }
+    }
+    visual_image(w, h, rgba)
+}
+
+/// Whether the current frame is printed on paper.
+#[derive(Resource, Default)]
+struct Paper(bool);
+
+fn update_paper(
+    paper: Res<Paper>,
+    st: Res<Stages>,
+    windows: Query<&Window>,
+    cams: Query<&Projection>,
+    mut sprites: Query<(&mut Sprite, &mut Visibility), With<PaperSprite>>,
+) {
+    for s in &st.stages {
+        let (Ok(w), Ok((mut sprite, mut vis))) = (windows.get(s.window), sprites.get_mut(s.paper))
+        else {
             continue;
         };
-        let width = info.size.x / info.scale_factor.max(1e-3);
-        let mut t = *tf; // pool texts have no parent: global = local
-        t.translation.x += (width / 2.0 - run.bounds.center().x) * tf.scale.x;
-        *gt = GlobalTransform::from(t);
+        *vis = if paper.0 {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        let scale = match cams.get(s.camera) {
+            Ok(Projection::Orthographic(o)) => o.scale,
+            _ => 1.0,
+        };
+        sprite.custom_size = Some(Vec2::new(w.width(), w.height()) * scale);
     }
 }
 

@@ -4,6 +4,7 @@
 use crate::lyrics::{MAX_LINES, MAX_WORDS_PER_LINE, TimedLine};
 use crate::model::TrackKey;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::sync::OnceLock;
 use thiserror::Error;
 
 pub const SCHEMA_VERSION: u32 = 1;
@@ -171,6 +172,60 @@ pub struct Timeline {
     /// Normalized lines: `text` is exactly the words joined by single spaces.
     pub lines: Vec<TimedLine>,
     pub scenes: Vec<Scene>,
+    /// Built on first use by [`Timeline::page`]; never stored.
+    #[serde(skip)]
+    pub page: OnceLock<Page>,
+}
+
+/// The song as magazine copy, for effects that print it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Page {
+    /// The lyrics as running text, repeated. Every copy has the same length
+    /// but is wrapped (`\n` for a space) to its own column width.
+    pub text: String,
+    /// Bytes per copy.
+    pub copy_len: usize,
+    /// First of [`Page::COLUMNS`] consecutive copies with text on both sides.
+    pub first: usize,
+    /// Track title and artists in capitals.
+    pub headline: String,
+    pub byline: String,
+}
+
+impl Page {
+    /// Number of different column widths.
+    pub const COLUMNS: usize = 3;
+    const WIDTHS: [usize; Self::COLUMNS] = [17, 22, 27];
+    /// Text kept on each side of the copies in use.
+    const MARGIN_BYTES: usize = 1_200;
+
+    fn new(tl: &Timeline) -> Self {
+        let copy_len: usize = tl.lines.iter().map(|l| l.text.len() + 1).sum();
+        let first = Self::MARGIN_BYTES.div_ceil(copy_len.max(1));
+        let mut text = String::with_capacity(copy_len * (2 * first + Self::COLUMNS));
+        for copy in 0..2 * first + Self::COLUMNS {
+            let width = Self::WIDTHS[copy % Self::COLUMNS];
+            let mut column = 0;
+            for word in tl.lines.iter().flat_map(|l| l.text.split(' ')) {
+                let n = word.chars().count();
+                if column > 0 {
+                    let wrap = column + 1 + n > width;
+                    text.push(if wrap { '\n' } else { ' ' });
+                    column = if wrap { 0 } else { column + 1 };
+                }
+                text.push_str(word);
+                column += n;
+            }
+            text.push('\n');
+        }
+        Self {
+            text,
+            copy_len,
+            first,
+            headline: tl.title.to_uppercase(),
+            byline: tl.artists.to_uppercase(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -186,6 +241,10 @@ fn bad(msg: impl Into<String>) -> TimelineError {
 }
 
 impl Timeline {
+    pub fn page(&self) -> &Page {
+        self.page.get_or_init(|| Page::new(self))
+    }
+
     /// Validate ordering, finiteness, bounds and references. Planner output and
     /// cached rows are both untrusted until this passes.
     pub fn validate(&self) -> Result<(), TimelineError> {
@@ -359,6 +418,7 @@ mod tests {
                 scene(4000, 7000, Some(1), 0, 2, Effect::WordFocus),
                 scene(7000, 10_000, None, 0, 0, Effect::Ambient),
             ],
+            page: Default::default(),
         }
     }
 

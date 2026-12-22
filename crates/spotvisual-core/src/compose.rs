@@ -4,11 +4,11 @@
 //! deterministic and two displays sharing the clock stay in sync. The renderer
 //! only maps the draw list onto pooled entities.
 
-use crate::timeline::{Effect, Palette, Rgb, Scene, Timeline};
+use crate::timeline::{Effect, Page, Palette, Rgb, Scene, Timeline};
 use crate::topology::{DisplayTopology, Route, RouteKind};
 use unicode_segmentation::UnicodeSegmentation;
 
-pub const MAX_TEXTS: usize = 48;
+pub const MAX_TEXTS: usize = 64;
 pub const MAX_RECTS: usize = 48;
 const MAX_TRAILS: usize = 5;
 const WALL_ROWS: usize = 6;
@@ -103,9 +103,13 @@ pub struct TextItem<'a> {
     pub rotation: f32,
     /// Lower layers draw first.
     pub layer: u8,
-    /// Marked word: span 1 is drawn on this background and the renderer
-    /// shifts the block so span 1, not the whole block, is centred on `x`.
+    /// Highlighter colour behind this text, fitted to its measured size.
     pub marked: Option<Rgba>,
+    /// The renderer shifts the block so the centre of span 1, not of the
+    /// whole block, sits on (`x`, `y`).
+    pub pivot: bool,
+    /// Use the print face instead of the display face.
+    pub serif: bool,
 }
 
 impl<'a> TextItem<'a> {
@@ -120,6 +124,8 @@ impl<'a> TextItem<'a> {
             rotation: 0.0,
             layer: 2,
             marked: None,
+            pivot: false,
+            serif: false,
         }
     }
 }
@@ -142,6 +148,8 @@ pub struct Frame<'a> {
     pub effect: Option<Effect>,
     pub line: Option<usize>,
     pub word: Option<usize>,
+    /// Printed look: the renderer adds paper grain and a vignette.
+    pub paper: bool,
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
@@ -180,6 +188,14 @@ fn shifted(p: Palette, shift: u8) -> Palette {
     }
 }
 
+/// Another display of the shared canvas, relative to the composition centre.
+#[derive(Clone, Copy)]
+struct Panel {
+    x: f32,
+    y: f32,
+    vp: Viewport,
+}
+
 /// Context for one evaluation inside the active scene.
 struct Ctx<'a> {
     tl: &'a Timeline,
@@ -198,6 +214,8 @@ struct Ctx<'a> {
     linger: f32,
     /// Resolved travel for cross-screen effects (output-local frame).
     route: Route,
+    /// Displays a full-page effect has to fill besides the current one.
+    others: Vec<Panel>,
     out: Frame<'a>,
 }
 
@@ -377,6 +395,8 @@ fn editorial(c: &mut Ctx) {
         rotation: 0.0,
         layer: 2,
         marked: None,
+        pivot: false,
+        serif: false,
     };
     c.text(item);
     // Underline rule that grows with scene progress.
@@ -429,6 +449,8 @@ fn karaoke(c: &mut Ctx) {
         rotation: 0.0,
         layer: 2,
         marked: None,
+        pivot: false,
+        serif: false,
     };
     c.text(item);
     // Progress through the chunk by time, so the rule moves with the singing.
@@ -459,57 +481,212 @@ fn karaoke(c: &mut Ctx) {
     }
 }
 
-/// Text match cut (book/newspaper style): the screen is a page of the song's
-/// own lines and the sung word sits highlighted in the centre. Every word
-/// hard-cuts to a new page that has the next word in the same spot. Only the
-/// page changes; the background stays put (no flashing).
-fn match_cut<'a>(c: &mut Ctx<'a>) {
-    const ROWS: i32 = 9;
-    let vp = c.vp;
-    let line = c.scene.line.unwrap_or(0) as usize;
-    let row_h = vp.height / ROWS as f32;
-    let size = row_h * 0.62;
-    let est = |t: &str| t.graphemes(true).count() as f32 * GLYPH_ADVANCE_EM * size;
-    // Centre row: the current line; the renderer centres the marked word.
-    let text: &'a str = &c.tl.lines[line].text;
-    let (a, b) = word_byte_range(c.tl, line, c.word);
-    let (before, word, after) = (&text[..a], &text[a..b], &text[b..]);
-    let page = c.fg(0.3);
-    let ink = Rgba::from_rgb(c.pal.background, c.linger);
-    c.text(TextItem {
-        spans: [
-            Span {
-                text: before,
-                color: page,
-            },
-            Span {
-                text: word,
-                color: ink,
-            },
-            Span {
-                text: after,
-                color: page,
-            },
-        ],
-        x: 0.0,
-        y: 0.0,
-        size_px: size,
-        scale: 1.0,
-        rotation: 0.0,
-        layer: 2,
-        // Highlighter: the foreground colour behind background-coloured ink.
-        marked: Some(c.fg(1.0)),
-    });
-    // The rest of the page: other lines of the song, a new page per word.
-    let lines = &c.tl.lines;
-    let mut rng = crate::hash::Rng::new(((line as u64) << 16) ^ c.word as u64 ^ c.tl.seed);
-    for r in (-ROWS / 2..=ROWS / 2).filter(|r| *r != 0) {
-        let t: &'a str = &lines[rng.below(lines.len())].text;
-        let left = -vp.width * (0.42 + 0.2 * rng.unit());
-        let mut item = TextItem::single(t, page, left + est(t) / 2.0, -(r as f32) * row_h, size);
-        item.layer = 1;
-        c.text(item);
+/// One printed sheet: everything on it shares a tilt, a zoom and a blur centre.
+#[derive(Clone, Copy)]
+struct Sheet {
+    x: f32,
+    y: f32,
+    tilt: f32,
+    zoom: f32,
+}
+
+/// Leading of the print face in ems (the renderer uses the same).
+pub const LINE_HEIGHT_EM: f32 = 1.1;
+/// Rough average advance of the print face, in ems.
+const PRINT_ADVANCE_EM: f32 = 0.5;
+
+impl Sheet {
+    /// Print `text` with its centre (or its span 1) at `at`, turned by `turn`.
+    /// Lens blur: faint copies at slightly different zooms coincide in the
+    /// centre of the sheet and spread toward its edges.
+    fn print<'a>(
+        self,
+        c: &mut Ctx<'a>,
+        text: [&'a str; 3],
+        at: (f32, f32),
+        size: f32,
+        turn: f32,
+        pivot: bool,
+    ) {
+        const COPIES: i32 = 8;
+        const STEP: f32 = 0.0035;
+        let color = Rgba::from_rgb(c.pal.foreground, 0.35);
+        let mut spans = text.map(|text| Span { text, color });
+        if pivot {
+            spans[1].color.a = 0.0; // the highlighted word is printed once, on top
+        }
+        let (sin, cos) = self.tilt.sin_cos();
+        for k in 0..COPIES {
+            let f = self.zoom * (1.0 + (k as f32 - (COPIES - 1) as f32 / 2.0) * STEP);
+            c.text(TextItem {
+                spans,
+                x: self.x + (at.0 * cos - at.1 * sin) * f,
+                y: self.y + (at.0 * sin + at.1 * cos) * f,
+                size_px: size,
+                scale: f,
+                rotation: self.tilt + turn,
+                layer: 1,
+                marked: None,
+                pivot,
+                serif: true,
+            });
+        }
     }
+}
+
+/// Up to `n` whole lines of the page from somewhere at random.
+fn passage<'a>(page: &'a Page, rng: &mut crate::hash::Rng, n: usize) -> (&'a str, usize) {
+    // The last copy is only there to be read into.
+    let mut at = rng.below(page.text.len() - page.copy_len.min(page.text.len() - 1));
+    while page.text.as_bytes()[at] != b'\n' {
+        at += 1; // every copy ends with a newline
+    }
+    let rest = page.text[at..].trim_start_matches('\n');
+    let end = rest
+        .match_indices('\n')
+        .nth(n - 1)
+        .map_or(rest.len(), |m| m.0);
+    let t = rest[..end].trim_end();
+    (t, t.lines().count())
+}
+
+/// Text match cut (magazine style): a printed paragraph of the song's own
+/// words with the sung word under a highlighter in the centre, the title as a
+/// vertical headline and small print around it, blurred toward the edges.
+/// Every word hard-cuts to a new layout that has the next word in the same
+/// spot. The paper keeps its colour (no flashing).
+fn match_cut<'a>(c: &mut Ctx<'a>) {
+    let Viewport {
+        width: w,
+        height: h,
+    } = c.vp;
+    let tl = c.tl;
+    let page = tl.page();
+    let line = c.scene.line.unwrap_or(0) as usize;
+    let seed =
+        tl.seed ^ ((line as u64) << 16) ^ c.word as u64 ^ (u64::from(c.opts.palette_shift) << 48);
+    let mut rng = crate::hash::Rng::new(seed);
+    let mut sheet = |x, y| {
+        let (tilt, zoom) = ((rng.unit() * 2.0 - 1.0) * 0.035, 1.0 + 0.12 * rng.unit());
+        let still = c.opts.reduced_motion;
+        Sheet {
+            x,
+            y,
+            tilt: if still { 0.0 } else { tilt },
+            zoom: if still { 1.0 } else { zoom },
+        }
+    };
+    let main = sheet(0.0, 0.0);
+    let sides: Vec<(Sheet, Viewport)> = std::mem::take(&mut c.others)
+        .into_iter()
+        .map(|p| (sheet(p.x, p.y), p.vp))
+        .collect();
+
+    // The paragraph around the word, from a copy with a random column width.
+    let text = page.text.as_str();
+    let line_at: usize = tl.lines[..line].iter().map(|l| l.text.len() + 1).sum();
+    let (a, b) = word_byte_range(tl, line, c.word);
+    let copy = (page.first + rng.below(Page::COLUMNS)) * page.copy_len + line_at;
+    let (a, b) = (copy + a, copy + b);
+    let (above, below) = [(1, 1), (2, 1), (1, 2)][rng.below(3)];
+    let from = text[..a]
+        .rmatch_indices('\n')
+        .nth(above)
+        .map_or(0, |m| m.0 + 1);
+    let to = text[b..]
+        .match_indices('\n')
+        .nth(below)
+        .map_or(text.len(), |m| b + m.0);
+    let word = &text[a..b];
+    let size = (h * (0.1 + 0.02 * rng.unit())).min(fit_size(word, w * 0.7, h));
+    main.print(
+        c,
+        [&text[from..a], word, &text[b..to]],
+        (0.0, 0.0),
+        size,
+        0.0,
+        true,
+    );
+    let on = |chars: usize| chars as f32 * PRINT_ADVANCE_EM * size;
+    let chars = |t: &str| t.chars().count();
+    let left = on(chars(text[from..a].rsplit('\n').next().unwrap_or(""))) + on(chars(word)) / 2.0;
+    let longest = text[from..to].lines().map(chars).max().unwrap_or(0);
+    let right = on(longest) - left;
+
+    // Headline and byline up the side that the paragraph leaves free.
+    let (side, extent) = if left <= right {
+        (-1.0, left)
+    } else {
+        (1.0, right)
+    };
+    let turn = std::f32::consts::FRAC_PI_2;
+    let mut edge = extent.max(on(chars(word)) / 2.0) + size * 0.6;
+    for (t, len, max) in [(&page.headline, 1.0, 0.27), (&page.byline, 0.8, 0.12)] {
+        let room = w / 2.0 / main.zoom - edge;
+        // Capitals are wider than the average `fit_size` assumes.
+        let s = fit_size(t, h * len, h * max).min(room);
+        if s < h * 0.05 || t.is_empty() {
+            break;
+        }
+        main.print(
+            c,
+            [t, "", ""],
+            (side * (edge + s / 2.0), 0.0),
+            s,
+            turn,
+            false,
+        );
+        edge += s;
+    }
+
+    // Small print above or below the paragraph: as many lines as fit, because
+    // the rest would run onto a neighbouring display.
+    let small = size * 0.5;
+    let lead = LINE_HEIGHT_EM * size;
+    let (dir, rows) = if rng.below(3) == 0 {
+        (1.0, above)
+    } else {
+        (-1.0, below)
+    };
+    let start = (rows as f32 + 0.5) * lead + h * 0.05;
+    let room = h * 0.47 / main.zoom - start;
+    let fits = (room / (LINE_HEIGHT_EM * small)).max(0.0) as usize;
+    if fits > 0 {
+        let (t, n) = passage(page, &mut rng, fits.min(4));
+        let y = dir * (start + n as f32 * LINE_HEIGHT_EM * small / 2.0);
+        let x = (right - left) / 2.0 * 0.6 + (rng.unit() - 0.5) * w * 0.1;
+        main.print(c, [t, "", ""], (x, y), small, 0.0, false);
+    }
+
+    // Other displays: a spread with the headline and more of the text.
+    for (s, vp) in sides {
+        let flip = if rng.below(2) == 0 { 1.0 } else { -1.0 };
+        let big = fit_size(&page.headline, vp.width * 0.72, vp.height * 0.3);
+        let at = (0.0, flip * vp.height * 0.22);
+        s.print(c, [&page.headline, "", ""], at, big, 0.0, false);
+        let (t, _) = passage(page, &mut rng, 4);
+        let at = (
+            (rng.unit() - 0.5) * vp.width * 0.4,
+            -flip * vp.height * 0.18,
+        );
+        s.print(c, [t, "", ""], at, vp.height * 0.085, 0.0, false);
+    }
+
+    // The highlighted word on top. Ink or paper colour, whichever reads better.
+    let (fg, bg, marker) = (c.pal.foreground, c.pal.background, c.pal.accent);
+    let ink = if marker.contrast(fg) >= marker.contrast(bg) {
+        fg
+    } else {
+        bg
+    };
+    c.text(TextItem {
+        scale: main.zoom,
+        rotation: main.tilt,
+        layer: 3,
+        marked: Some(Rgba::from_rgb(marker, 1.0)),
+        serif: true,
+        ..TextItem::single(word, Rgba::from_rgb(ink, 1.0), 0.0, 0.0, size)
+    });
 }
 
 fn letter_focus(c: &mut Ctx) {
@@ -847,6 +1024,7 @@ pub fn idle_frame<'a>(title: Option<&'a str>, subtitle: &'a str, vp: Viewport) -
         effect: None,
         line: None,
         word: None,
+        paper: false,
     }
 }
 
@@ -857,7 +1035,7 @@ pub fn compose<'a>(
     vp: Viewport,
     opts: ComposeOptions,
 ) -> Frame<'a> {
-    compose_inner(tl, lyric_pos_ms, vp, opts, None)
+    compose_inner(tl, lyric_pos_ms, vp, opts, None, Vec::new())
 }
 
 /// In-screen variant of a cross-screen route for a single viewport.
@@ -925,6 +1103,24 @@ pub fn compose_canvas<'a>(
         };
     }
     let b = topo.displays()[home].bounds;
+    let (cx, cy) = topo.world_center(home);
+    let others = match scene {
+        Some(s) if s.effect == Effect::MatchCut => (0..n)
+            .filter(|i| *i != home)
+            .map(|i| {
+                let ((x, y), d) = (topo.world_center(i), topo.displays()[i].bounds);
+                Panel {
+                    x: x - cx,
+                    y: y - cy,
+                    vp: Viewport {
+                        width: d.w,
+                        height: d.h,
+                    },
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
     let mut frame = compose_inner(
         tl,
         lyric_pos_ms,
@@ -934,8 +1130,8 @@ pub fn compose_canvas<'a>(
         },
         opts,
         route,
+        others,
     );
-    let (cx, cy) = topo.world_center(home);
     for t in &mut frame.texts {
         t.x += cx;
         t.y += cy;
@@ -945,7 +1141,10 @@ pub fn compose_canvas<'a>(
         r.y += cy;
     }
     // Other displays show the current line as faint context.
-    if let (Some(s), Some(l)) = (scene, frame.line) {
+    // (match cut prints on them itself).
+    if let (Some(s), Some(l)) = (scene, frame.line)
+        && s.effect != Effect::MatchCut
+    {
         let text: &'a str = &tl.lines[l].text;
         let pal = shifted(s.palette, opts.palette_shift);
         for i in (0..n).filter(|i| *i != home && route.is_none_or(|r| r.source != *i)) {
@@ -973,20 +1172,26 @@ fn compose_inner<'a>(
     vp: Viewport,
     opts: ComposeOptions,
     route: Option<Route>,
+    others: Vec<Panel>,
 ) -> Frame<'a> {
     let pos = lyric_pos_ms.min(tl.duration_ms.saturating_sub(1));
     let Some(si) = tl.scene_at(pos) else {
         return idle_frame(Some(&tl.title), "", vp);
     };
     let scene = &tl.scenes[si];
-    let pal = shifted(scene.palette, opts.palette_shift);
+    // Paper stays paper: swapping ink, paper and marker is unreadable.
+    let palette = |s: &Scene| match s.effect {
+        Effect::MatchCut => s.palette,
+        _ => shifted(s.palette, opts.palette_shift),
+    };
+    let pal = palette(scene);
 
     // Background crossfade from the previous scene (slower in reduced motion).
     // A preceding gradient/invert scene ends on its foreground colour.
     let prev_bg = si
         .checked_sub(1)
         .map(|p| {
-            let prev = shifted(tl.scenes[p].palette, opts.palette_shift);
+            let prev = palette(&tl.scenes[p]);
             if tl.scenes[p].effect == Effect::GradientInvert && !opts.reduced_motion {
                 prev.foreground
             } else {
@@ -1045,6 +1250,7 @@ fn compose_inner<'a>(
         scene_p: since / (scene.end_ms - scene.start_ms) as f32,
         linger,
         route: route.unwrap_or_else(|| in_screen_route(scene.effect, vp)),
+        others,
         out: Frame {
             background,
             rects: Vec::new(),
@@ -1053,6 +1259,7 @@ fn compose_inner<'a>(
             effect: Some(scene.effect),
             line: scene.line.map(|l| l as usize),
             word: scene.line.map(|_| word),
+            paper: scene.effect == Effect::MatchCut,
         },
     };
     match scene.effect {
@@ -1215,34 +1422,66 @@ mod tests {
     }
 
     #[test]
-    fn match_cut_centres_the_sung_word_on_a_new_page_each_word() {
+    fn match_cut_puts_every_word_in_the_centre_of_a_new_layout() {
         let tl = with_effect(timeline(), Effect::MatchCut);
-        let vp = VPS[0];
-        let w0 = tl.lines[0].words[0].start_ms;
-        let w1 = tl.lines[0].words[1].start_ms;
-        let at = |p| compose(&tl, p, vp, ComposeOptions::default());
-        let (a, b) = (at(w0), at(w1));
-        for (f, i) in [(&a, 0), (&b, 1)] {
-            let centre = f
-                .texts
-                .iter()
-                .find(|t| !t.spans[1].text.is_empty())
-                .unwrap();
-            assert_eq!(centre.spans[1].text, tl.lines[0].words[i].text);
-            assert_eq!(centre.y, 0.0);
-            assert!(centre.marked.is_some() && centre.x == 0.0);
-            assert_eq!(f.texts.len(), 9, "centre row plus 8 page rows");
+        let at = |p| compose(&tl, p, VPS[0], ComposeOptions::default());
+        let mut cuts = Vec::new();
+        for line in &tl.lines {
+            for w in &line.words {
+                let f = at(w.start_ms);
+                let top = f.texts.last().unwrap();
+                assert_eq!((top.spans[0].text, top.x, top.y), (&*w.text, 0.0, 0.0));
+                assert!(top.marked.is_some() && f.paper);
+                // The paragraph below it has the same word on the same spot.
+                let body = f.texts.iter().find(|t| t.pivot).unwrap();
+                assert_eq!((body.spans[1].text, body.x, body.y), (&*w.text, 0.0, 0.0));
+                assert_eq!((body.size_px, body.rotation), (top.size_px, top.rotation));
+                let lines = body.spans.map(|s| s.text).concat().lines().count();
+                assert!((3..=4).contains(&lines), "{lines} lines");
+                cuts.push(
+                    f.texts
+                        .iter()
+                        .map(|t| (t.spans[0].text, t.x))
+                        .collect::<Vec<_>>(),
+                );
+            }
         }
-        // Same word, same page; next word, new page.
-        assert_eq!(at(w0 + 10).texts, a.texts);
-        let page = |f: &Frame| -> Vec<(String, u32)> {
-            f.texts
-                .iter()
-                .filter(|t| t.layer == 1)
-                .map(|t| (t.spans[0].text.to_string(), t.x.to_bits()))
-                .collect()
+        assert!(cuts.windows(2).all(|w| w[0] != w[1]), "each word cuts");
+        let start = tl.lines[0].words[0].start_ms;
+        assert_eq!(at(start).texts, at(start + 10).texts, "no motion in a cut");
+    }
+
+    #[test]
+    fn match_cut_prints_on_every_display() {
+        let tl = with_effect(timeline(), Effect::MatchCut);
+        let topo = DisplayTopology::stacked_example();
+        for l in &tl.lines {
+            let f = compose_canvas(&tl, l.start_ms, &topo, ComposeOptions::default());
+            assert!(f.texts.len() < MAX_TEXTS, "nothing was dropped");
+            for i in 0..topo.displays().len() {
+                let hit = |t: &TextItem| topo.world_to_local(i, (t.x, t.y)).is_some();
+                assert!(f.texts.iter().filter(|t| hit(t)).count() >= 10);
+            }
+        }
+    }
+
+    #[test]
+    fn match_cut_handles_one_word_songs() {
+        let (lyrics, _) = parse_lrc("[00:01.00]Oh\n", Some(5_000)).unwrap();
+        let track = Track {
+            key: TrackKey::new("demo", "o"),
+            title: String::new(),
+            artists: vec![],
+            album: None,
+            duration_ms: Some(5_000),
+            art: None,
         };
-        assert_ne!(page(&a), page(&b));
+        let tl = ProceduralPlanner
+            .plan(&track, Some(&lyrics), &PlannerConfig::default())
+            .unwrap();
+        let tl = with_effect(tl, Effect::MatchCut);
+        let f = compose(&tl, 1_500, VPS[0], ComposeOptions::default());
+        assert_eq!(f.texts.last().unwrap().spans[0].text, "Oh");
     }
 
     #[test]
