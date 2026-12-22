@@ -8,7 +8,8 @@ SpotVisual is a native Rust desktop app for Linux. It shows song lyrics as full-
 <td width="45%" align="center"><img src="docs/media/single-monitor.gif" alt="Kinetic lyrics on a single 1920×1200 display"><br><sub><b>One screen</b>: 1920×1200</sub></td>
 </tr>
 <tr>
-<td colspan="2" align="center"><img src="docs/media/home-screen.png" width="480" alt="Home screen with Spotify login, source picker and display options"><br><sub>Home screen</sub></td>
+<td align="center"><img src="docs/media/match-cut.gif" alt="Match cut: magazine pages with the sung word under a highlighter"><br><sub><b>Match cut</b>: every sung word cuts to a new printed page</sub></td>
+<td align="center"><img src="docs/media/home-screen.png" alt="Home screen with Spotify login, source picker, styles, effect mix and colours"><br><sub>Home screen</sub></td>
 </tr>
 </table>
 
@@ -28,13 +29,15 @@ SpotVisual is a native Rust desktop app for Linux. It shows song lyrics as full-
 | Predictive scheduler (priority, dedupe, cancellation, preemption, retry/backoff) | ✅ tested with mocks and end to end |
 | SQLite timeline cache (WAL, migrations, LRU, TTL, corruption recovery) | ✅ tested |
 | Local playlist mode (rodio audio, PCM tap, FFT features) | ✅ tested headless; audio output depends on your device |
-| Spotify metadata adapter (PKCE, keyring, `/me/player`, queue) | ✅ mock-tested; **not tried with real credentials** |
+| Spotify metadata adapter (PKCE, keyring, `/me/player`, queue) | ✅ mock-tested; login, playback state and queue checked against the real API |
 | Multi-window: single, independent, **shared canvas** across monitors | ✅ unit-tested, and checked fullscreen on a real stacked pair (HDMI 2560×1080 above eDP 1920×1200, GNOME Wayland) |
 | projectM (`milkdrop` / `hybrid`, `--features projectm`) | ✅ tested with libprojectM 4.1.8 built from source, a real Mesa EGL context and both monitors. Falls back to lyrics with a notice when unavailable. |
-| Desktop home screen (Spotify login, source picker, display options; Esc returns) | ✅ tested on GNOME (XWayland input injection): client ID entry and validation, demo and hybrid sessions on both monitors, return and re-entry. Spotify login itself is untested without a real Client ID. |
+| Desktop home screen (Spotify login, source picker, display options; Esc returns) | ✅ tested on GNOME (XWayland input injection): client ID entry and validation, demo and hybrid sessions on both monitors, return and re-entry. |
 | LRCLIB synced lyrics for Spotify (opt-in via `synchronized_visuals_authorized`) | ✅ unit-tested against a mocked API; live lookup checked, including word-level timing. Not yet watched end to end with a real Spotify session. |
 | Lyrics folder, choosing another LRCLIB match (L), per-device offsets, session log | ✅ unit-tested; not yet tried in a real Spotify session |
-| Optional AI planner, forced alignment, MPRIS | ⏭ not implemented (optional or future phases) |
+| Other media players (MPRIS) | ✅ tested over a private D-Bus and end to end with a simulated player that refreshes its position once per second; a real music player and Chrome were detected and followed, but their lyrics timing has not been judged by ear |
+| AppImage and Arch package (`spotvisual-bin`) | ✅ AppImage built and started on Ubuntu; package built, installed and started in an Arch container. Not published on the AUR yet. |
+| Optional AI planner, forced alignment | ⏭ not implemented (optional or future phases) |
 
 ## Requirements (Ubuntu 24.04)
 
@@ -61,6 +64,11 @@ The installer downloads the latest [release](https://github.com/honestyan/SpotVi
 
 The release build runs on desktops that already have Wayland or X11, ALSA/PipeWire and a Vulkan or OpenGL driver; run `spotvisual doctor` to check. MilkDrop modes also need libprojectM 4 (see [projectM](#projectm-milkdrophybrid)). On other architectures, build from source (below).
 
+**Other packages** (from version 0.3.0, on the [releases page](https://github.com/honestyan/SpotVisual/releases)):
+
+* **AppImage:** download `SpotVisual-<version>-x86_64.AppImage`, make it executable (`chmod +x`) and run it. Nothing is installed.
+* **Arch Linux:** download `PKGBUILD` into an empty folder and run `makepkg -si`.
+
 ### Build from source
 
 Install the packages under [Requirements](#requirements-ubuntu-2404), then:
@@ -76,8 +84,8 @@ install -m 0755 target/release/spotvisual ~/.local/bin/
 Run `spotvisual` with no arguments (or use the SpotVisual entry in the app menu) to open the home screen:
 
 * **Spotify:** paste the Client ID of your own Spotify app (created in the [developer dashboard](https://developer.spotify.com/dashboard) with the redirect URI `http://127.0.0.1:8888/callback`), then press *Log in with Spotify*. You sign in on Spotify's own page in your browser; SpotVisual only receives the authorization code on `127.0.0.1`, and the refresh token goes to the system keyring. *Log out* removes it; *Change app ID* lets you enter a different Client ID.
-* **Play:** *Spotify (now playing)* follows your Spotify playback (title and ambient or MilkDrop visuals; see [Spotify](#spotify-official-metadata-only)), *Choose playlist…* opens a file chooser for a local playlist (see [Local playlists](#local-playlists)), and *Demo* plays the built-in demo.
-* **Visuals:** lyrics, lyrics with MilkDrop behind them, or MilkDrop alone (the last two need projectM, see below); one screen, one picture across all screens, or a separate picture per screen; fullscreen and reduced motion.
+* **Play:** *Other players* follows any other media player (see [Other media players](#other-media-players-mpris)). *Spotify (now playing)* follows your Spotify playback (title and ambient or MilkDrop visuals; see [Spotify](#spotify-official-metadata-only)), *Choose playlist…* opens a file chooser for a local playlist (see [Local playlists](#local-playlists)), and *Demo* plays the built-in demo.
+* **Visuals:** lyrics, lyrics with MilkDrop behind them, or MilkDrop alone (the last two need projectM, see below); one screen, one picture across all screens, or a separate picture per screen; style, effect mix and colours (see [Styles and colours](#styles-and-colours)); fullscreen and reduced motion.
 
 Esc returns from the visualizer to the home screen. The Client ID, playlist and display choices are saved in `~/.config/spotvisual/app-state.toml`. A Client ID set by `SPOTIFY_CLIENT_ID` or `config.toml` takes precedence.
 
@@ -100,6 +108,7 @@ spotvisual demo [--mode lyrics|milkdrop|hybrid|ambient] [--layout single|indepen
                 [--simulate-stacked] [--track-seconds 36]
 spotvisual run --provider local --playlist ./playlist.json [same view flags]
 spotvisual run --provider spotify [same view flags]
+spotvisual run --provider mpris [same view flags]    # VLC, mpv, browsers, ...
 spotvisual doctor
 spotvisual auth spotify | auth status | auth logout
 spotvisual inspect --provider spotify [--show-titles]
@@ -119,21 +128,24 @@ spotvisual bench [--iterations 200]          # procedural planning benchmark
 | Tab | diagnostics overlay (FPS, frame p50/p95, clock, queue readiness, displays) |
 | ← / → | visual lyrics offset −/+ 20 ms (Shift: 100 ms); the label says "earlier" or "later" |
 | R | toggle reduced motion |
-| L | Spotify with LRCLIB: use the next lyrics match for this track (remembered) |
-| Space / media Play | play/pause (demo, local; Spotify needs Premium) |
-| N / P, media Next / Previous | next / previous (demo, local; Spotify needs Premium) |
-| [ / ] | seek −5 s / +5 s (demo/local) |
+| V | next style; also saved as the home-screen choice |
+| C | next colours; also saved as the home-screen choice |
+| L | Spotify and other players: use the next lyrics match for this track (remembered) |
+| Space / media Play | play/pause (demo, local, other players; Spotify needs Premium) |
+| N / P, media Next / Previous | next / previous (demo, local, other players; Spotify needs Premium) |
+| [ / ] | seek −5 s / +5 s (demo, local, other players) |
 | O / S | reorder the queue: rotate upcoming / swap the next two (demo/local) |
 
 Spotify playback is controlled only when you press these keys, through the official Web API.
 
 ## Styles and colours
 
-Pick a **Style** and **Colours** on the home screen, or set `visualizer.preset` and `visualizer.theme` in `config.toml`:
+Pick a **Style** and **Colours** on the home screen, press **V** and **C** during a song, or set `visualizer.preset` and `visualizer.theme` in `config.toml`:
 
-* `adaptive` (default) mixes effects by line density, repetition and emphasis, with karaoke and match cut lines at random among them. `calm` keeps to slow editorial effects. `energetic` ("Club" on the home screen) favours punchy ones.
+* `adaptive` (default) mixes effects by line density, repetition and emphasis, with karaoke and match cut lines at random among them. It also follows the song: lines that come back as a group are treated as the chorus, which gets the bigger effects and the same look every time, while verses stay calmer. Songs without such repeats use the plain mix. `calm` keeps to slow editorial effects. `energetic` ("Club" on the home screen) favours punchy ones.
 * `karaoke`: one steady line at a time. The sung word is highlighted, a rule follows the singing and the next line is previewed below. The palette stays the same for the whole song.
 * `match_cut`: a text match cut in the style of a printed magazine. A paragraph of the song's own lines, in a serif face, has the sung word under a highlighter in the centre. The title and artist run up the side as a vertical headline, with small print around them, and the print blurs toward the edges. Every word cuts to a new layout, with its own slight tilt and zoom, that has the next word in the same spot. In `shared-canvas` the other monitors show the headline and more of the text. The paper never flashes, and reduced motion removes the tilt and zoom. Themes change the paper: `vivid` is white stock with a yellow marker, `dark` is a night page, `mono` marks words in black.
+* **Mix:** for the first three styles, click an effect group on the home screen to use it more, and again to turn it off. In `config.toml`: `effects = { match_cut = "more", tunnel = "off" }` under `[visualizer]`.
 * Themes: `vivid` (saturated posters), `dark` (light and neon text on dark), `mono` (black, white, grey).
 
 The background leans slightly toward the accent colour on each beat: audio onsets for local files, sung words for Spotify (SpotVisual has no Spotify audio). It is off in reduced motion and in karaoke and match cut.
@@ -178,7 +190,7 @@ When a line has no word timings, SpotVisual spreads the words over the line with
 crates/
   spotvisual-core      models, playback clock, LRC/JSON lyrics, timeline + validation,
                        procedural planner, pure frame compositor, display topology
-  spotvisual-engine    providers (demo/local player, Spotify), scheduler, SQLite cache,
+  spotvisual-engine    providers (demo/local player, Spotify, MPRIS), scheduler, SQLite cache,
                        audio tap/analyzer, playback watcher
   spotvisual-render    Bevy windows/cameras, entity pools, overlay, controls
   spotvisual-projectm  optional projectM: detection, preset allowlist, FFI, headless EGL visualizer
@@ -189,7 +201,7 @@ The suggested 10-crate split was merged into 5 crates. Bevy compiles slowly, and
 
 Runtime flow:
 
-1. The watcher polls the provider (local: 100 ms; Spotify: 1.5 s while playing, 5 s idle, queue every 12 s and right away on a track change). It sends snapshots to the renderer through a channel.
+1. The watcher polls the provider (local: 100 ms; Spotify: 1.5 s while playing, 5 s idle, queue every 12 s and right away on a track change; MPRIS: 200 ms). It sends snapshots to the renderer through a channel.
 2. The renderer's `PlaybackClock` estimates the position from monotonic time. It ignores jitter up to 15 ms, smooths errors under 100 ms over 250 ms, re-anchors errors up to 500 ms, and treats 500 ms or more (or a track/device/generation change) as a discontinuity that resets transient visuals. It stops advancing 6 s after the last observation, so a vanished provider never "plays on".
 3. The scheduler keeps a window of the current track plus the next 5 distinct tracks, with 2 workers. The current track always has top priority and can preempt the least important running job. Tracks that leave the window are cancelled, unless they are already planning. Finished results are always kept. Each job checks the memory cache, then SQLite, then fetches lyrics (with a timeout), then plans, validates, persists and publishes an `Arc<Timeline>`. Transient errors retry with exponential backoff, jitter and Retry-After. After the retries run out, the job falls back to a title/ambient timeline. "No lyrics" results are cached with a TTL (default 10 min).
 4. The renderer looks up the timeline by the **current track key**, so a late result for another track is never shown. If a timeline arrives mid-track, it starts at the current position. Every visual is a pure function of position (`compose`/`compose_canvas`). The render schedule does no IO, network, SQLite or blocking locks.
@@ -248,6 +260,15 @@ Consumer 60 Hz displays are not frame-locked. Two windows may present one or mor
 Spotify's developer policy restricts synchronizing Spotify recordings with visual media and combining Spotify with third-party lyrics. Premium or developer access does not grant those rights. So `run --provider spotify` follows playback metadata and shows **title/ambient visuals only**. Synchronized lyrics stay off unless you set `spotify.synchronized_visuals_authorized = true` after you verify you have the rights and approval. If you set it, SpotVisual fetches synced lyrics for the current and upcoming tracks from [LRCLIB](https://lrclib.net), a community database, by title, first artist, album and duration. It falls back to a title/artist search when the exact lookup fails. When an upload has word-level timing, SpotVisual uses it so each word lands when it is sung, and prefers such an upload over a line-only match. Otherwise it spreads each line's words with a syllable estimate. LRCLIB lyrics are third-party and copyrighted. SpotVisual keeps them in memory only and never writes them to the cache. Tracks without synced lyrics show title/ambient visuals. Setting the flag is your statement that you have the rights to do this; SpotVisual cannot check it. Spotify reports only a playback position, so lyrics can trail the audio by a steady amount (more with Bluetooth). Tune it live with ←/→ (Shift for 100 ms steps), then set it with **Lyrics timing** (±50 ms) on the home screen, which saves it with your other home-screen choices. Without the home screen, use `spotify.offset_ms` in `config.toml`; a value set on the home screen takes precedence. The offset applies to Spotify sessions only. Tuning it with ←/→ also saves it for the current playback device (`device-offsets.toml` in the config folder), and SpotVisual restores it whenever that device plays again; the home-screen value is the starting point for new devices.
 
 At the start of each track a short notice says whether its lyrics are word-synced, line-synced (word timing estimated) or missing. If the lyrics are wrong or out of sync, press **L** to switch to the next LRCLIB upload for that track; the choice is remembered. To use your own lyrics for a track, put a file in the lyrics folder (`~/.config/spotvisual/lyrics/`, shown by `spotvisual doctor`) named `Artist - Title.lrc` (first artist, as Spotify shows it) or `<Spotify track ID>.lrc`. `.json` in the word-level format also works. Your file replaces LRCLIB for that track. SpotVisual never uses unofficial endpoints, scrapes, or captures Spotify audio. The supported path for synchronized visuals is local media with your own or licensed lyrics.
+
+## Other media players (MPRIS)
+
+*Other players* on the home screen, or `run --provider mpris`, follows whatever plays on this computer through MPRIS, the Linux desktop's standard media interface: VLC, mpv (with its MPRIS plugin), browsers and most music players. It needs no login. A music player wins over a browser tab when both play.
+
+* **Lyrics** come from your lyrics folder first, then from LRCLIB. For that, the title, artist, album and length of each song are sent to lrclib.net. Only items with an artist and at most 15 minutes long are looked up, but a short browser video can match too. Set `online_lyrics = false` under `[mpris]` to look up nothing.
+* **Spotify tracks** that arrive this way follow the same [policy](#spotify-policy) as Spotify mode: no lyrics unless `synchronized_visuals_authorized` is set.
+* MPRIS does not say what plays next, so lyrics load when a song starts. It gives no audio either.
+* The lyrics offset (←/→) is remembered per player.
 
 ## projectM (milkdrop/hybrid)
 
