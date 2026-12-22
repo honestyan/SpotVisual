@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SpotVisual
+Comment=See the sound: kinetic-typography lyrics visualizer
+Exec=spotvisual
+Icon=spotvisual
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupNotify=true
