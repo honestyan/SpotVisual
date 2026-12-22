@@ -17,12 +17,13 @@ PREFIX="${PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 DESKTOP="$APP_DIR/spotvisual.desktop"
+ICON="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/spotvisual.svg"
 
 say() { printf 'spotvisual: %s\n' "$*"; }
 die() { printf 'spotvisual: error: %s\n' "$*" >&2; exit 1; }
 
 if [ "${1:-}" = "--uninstall" ]; then
-    rm -f "$BIN_DIR/spotvisual" "$DESKTOP"
+    rm -f "$BIN_DIR/spotvisual" "$DESKTOP" "$ICON"
     say "removed $BIN_DIR/spotvisual and $DESKTOP"
     say "settings and cache are kept in ~/.config/spotvisual and ~/.cache/spotvisual"
     exit 0
@@ -52,12 +53,19 @@ tar -xzf "$TMP/$ASSET" -C "$TMP"
 mkdir -p "$BIN_DIR" "$APP_DIR"
 install -m 0755 "$TMP/spotvisual-$TARGET/spotvisual" "$BIN_DIR/spotvisual"
 
+# Releases before 0.3.0 have no icon.
+if [ -f "$TMP/spotvisual-$TARGET/spotvisual.svg" ]; then
+    mkdir -p "$(dirname "$ICON")"
+    install -m 0644 "$TMP/spotvisual-$TARGET/spotvisual.svg" "$ICON"
+fi
+
 cat > "$DESKTOP" <<DESKTOP_EOF
 [Desktop Entry]
 Type=Application
 Name=SpotVisual
 Comment=See the sound: kinetic-typography lyrics visualizer
 Exec=$BIN_DIR/spotvisual
+Icon=spotvisual
 Terminal=false
 Categories=AudioVideo;Audio;Player;
 StartupNotify=true

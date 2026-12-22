@@ -1,0 +1,26 @@
+# AUR package spotvisual-bin. The release workflow fills in version and
+# checksum and attaches the finished PKGBUILD to each release.
+pkgname=spotvisual-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Kinetic-typography lyrics visualizer'
+arch=('x86_64')
+url='https://github.com/honestyan/SpotVisual'
+license=('MIT OR Apache-2.0' 'OFL-1.1')
+depends=('alsa-lib' 'gcc-libs' 'glibc' 'libffi' 'libxkbcommon' 'vulkan-icd-loader' 'wayland')
+optdepends=('projectm: MilkDrop visuals (needs projectM 4)'
+            'zenity: choose a playlist on the home screen')
+provides=('spotvisual')
+conflicts=('spotvisual')
+options=('!strip')
+source=("spotvisual-$pkgver.tar.gz::$url/releases/download/v$pkgver/spotvisual-x86_64-unknown-linux-gnu.tar.gz")
+sha256sums=('@SHA256@')
+
+package() {
+    cd spotvisual-x86_64-unknown-linux-gnu
+    install -Dm755 spotvisual -t "$pkgdir/usr/bin"
+    install -Dm644 spotvisual.desktop -t "$pkgdir/usr/share/applications"
+    install -Dm644 spotvisual.svg -t "$pkgdir/usr/share/icons/hicolor/scalable/apps"
+    install -Dm644 README.md config.example.toml -t "$pkgdir/usr/share/doc/$pkgname"
+    install -Dm644 LICENSE-MIT OFL-Inter.txt OFL-PlayfairDisplay.txt -t "$pkgdir/usr/share/licenses/$pkgname"
+}
