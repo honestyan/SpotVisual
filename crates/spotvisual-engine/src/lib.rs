@@ -7,6 +7,7 @@ pub mod cache;
 pub mod demo;
 pub mod local;
 pub mod lrclib;
+pub mod overrides;
 pub mod provider;
 pub mod scheduler;
 pub mod spotify;
