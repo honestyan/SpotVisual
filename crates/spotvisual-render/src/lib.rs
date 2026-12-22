@@ -18,7 +18,7 @@ use bevy::window::{
 use bevy::winit::{UpdateMode, WinitSettings};
 use spotvisual_core::clock::{ClockConfig, PlaybackClock};
 use spotvisual_core::compose::{
-    self, ComposeOptions, Face, Frame, MAX_RECTS, MAX_TEXTS, Rgba, Viewport,
+    self, ComposeOptions, CoverArt, Face, Frame, MAX_RECTS, MAX_TEXTS, Rgba, Viewport,
 };
 use spotvisual_core::planner::{PlannerConfig, Preset, Theme, restyle};
 use spotvisual_core::taps::{Tapper, Taps};
@@ -30,7 +30,7 @@ use spotvisual_engine::awake::KeepAwake;
 use spotvisual_engine::local::PlayerCommand;
 use spotvisual_engine::scheduler::SchedulerEvent;
 use spotvisual_engine::watcher::EngineEvent;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -106,7 +106,7 @@ pub struct EngineLink {
     pub songs: Option<Saved<i64>>,
     /// Word times tapped by the user, per track.
     pub taps: Option<Saved<Taps>>,
-    /// Requests for album cover colours; answered by `EngineEvent::Cover`.
+    /// Requests for album covers; answered by `EngineEvent::Cover`.
     pub covers: Option<Sender<Track>>,
 }
 
@@ -200,6 +200,14 @@ const TYPEWRITER_FONT: &[u8] = include_bytes!("../../../assets/fonts/CourierPrim
 const HAND_FONT: &[u8] = include_bytes!("../../../assets/fonts/Caveat.ttf");
 const NEON_FONT: &[u8] = include_bytes!("../../../assets/fonts/TiltNeon.ttf");
 
+/// An album cover on the graphics card.
+struct ShownCover {
+    image: Handle<Image>,
+    aspect: f32,
+    palettes: Option<Vec<Palette>>,
+    since: Instant,
+}
+
 #[derive(Resource)]
 struct Playback {
     clock: PlaybackClock,
@@ -207,8 +215,9 @@ struct Playback {
     raw: HashMap<TrackKey, Arc<Timeline>>,
     /// In the current style, with tapped words and cover colours.
     timelines: HashMap<TrackKey, Arc<Timeline>>,
-    covers: HashMap<TrackKey, Vec<Palette>>,
-    cover_asked: Option<TrackKey>,
+    /// `None` when a track's cover could not be read.
+    covers: HashMap<TrackKey, Option<ShownCover>>,
+    covers_asked: HashSet<TrackKey>,
     /// Track whose successor was announced.
     next_shown: Option<TrackKey>,
     inserted: VecDeque<TrackKey>,
@@ -368,6 +377,7 @@ struct Pool {
     rects: Vec<Entity>,
     /// Highlighter behind the frame's marked text.
     marker: Entity,
+    cover: Entity,
 }
 
 #[derive(Resource, Default)]
@@ -472,7 +482,8 @@ impl Playback {
             }
             let taps = link.taps.as_ref();
             let taps = taps.and_then(|t| t.saved.get(&key.to_string()));
-            let cover = self.covers.get(key).map(Vec::as_slice);
+            let cover = self.covers.get(key).and_then(Option::as_ref);
+            let cover = cover.and_then(|c| c.palettes.as_deref());
             let tl = styled(raw, style, taps, cover);
             self.timelines.insert(key.clone(), tl);
         }
@@ -489,7 +500,7 @@ fn new_playback() -> Playback {
         clock: PlaybackClock::new(ClockConfig::default()),
         raw: HashMap::new(),
         covers: HashMap::new(),
-        cover_asked: None,
+        covers_asked: HashSet::new(),
         next_shown: None,
         timelines: HashMap::new(),
         inserted: VecDeque::new(),
@@ -539,7 +550,7 @@ fn teardown_stages(world: &mut World) {
     for p in &st.pools {
         doomed.extend(p.texts.iter().map(|(root, _)| *root));
         doomed.extend(&p.rects);
-        doomed.push(p.marker);
+        doomed.extend([p.marker, p.cover]);
     }
     for e in doomed {
         if let Ok(em) = world.get_entity_mut(e) {
@@ -708,7 +719,7 @@ fn spawn_pool(commands: &mut Commands, layer: usize, font: &Handle<Font>) -> Poo
             (root, spans)
         })
         .collect();
-    let mut rects: Vec<Entity> = (0..=MAX_RECTS)
+    let mut rects: Vec<Entity> = (0..MAX_RECTS + 2)
         .map(|_| {
             commands
                 .spawn((
@@ -720,11 +731,13 @@ fn spawn_pool(commands: &mut Commands, layer: usize, font: &Handle<Font>) -> Poo
                 .id()
         })
         .collect();
-    let marker = rects.pop().expect("MAX_RECTS + 1 rects");
+    let marker = rects.pop().expect("MAX_RECTS + 2 rects");
+    let cover = rects.pop().expect("MAX_RECTS + 2 rects");
     Pool {
         texts,
         rects,
         marker,
+        cover,
     }
 }
 
@@ -1024,6 +1037,7 @@ fn ingest(
     time: Res<Time>,
     visual: Option<Res<Visual>>,
     cfg: Res<Cfg>,
+    mut images: ResMut<Assets<Image>>,
 ) {
     let Ok(mut link) = link.0.try_lock() else {
         return;
@@ -1104,6 +1118,7 @@ fn ingest(
                         pb.timelines.remove(&k);
                         pb.raw.remove(&k);
                         pb.covers.remove(&k);
+                        pb.covers_asked.remove(&k);
                     }
                 }
             }
@@ -1114,8 +1129,14 @@ fn ingest(
                     pb.states.retain(|k, _| Some(k) == current.as_ref());
                 }
             }
-            EngineEvent::Cover(key, palettes) => {
-                pb.covers.insert(key.clone(), palettes);
+            EngineEvent::Cover(key, cover) => {
+                let shown = cover.map(|c| ShownCover {
+                    aspect: c.width as f32 / c.height.max(1) as f32,
+                    image: images.add(visual_image(c.width, c.height, c.rgba)),
+                    palettes: c.palettes,
+                    since: now,
+                });
+                pb.covers.insert(key.clone(), shown);
                 pb.restyle(Some(&key), &settings.style, link);
             }
             EngineEvent::Status(s) => pb.status = Some(s),
@@ -1141,14 +1162,18 @@ fn ingest(
         flash(&mut settings, msg, Duration::from_secs(4));
         pb.announced = current.clone();
     }
-    // Colours of the cover, only when that theme is on.
-    if settings.style.theme == Theme::Album
-        && current != pb.cover_asked
-        && let Some(track) = pb.clock.track().filter(|t| t.art.is_some())
-        && let Some(tx) = &link.covers
-    {
-        let _ = tx.send(track.clone());
-        pb.cover_asked = current.clone();
+    // Covers of this song and the next one.
+    if let Some(tx) = &link.covers {
+        let playing = pb.clock.track().into_iter();
+        let wanted: Vec<Track> = playing
+            .chain(pb.queue.tracks.first())
+            .filter(|t| t.art.is_some() && !pb.covers_asked.contains(&t.key))
+            .cloned()
+            .collect();
+        for track in wanted {
+            pb.covers_asked.insert(track.key.clone());
+            let _ = tx.send(track);
+        }
     }
     // What comes next, during the closing card.
     let closing = current
@@ -1553,6 +1578,7 @@ type CamQ<'w, 's> = Query<
 
 fn apply(
     frame: &Frame,
+    cover: Option<&Handle<Image>>,
     pool: &Pool,
     faces: &Faces,
     texts: &mut TextQ,
@@ -1647,6 +1673,20 @@ fn apply(
     {
         *vis = Visibility::Hidden;
     }
+    if let Ok((mut sprite, mut tf, mut vis)) = rects.get_mut(pool.cover) {
+        match (frame.cover.filter(|r| r.color.a > 0.0), cover) {
+            (Some(r), Some(image)) => {
+                if sprite.image != *image {
+                    sprite.image = image.clone();
+                }
+                sprite.color = color(r.color);
+                sprite.custom_size = Some(Vec2::new(r.w, r.h));
+                *tf = Transform::from_xyz(r.x, r.y, 5.0);
+                *vis = Visibility::Inherited;
+            }
+            _ => *vis = Visibility::Hidden,
+        }
+    }
     for (i, e) in pool.rects.iter().enumerate() {
         let Ok((mut sprite, mut tf, mut vis)) = rects.get_mut(*e) else {
             continue;
@@ -1715,7 +1755,23 @@ fn draw(
         _ => "Preparing visuals…".into(),
     };
     let audio = pb.audio.levels();
+    let track = pb.clock.track();
+    let shown = track.and_then(|t| pb.covers.get(&t.key));
+    let cover = match shown {
+        Some(c) => c.as_ref().map(|c| CoverArt {
+            aspect: c.aspect,
+            alpha: (now.saturating_duration_since(c.since).as_secs_f32() / 0.5).min(1.0),
+        }),
+        None => track
+            .filter(|t| pb.covers_asked.contains(&t.key))
+            .map(|_| CoverArt {
+                aspect: 1.0,
+                alpha: 0.0,
+            }),
+    };
+    let image = shown.and_then(Option::as_ref).map(|c| &c.image);
     let base_opts = |p: &DisplayProfile| ComposeOptions {
+        cover,
         reduced_motion: settings.reduced_motion || p.reduced_motion,
         palette_shift: p.palette_shift,
         audio,
@@ -1754,6 +1810,7 @@ fn draw(
         paper.0 = frame.paper;
         apply(
             &frame,
+            image,
             &st.pools[0],
             &faces,
             &mut texts,
@@ -1802,6 +1859,7 @@ fn draw(
         paper.0 = paper.0.max(frame.paper);
         apply(
             &frame,
+            image,
             &st.pools[s.pool],
             &faces,
             &mut texts,
@@ -2278,6 +2336,7 @@ mod tests {
             let mut app = App::new();
             app.add_message::<AppExit>()
                 .insert_resource(new_playback())
+                .init_resource::<Assets<Image>>()
                 .insert_resource(Link(Mutex::new(link)))
                 .insert_resource(Stages::default())
                 .insert_resource(Time::<()>::default())
@@ -2474,15 +2533,20 @@ mod tests {
         let saved = s.saved.0.try_recv().unwrap();
         assert_eq!(saved, (s.track.key.to_string(), 20));
 
-        assert!(s.covers.try_recv().is_err(), "not asked in other themes");
+        assert_eq!(s.covers.try_recv().unwrap().key, s.track.key);
         for _ in 0..3 {
             s.press(&[KeyCode::KeyC]);
         }
         s.app.update();
         assert_eq!(s.settings().style.theme, Theme::Album);
-        assert_eq!(s.covers.try_recv().unwrap().key, s.track.key);
         let cover = spotvisual_core::cover::palettes(&[[10, 200, 90]; 50]).unwrap();
-        let event = EngineEvent::Cover(s.track.key.clone(), cover.clone());
+        let loaded = spotvisual_engine::cover::Cover {
+            width: 2,
+            height: 1,
+            rgba: vec![255; 8],
+            palettes: Some(cover.clone()),
+        };
+        let event = EngineEvent::Cover(s.track.key.clone(), Some(loaded));
         s.events.send(event).unwrap();
         s.app.update();
         assert!(cover.contains(&s.timeline().scenes[0].palette));
