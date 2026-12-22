@@ -9,11 +9,15 @@ SpotVisual is a native Rust desktop app for Linux. It shows song lyrics as full-
 </tr>
 <tr>
 <td align="center"><img src="docs/media/match-cut.gif" alt="Match cut: magazine pages with the sung word under a highlighter"><br><sub><b>Match cut</b>: every sung word cuts to a new printed page</sub></td>
-<td align="center"><img src="docs/media/home-screen.png" alt="Home screen with Spotify login, source picker, styles, effect mix and colours"><br><sub>Home screen</sub></td>
+<td align="center"><img src="docs/media/cover-card.png" alt="Title card with an album cover, the song title and the artist"><br><sub><b>Album cover</b> at the start, at the end and in instrumental parts</sub></td>
+</tr>
+<tr>
+<td align="center"><img src="docs/media/styles.gif" alt="Four styles side by side: typewriter, neon, film credits, handwritten"><br><sub><b>More styles</b>: typewriter, neon, film credits, handwritten</sub></td>
+<td align="center"><img src="docs/media/home-screen.png" alt="Home screen with the Spotify setup, players, styles and colours"><br><sub>Home screen</sub></td>
 </tr>
 </table>
 
-<sub>Recorded from the built-in demo (original lyrics, muted) on real monitors, at about 9 fps; the app itself renders at 60 fps.</sub>
+<sub>Recorded with original lyrics and a cover drawn for this page, at about 9 fps; the app itself renders at 60 fps. The first three clips come from real monitors, the other pictures from a virtual one.</sub>
 
 > **Name:** SpotVisual is a private working name. Spotify's branding rules do not allow app names that begin with "Spot". Pick a compliant name before you register a Spotify OAuth app or distribute anything that connects to Spotify. SpotVisual is not affiliated with or endorsed by Spotify.
 
@@ -90,11 +94,11 @@ Run `spotvisual` with no arguments (or use the SpotVisual entry in the app menu)
 * **Spotify:** paste the Client ID of your own Spotify app (created in the [developer dashboard](https://developer.spotify.com/dashboard) with the redirect URI `http://127.0.0.1:8888/callback`), then press *Log in with Spotify*. You sign in on Spotify's own page in your browser; SpotVisual only receives the authorization code on `127.0.0.1`, and the refresh token goes to the system keyring. *Log out* removes it; *Change app ID* lets you enter a different Client ID.
 * **Start:** the button at the top, or **Enter**, starts the visuals for what plays on Spotify (title and ambient or MilkDrop visuals; see [Spotify](#spotify-official-metadata-only)). Before you are logged in, it opens the login.
 * **Play:** *Other players* follows any other media player (see [Other media players](#other-media-players-mpris)). *Choose playlist…* opens a file chooser for a local playlist (see [Local playlists](#local-playlists)), and *Demo* plays the built-in demo.
-* **Visuals:** lyrics, lyrics with MilkDrop behind them, or MilkDrop alone (the last two need projectM, see below); one screen, one picture across all screens, or a separate picture per screen; style, effect mix and colours (see [Styles and colours](#styles-and-colours)); fullscreen and reduced motion.
+* **Visuals:** style and colours (see [Styles and colours](#styles-and-colours)). With projectM installed you can also choose lyrics with MilkDrop behind them, or MilkDrop alone.
 
-* **Sleep timer:** pauses the song after the chosen time (see [Screen and sleep timer](#screen-and-sleep-timer)).
-* **Screens:** a map of your monitors (see [Arranging screens](#arranging-screens)).
-* **Check for updates:** when the home screen opens, SpotVisual asks GitHub for the latest version number and shows a button to its page if it is newer. It never downloads or installs anything. Click to turn it off, or set `check = false` under `[updates]`.
+* **Sleep timer:** pauses the song later; each click picks the next length (see [Screen and sleep timer](#screen-and-sleep-timer)).
+* **Screens:** appears with two or more monitors. Show one screen, one picture across all of them, or a separate picture on each, and arrange them on a map (see [Arranging screens](#arranging-screens)).
+* **Advanced settings:** effect mix, lyrics timing for Spotify, fullscreen, reduced motion and *Check for updates*. With that one on, SpotVisual asks GitHub for the latest version number when the home screen opens, and shows a button to its page if it is newer. It never downloads or installs anything. You can also set `check = false` under `[updates]`.
 
 Esc returns from the visualizer to the home screen. The Client ID, playlist and display choices are saved in `~/.config/spotvisual/app-state.toml`. A Client ID set by `SPOTIFY_CLIENT_ID` or `config.toml` takes precedence.
 
@@ -163,7 +167,7 @@ Pick a **Style** and **Colours** on the home screen, press **V** and **C** durin
 * `neon`: a sign whose tubes light up word by word.
 * `credits` ("Film credits"): the whole song on one slow roll, with the sung line in the middle.
 * `handwritten`: written letter by letter on ruled paper.
-* **Mix:** for the first three styles, click an effect group on the home screen to use it more, and again to turn it off. In `config.toml`: `effects = { match_cut = "more", tunnel = "off" }` under `[visualizer]`.
+* **Mix:** for the first three styles, click an effect group under *Advanced settings* on the home screen to use it more, and again to turn it off. In `config.toml`: `effects = { match_cut = "more", tunnel = "off" }` under `[visualizer]`.
 * Themes: `vivid` (saturated posters), `dark` (light and neon text on dark), `mono` (black, white, grey), `album` (made from the song's cover).
 
 Each song opens with a card with its cover, title and artists when there is time before the first line, and closes with one. The cover also shows during long parts without singing. A song without synced lyrics gets a show made of its title and artists.
@@ -258,6 +262,8 @@ Coordinates are documented in `crates/spotvisual-core/src/topology.rs`: global l
 
 ### Arranging screens
 
+<img src="docs/media/screens.png" width="620" alt="Map of two monitors with buttons for scale and position">
+
 The home screen shows your monitors on a map. Use it when the detected positions or sizes do not match your desk:
 
 * Drag a screen to where it stands. Edges snap together, and a gap stays a gap.
@@ -300,7 +306,7 @@ Consumer 60 Hz displays are not frame-locked. Two windows may present one or mor
 
 ### Spotify policy
 
-Spotify's developer policy restricts synchronizing Spotify recordings with visual media and combining Spotify with third-party lyrics. Premium or developer access does not grant those rights. So `run --provider spotify` follows playback metadata and shows **title/ambient visuals only**. Synchronized lyrics stay off unless you set `spotify.synchronized_visuals_authorized = true` after you verify you have the rights and approval. If you set it, SpotVisual fetches synced lyrics for the current and upcoming tracks from [LRCLIB](https://lrclib.net), a community database, by title, first artist, album and duration. It falls back to a title/artist search when the exact lookup fails. When an upload has word-level timing, SpotVisual uses it so each word lands when it is sung, and prefers such an upload over a line-only match. Otherwise it spreads each line's words with a syllable estimate. LRCLIB lyrics are third-party and copyrighted. SpotVisual keeps them in memory only and never writes them to the cache. Tracks without synced lyrics show title/ambient visuals. Setting the flag is your statement that you have the rights to do this; SpotVisual cannot check it. Spotify reports only a playback position, so lyrics can trail the audio by a steady amount (more with Bluetooth). Tune it live with ←/→ (Shift for 100 ms steps), then set it with **Lyrics timing** (±50 ms) on the home screen, which saves it with your other home-screen choices. Without the home screen, use `spotify.offset_ms` in `config.toml`; a value set on the home screen takes precedence. The offset applies to Spotify sessions only. Tuning it with ←/→ also saves it for the current playback device (`device-offsets.toml` in the config folder), and SpotVisual restores it whenever that device plays again; the home-screen value is the starting point for new devices.
+Spotify's developer policy restricts synchronizing Spotify recordings with visual media and combining Spotify with third-party lyrics. Premium or developer access does not grant those rights. So `run --provider spotify` follows playback metadata and shows **title/ambient visuals only**. Synchronized lyrics stay off unless you set `spotify.synchronized_visuals_authorized = true` after you verify you have the rights and approval. If you set it, SpotVisual fetches synced lyrics for the current and upcoming tracks from [LRCLIB](https://lrclib.net), a community database, by title, first artist, album and duration. It falls back to a title/artist search when the exact lookup fails. When an upload has word-level timing, SpotVisual uses it so each word lands when it is sung, and prefers such an upload over a line-only match. Otherwise it spreads each line's words with a syllable estimate. LRCLIB lyrics are third-party and copyrighted. SpotVisual keeps them in memory only and never writes them to the cache. Tracks without synced lyrics show title/ambient visuals. Setting the flag is your statement that you have the rights to do this; SpotVisual cannot check it. Spotify reports only a playback position, so lyrics can trail the audio by a steady amount (more with Bluetooth). Tune it live with ←/→ (Shift for 100 ms steps), then set it with **Lyrics timing** (±50 ms) under *Advanced settings* on the home screen, which saves it with your other home-screen choices. Without the home screen, use `spotify.offset_ms` in `config.toml`; a value set on the home screen takes precedence. The offset applies to Spotify sessions only. Tuning it with ←/→ also saves it for the current playback device (`device-offsets.toml` in the config folder), and SpotVisual restores it whenever that device plays again; the home-screen value is the starting point for new devices.
 
 At the start of each track a short notice says whether its lyrics are word-synced, line-synced (word timing estimated) or missing. If the lyrics are wrong or out of sync, press **L** to switch to the next LRCLIB upload for that track; the choice is remembered. To use your own lyrics for a track, put a file in the lyrics folder (`~/.config/spotvisual/lyrics/`, shown by `spotvisual doctor`) named `Artist - Title.lrc` (first artist, as Spotify shows it) or `<Spotify track ID>.lrc`. `.json` in the word-level format also works. Your file replaces LRCLIB for that track. SpotVisual never uses unofficial endpoints, scrapes, or captures Spotify audio. The supported path for synchronized visuals is local media with your own or licensed lyrics.
 
