@@ -103,6 +103,9 @@ pub struct TextItem<'a> {
     pub rotation: f32,
     /// Lower layers draw first.
     pub layer: u8,
+    /// Marked word: span 1 is drawn on this background and the renderer
+    /// shifts the block so span 1, not the whole block, is centred on `x`.
+    pub marked: Option<Rgba>,
 }
 
 impl<'a> TextItem<'a> {
@@ -116,6 +119,7 @@ impl<'a> TextItem<'a> {
             scale: 1.0,
             rotation: 0.0,
             layer: 2,
+            marked: None,
         }
     }
 }
@@ -372,6 +376,7 @@ fn editorial(c: &mut Ctx) {
         },
         rotation: 0.0,
         layer: 2,
+        marked: None,
     };
     c.text(item);
     // Underline rule that grows with scene progress.
@@ -423,6 +428,7 @@ fn karaoke(c: &mut Ctx) {
         scale: 1.0,
         rotation: 0.0,
         layer: 2,
+        marked: None,
     };
     c.text(item);
     // Progress through the chunk by time, so the rule moves with the singing.
@@ -464,11 +470,10 @@ fn match_cut<'a>(c: &mut Ctx<'a>) {
     let row_h = vp.height / ROWS as f32;
     let size = row_h * 0.62;
     let est = |t: &str| t.graphemes(true).count() as f32 * GLYPH_ADVANCE_EM * size;
-    // Centre row: the current line, shifted so the sung word is centred.
+    // Centre row: the current line; the renderer centres the marked word.
     let text: &'a str = &c.tl.lines[line].text;
     let (a, b) = word_byte_range(c.tl, line, c.word);
     let (before, word, after) = (&text[..a], &text[a..b], &text[b..]);
-    let (wb, ww, wa) = (est(before), est(word), est(after));
     let page = c.fg(0.3);
     let ink = Rgba::from_rgb(c.pal.background, c.linger);
     c.text(TextItem {
@@ -486,28 +491,21 @@ fn match_cut<'a>(c: &mut Ctx<'a>) {
                 color: page,
             },
         ],
-        x: (wb + ww + wa) / 2.0 - wb - ww / 2.0,
+        x: 0.0,
         y: 0.0,
         size_px: size,
         scale: 1.0,
         rotation: 0.0,
         layer: 2,
-    });
-    // Highlighter behind the word (text draws above rects).
-    let marker = c.fg(1.0);
-    c.rect(RectItem {
-        x: 0.0,
-        y: 0.0,
-        w: ww + size * 0.5,
-        h: size * 1.25,
-        color: marker,
+        // Highlighter: the foreground colour behind background-coloured ink.
+        marked: Some(c.fg(1.0)),
     });
     // The rest of the page: other lines of the song, a new page per word.
     let lines = &c.tl.lines;
     let mut rng = crate::hash::Rng::new(((line as u64) << 16) ^ c.word as u64 ^ c.tl.seed);
     for r in (-ROWS / 2..=ROWS / 2).filter(|r| *r != 0) {
         let t: &'a str = &lines[rng.below(lines.len())].text;
-        let left = -vp.width * (0.5 + 0.4 * rng.unit());
+        let left = -vp.width * (0.42 + 0.2 * rng.unit());
         let mut item = TextItem::single(t, page, left + est(t) / 2.0, -(r as f32) * row_h, size);
         item.layer = 1;
         c.text(item);
@@ -1232,8 +1230,7 @@ mod tests {
                 .unwrap();
             assert_eq!(centre.spans[1].text, tl.lines[0].words[i].text);
             assert_eq!(centre.y, 0.0);
-            let marker = f.rects[0];
-            assert_eq!((marker.x, marker.y), (0.0, 0.0));
+            assert!(centre.marked.is_some() && centre.x == 0.0);
             assert_eq!(f.texts.len(), 9, "centre row plus 8 page rows");
         }
         // Same word, same page; next word, new page.
