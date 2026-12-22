@@ -562,6 +562,7 @@ mod tests {
             album: None,
             duration_ms: Some(20_000),
             art: None,
+            link: None,
         }
     }
 

@@ -167,6 +167,35 @@ fn clean_video_title(title: &str, artists: Vec<String>) -> (String, Vec<String>)
     (title, artists)
 }
 
+/// Public page of a song on Spotify or YouTube. Other addresses are not for
+/// showing to a room: they may be private or point to local files.
+fn song_link(v: &str) -> Option<String> {
+    let id = |rest: &str| {
+        let id: String = rest
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect();
+        (id.len() == 22).then(|| format!("https://open.spotify.com/track/{id}"))
+    };
+    for start in [
+        "https://open.spotify.com/track/",
+        "spotify:track:",
+        "/com/spotify/track/",
+    ] {
+        if let Some(rest) = v.strip_prefix(start) {
+            return id(rest);
+        }
+    }
+    let url = reqwest::Url::parse(v)
+        .ok()
+        .filter(|u| u.scheme() == "https")?;
+    let youtube = ["www.youtube.com", "music.youtube.com"].contains(&url.host_str()?);
+    let video = url.query_pairs().find(|(k, _)| k == "v")?.1.into_owned();
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    (youtube && video.len() == 11 && video.chars().all(plain))
+        .then(|| format!("https://www.youtube.com/watch?v={video}"))
+}
+
 fn to_track(app: &str, props: &Props) -> Option<Track> {
     let Value::Dict(meta) = &**props.get("Metadata")? else {
         return None;
@@ -201,7 +230,12 @@ fn to_track(app: &str, props: &Props) -> Option<Track> {
         album.as_deref().unwrap_or("").as_bytes(),
         &duration_ms.unwrap_or(0).to_le_bytes(),
     ]);
+    let link = ["xesam:url", "mpris:trackid"]
+        .iter()
+        .filter_map(|k| get(k).and_then(text))
+        .find_map(|v| song_link(&v));
     Some(Track {
+        link,
         key: TrackKey::new(if spotify { NS_SPOTIFY } else { NS }, format!("{id:016x}")),
         title,
         artists,

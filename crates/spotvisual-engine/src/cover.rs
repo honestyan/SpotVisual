@@ -151,6 +151,7 @@ mod tests {
             album: None,
             duration_ms: None,
             art: Some(art),
+            link: None,
         }
     }
 

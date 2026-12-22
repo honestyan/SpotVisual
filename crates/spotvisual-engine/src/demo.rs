@@ -69,6 +69,7 @@ pub fn demo_tracks(track_len: Duration) -> Vec<PlayerTrack> {
                 album: Some("See the Sound".into()),
                 duration_ms: Some(track_len.as_millis() as u64),
                 art: None,
+                link: None,
             },
             audio: AudioSpec::Synth {
                 bpm: s.bpm,

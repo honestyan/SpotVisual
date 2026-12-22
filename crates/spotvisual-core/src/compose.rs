@@ -146,6 +146,8 @@ pub struct ComposeOptions {
     pub palette_shift: u8,
     pub audio: AudioLevels,
     pub cover: Option<CoverArt>,
+    /// Bigger text, to read from across a room.
+    pub party: bool,
 }
 
 /// The album cover, shown on cards without lyrics.
@@ -227,6 +229,13 @@ pub struct Frame<'a> {
 }
 
 impl Frame<'_> {
+    /// Toward the dark idle screen: 1 = as it is, 0 = dark.
+    pub fn dim(&mut self, k: f32) {
+        self.fade(k);
+        self.background = INK.lerp(self.background, k);
+        self.paper *= k;
+    }
+
     fn fade(&mut self, alpha: f32) {
         for t in &mut self.texts {
             t.spans.iter_mut().for_each(|s| s.color.a *= alpha);
@@ -470,10 +479,19 @@ fn word_focus(c: &mut Ctx) {
 fn editorial(c: &mut Ctx) {
     let vp = c.vp;
     let line = c.scene.line.unwrap_or(0) as usize;
-    let (chunk, base) = chunk_text(c.tl, c.scene);
-    let (a, b) = word_byte_range(c.tl, line, c.word);
-    let (a, b) = (a - base, b - base);
-    let size = fit_size(chunk, vp.width * 0.9, vp.height * 0.16);
+    let (from, to) = word_byte_range(c.tl, line, c.word);
+    let rows = if c.opts.party {
+        Rows::new(
+            c,
+            Face::Display,
+            vp.width * 0.9,
+            vp.height * 0.6,
+            vp.height * 0.26,
+        )
+    } else {
+        Rows::single(c, vp.width * 0.9, vp.height * 0.16)
+    };
+    let size = rows.size;
     // Giant faint active word as an editorial backdrop.
     let w = c.active();
     let mut back = TextItem::single(
@@ -485,36 +503,13 @@ fn editorial(c: &mut Ctx) {
     );
     back.layer = 1;
     c.text(back);
-    let item = TextItem {
-        spans: [
-            Span {
-                text: &chunk[..a],
-                color: c.fg(1.0),
-            },
-            Span {
-                text: &chunk[a..b],
-                color: c.accent(1.0),
-            },
-            Span {
-                text: &chunk[b..],
-                color: c.fg(0.35),
-            },
-        ],
-        x: 0.0,
-        y: 0.0,
-        size_px: size,
-        scale: if c.opts.reduced_motion {
-            1.0
-        } else {
-            1.0 + 0.02 * c.scene_p
-        },
-        rotation: 0.0,
-        layer: 2,
-        marked: None,
-        pivot: false,
-        face: Face::Display,
+    let scale = if c.opts.reduced_motion {
+        1.0
+    } else {
+        1.0 + 0.02 * c.scene_p
     };
-    c.text(item);
+    let colors = [c.fg(1.0), c.accent(1.0), c.fg(0.35)];
+    rows.draw(c, from, to, 0.0, scale, colors);
     // Underline rule that grows with scene progress.
     let rule_w = vp.width
         * 0.9
@@ -526,7 +521,7 @@ fn editorial(c: &mut Ctx) {
     let col = c.accent(0.9);
     c.rect(RectItem {
         x: 0.0,
-        y: -size * 0.75,
+        y: rows.y(rows.rows.len() - 1) - size * 0.75,
         w: rule_w,
         h: (size * 0.06).max(2.0),
         color: col,
@@ -538,37 +533,22 @@ fn editorial(c: &mut Ctx) {
 fn karaoke(c: &mut Ctx) {
     let vp = c.vp;
     let line = c.scene.line.unwrap_or(0) as usize;
-    let (chunk, base) = chunk_text(c.tl, c.scene);
-    let (a, b) = word_byte_range(c.tl, line, c.word);
-    let (a, b) = (a - base, b - base);
-    let size = fit_size(chunk, vp.width * 0.9, vp.height * 0.13);
-    let y = size * 0.45;
-    let item = TextItem {
-        spans: [
-            Span {
-                text: &chunk[..a],
-                color: c.fg(0.9),
-            },
-            Span {
-                text: &chunk[a..b],
-                color: c.accent(1.0),
-            },
-            Span {
-                text: &chunk[b..],
-                color: c.fg(0.35),
-            },
-        ],
-        x: 0.0,
-        y,
-        size_px: size,
-        scale: 1.0,
-        rotation: 0.0,
-        layer: 2,
-        marked: None,
-        pivot: false,
-        face: Face::Display,
+    let (from, to) = word_byte_range(c.tl, line, c.word);
+    let rows = if c.opts.party {
+        Rows::new(
+            c,
+            Face::Display,
+            vp.width * 0.9,
+            vp.height * 0.52,
+            vp.height * 0.24,
+        )
+    } else {
+        Rows::single(c, vp.width * 0.9, vp.height * 0.13)
     };
-    c.text(item);
+    let size = rows.size;
+    let colors = [c.fg(0.9), c.accent(1.0), c.fg(0.35)];
+    rows.draw(c, from, to, size * 0.45, 1.0, colors);
+    let last = rows.y(rows.rows.len() - 1) + size * 0.45;
     // Progress through the chunk by time, so the rule moves with the singing.
     let words = &c.tl.lines[line].words;
     let (from, to) = (
@@ -580,7 +560,7 @@ fn karaoke(c: &mut Ctx) {
     let col = c.accent(0.9);
     c.rect(RectItem {
         x: -full / 2.0 + full * p / 2.0,
-        y: y - size * 0.75,
+        y: last - size * 0.75,
         w: full * p,
         h: (size * 0.05).max(2.0),
         color: col,
@@ -591,8 +571,15 @@ fn karaoke(c: &mut Ctx) {
         .and_then(|si| c.tl.scenes[si + 1..].iter().find(|s| s.line.is_some()));
     if let Some(n) = next {
         let (text, _) = chunk_text(c.tl, n);
-        let small = fit_size(text, vp.width * 0.8, size * 0.55);
-        let item = TextItem::single(text, c.fg(0.4), 0.0, y - size * 1.5 - small * 0.5, small);
+        // Between the QR code and the note of the next song in party mode.
+        let (width, max) = if c.opts.party {
+            (0.64, (size * 0.55).min(vp.height * 0.06))
+        } else {
+            (0.8, size * 0.55)
+        };
+        let small = fit_size(text, vp.width * width, max);
+        let y = last - size * 0.75 - (size * 0.75).min(vp.height * 0.1) - small * 0.5;
+        let item = TextItem::single(text, c.fg(0.4), 0.0, y, small);
         c.text(item);
     }
 }
@@ -1149,6 +1136,40 @@ impl<'a> Rows<'a> {
         }
     }
 
+    /// All of the chunk in one row.
+    fn single(c: &Ctx<'a>, max_w: f32, max_size: f32) -> Self {
+        let (chunk, base) = chunk_text(c.tl, c.scene);
+        Self {
+            line: &c.tl.lines[c.scene.line.unwrap_or(0) as usize].text,
+            rows: vec![(base, base + chunk.len())],
+            size: fit_size(chunk, max_w, max_size),
+        }
+    }
+
+    /// Draw the rows in the colours of sung text, the word at `from..to`, and
+    /// text still to come.
+    fn draw(
+        &self,
+        c: &mut Ctx<'a>,
+        from: usize,
+        to: usize,
+        dy: f32,
+        scale: f32,
+        colors: [Rgba; 3],
+    ) {
+        for i in 0..self.rows.len() {
+            let parts = self.split(i, from, to);
+            c.text(TextItem {
+                spans: std::array::from_fn(|k| Span {
+                    text: parts[k],
+                    color: colors[k],
+                }),
+                scale,
+                ..TextItem::single("", colors[0], 0.0, self.y(i) * scale + dy, self.size)
+            });
+        }
+    }
+
     /// Row `i` split into the parts before `from`, up to `to`, and after it.
     fn split(&self, i: usize, from: usize, to: usize) -> [&'a str; 3] {
         let (a, b) = self.rows[i];
@@ -1184,12 +1205,16 @@ fn writing(c: &Ctx, share: f32) -> (usize, usize, f32) {
 /// A typed page. Letters land in time with the singing, the finished lines
 /// move up, and the word being typed is in red.
 fn typewriter<'a>(c: &mut Ctx<'a>) {
-    const COLUMNS: f32 = 30.0;
     let vp = c.vp;
     let em = Face::Typewriter.advance_em();
-    let size = (vp.height * 0.085).min(vp.width * 0.8 / (COLUMNS * em));
+    let (columns, tall) = if c.opts.party {
+        (22.0, 0.12)
+    } else {
+        (30.0, 0.085)
+    };
+    let size = (vp.height * tall).min(vp.width * 0.8 / (columns * em));
     let lead = size * 1.45;
-    let left = -COLUMNS * em * size / 2.0;
+    let left = -columns * em * size / 2.0;
     let tl = c.tl;
     let current = c.scene.line.unwrap_or(0) as usize;
     let (from, to, _) = writing(c, 0.7);
@@ -1205,7 +1230,7 @@ fn typewriter<'a>(c: &mut Ctx<'a>) {
                 .last()
                 .filter(|r| r.0 == l && r.1 == start)
                 .map(|r| r.2);
-            if width_em(&text[start..i], Face::Typewriter) > COLUMNS * em
+            if width_em(&text[start..i], Face::Typewriter) > columns * em
                 && let Some(b) = last_break
             {
                 start = b + 1;
@@ -1373,7 +1398,8 @@ fn neon(c: &mut Ctx) {
 /// the line being sung in the middle.
 fn credits(c: &mut Ctx) {
     let vp = c.vp;
-    let lead = vp.height * 0.115;
+    let big = if c.opts.party { 1.5 } else { 1.0 };
+    let lead = vp.height * 0.115 * big;
     let lines = &c.tl.lines;
     let current = c.scene.line.unwrap_or(0) as usize;
     let start = lines[current].start_ms;
@@ -1394,7 +1420,7 @@ fn credits(c: &mut Ctx) {
             continue;
         }
         let text = line.text.as_str();
-        let size = fit_face(text, Face::Serif, vp.width * 0.8, vp.height * 0.07);
+        let size = fit_face(text, Face::Serif, vp.width * 0.8, vp.height * 0.07 * big);
         let dim = c.fg(0.38 * edge);
         let spans = if i == current {
             [
@@ -1665,11 +1691,53 @@ fn bookends<'a>(tl: &Timeline, lyric_pos_ms: u64, mut frame: Frame<'a>) -> Frame
     };
     let k = smoothstep((lyric_pos_ms as f32 / FADE_IN_MS).min(left));
     if k < 1.0 {
-        frame.fade(k);
-        frame.background = INK.lerp(frame.background, k);
-        frame.paper *= k;
+        frame.dim(k);
     }
     frame
+}
+
+/// The time, for a song that has been paused for a while, with the cover and
+/// what is paused.
+pub fn clock_frame<'a>(
+    time: &'a str,
+    title: &'a str,
+    artists: &'a str,
+    cover: Option<CoverArt>,
+    vp: Viewport,
+) -> Frame<'a> {
+    let mut f = idle_frame(None, "", vp);
+    f.texts.clear();
+    let fg = Rgba::from_rgb(Rgb::hex(0xF2F2EC), 1.0);
+    let h = vp.height;
+    let (mid, tall) = match cover {
+        Some(art) => {
+            let side = (h * 0.42).min(vp.width * 0.7);
+            let aspect = art.aspect.clamp(0.2, 5.0);
+            f.cover = Some(RectItem {
+                x: 0.0,
+                y: h * 0.21,
+                w: side * aspect.min(1.0),
+                h: side / aspect.max(1.0),
+                color: Rgba { a: art.alpha, ..fg },
+            });
+            (-0.14, 0.22)
+        }
+        None => (0.08, 0.36),
+    };
+    let size = fit_size(time, vp.width * 0.8, h * tall);
+    f.texts.push(TextItem::single(time, fg, 0.0, h * mid, size));
+    let below = h * mid - size * 0.5;
+    for (text, a, y, max) in [(title, 0.8, 0.045, 0.045), (artists, 0.5, 0.1, 0.032)] {
+        let size = fit_size(text, vp.width * 0.8, h * max);
+        f.texts.push(TextItem::single(
+            text,
+            fg.with_alpha(a),
+            0.0,
+            below - h * y,
+            size,
+        ));
+    }
+    f
 }
 
 /// Screen for tapping along: the line with the next word marked, the line
@@ -2103,6 +2171,7 @@ mod tests {
             album: None,
             duration_ms: Some(24_000),
             art: None,
+            link: None,
         };
         ProceduralPlanner
             .plan(&track, Some(&lyrics), &PlannerConfig::default())
@@ -2261,6 +2330,7 @@ mod tests {
             album: None,
             duration_ms: Some(5_000),
             art: None,
+            link: None,
         };
         let tl = ProceduralPlanner
             .plan(&track, Some(&lyrics), &PlannerConfig::default())
@@ -2642,6 +2712,54 @@ mod tests {
                 }
             }
             assert!(shown.contains("Ambient"), "{shown:?}");
+        }
+    }
+
+    #[test]
+    fn party_text_is_bigger_and_stays_on_screen() {
+        let party = ComposeOptions {
+            party: true,
+            ..Default::default()
+        };
+        for e in [
+            Effect::Karaoke,
+            Effect::EditorialHighlight,
+            Effect::Typewriter,
+            Effect::Credits,
+        ] {
+            let tl = with_effect(timeline(), e);
+            for vp in VPS {
+                let i = tl.scenes.iter().position(|s| s.line.is_some()).unwrap();
+                let at = (tl.scenes[i].start_ms + tl.scenes[i].end_ms) / 2;
+                let biggest = |o| {
+                    let f = compose(&tl, at, vp, o);
+                    let main = f.texts.iter().filter(|t| t.layer == 2);
+                    main.map(|t| t.size_px).fold(0.0, f32::max)
+                };
+                let (normal, big) = (biggest(ComposeOptions::default()), biggest(party));
+                assert!(big > normal * 1.2, "{e:?} {normal} {big}");
+                for r in compose(&tl, at, vp, party).rects {
+                    assert!(r.y.abs() < vp.height / 2.0, "{e:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clock_shows_the_time_and_the_whole_cover() {
+        for vp in VPS {
+            let art = CoverArt {
+                aspect: 1.0,
+                alpha: 1.0,
+            };
+            let f = clock_frame("20:15", "Song", "Band", Some(art), vp);
+            let time = f.texts.iter().find(|t| t.spans[0].text == "20:15").unwrap();
+            let c = f.cover.unwrap();
+            assert!(c.y - c.h / 2.0 > time.y + time.size_px * 0.4);
+            assert!(c.y + c.h / 2.0 < vp.height / 2.0);
+            for t in &f.texts {
+                assert!(t.y - t.size_px > -vp.height / 2.0);
+            }
         }
     }
 }

@@ -210,6 +210,7 @@ mod tests {
                 album: None,
                 duration_ms: None,
                 art: None,
+                link: None,
             }),
             status: PlaybackStatus::Playing,
             position_ms: pos,

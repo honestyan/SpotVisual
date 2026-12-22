@@ -66,6 +66,8 @@ pub struct Visualizer {
     pub keep_awake: bool,
     /// Pause the music after this many minutes (0 = never).
     pub sleep_timer_min: u32,
+    /// Bigger text, the next song and a QR code of this one.
+    pub party: bool,
 }
 
 impl Default for Visualizer {
@@ -84,6 +86,24 @@ impl Default for Visualizer {
             background_fps: 30,
             keep_awake: true,
             sleep_timer_min: 0,
+            party: false,
+        }
+    }
+}
+
+/// Web page for a phone on the same network to skip songs and change styles.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Remote {
+    pub enabled: bool,
+    pub port: u16,
+}
+
+impl Default for Remote {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: 8890,
         }
     }
 }
@@ -275,6 +295,7 @@ pub struct Config {
     pub ai: Ai,
     pub diagnostics: Diagnostics,
     pub updates: Updates,
+    pub remote: Remote,
     pub shared_canvas: SharedCanvas,
     pub displays: Vec<Display>,
 }

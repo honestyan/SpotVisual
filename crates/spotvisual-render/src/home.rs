@@ -102,6 +102,10 @@ pub struct Choices {
     pub sleep_timer_min: u32,
     /// Ask GitHub at start whether a newer version is out.
     pub check_updates: bool,
+    /// Bigger text, the next song and a QR code of this one.
+    pub party: bool,
+    /// Web page to control the session from a phone.
+    pub remote: bool,
 }
 
 pub struct StartRequest {
@@ -148,8 +152,9 @@ impl Home {
         self.backend.save_screens(&self.saved_screens);
     }
 
-    /// Keep a style picked during a session as the home-screen choice.
-    pub(crate) fn save_style(&mut self, style: &PlannerConfig) {
+    /// Keep what was picked during a session as the home-screen choice.
+    pub(crate) fn save_session(&mut self, style: &PlannerConfig, party: bool) {
+        self.choices.party = party;
         self.choices.preset = style.preset;
         self.choices.theme = style.theme;
         self.backend.save_choices(&self.choices);
@@ -1182,6 +1187,8 @@ mod tests {
                     mix: EffectMix::default(),
                     sleep_timer_min: 0,
                     check_updates: false,
+                    party: false,
+                    remote: false,
                 },
                 notice: None,
                 screens: Vec::new(),

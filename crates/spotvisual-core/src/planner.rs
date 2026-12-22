@@ -467,6 +467,7 @@ pub fn restyle(
         album: None,
         duration_ms: (!tl.open_ended).then_some(tl.duration_ms),
         art: None,
+        link: None,
     };
     let lyrics = TimedLyrics {
         lines: if tl.lyrics_available {
@@ -1131,6 +1132,7 @@ mod tests {
             album: None,
             duration_ms: dur,
             art: None,
+            link: None,
         }
     }
 

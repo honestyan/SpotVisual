@@ -81,7 +81,7 @@ pub enum AuthError {
 
 // --------------------------------------------------------------------------- PKCE
 
-fn random_b64(bytes: usize) -> Result<String, AuthError> {
+pub(crate) fn random_b64(bytes: usize) -> Result<String, AuthError> {
     let mut buf = vec![0u8; bytes];
     getrandom::fill(&mut buf).map_err(|_| AuthError::Random)?;
     Ok(URL_SAFE_NO_PAD.encode(buf))
@@ -97,7 +97,7 @@ pub fn challenge(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-fn ct_eq(a: &str, b: &str) -> bool {
+pub(crate) fn ct_eq(a: &str, b: &str) -> bool {
     a.len() == b.len()
         && a.bytes()
             .zip(b.bytes())
@@ -558,7 +558,12 @@ fn to_track(item: &Item) -> Option<Track> {
             item.album.as_ref().and_then(|a| a.name.clone()),
         ),
     };
+    let link = item.id.as_ref().map(|id| {
+        let kind = item.kind.as_deref().unwrap_or("track");
+        format!("https://open.spotify.com/{kind}/{id}")
+    });
     Some(Track {
+        link,
         key: TrackKey::new("spotify", id),
         title: item.name.clone().unwrap_or_else(|| "Unknown".into()),
         artists,

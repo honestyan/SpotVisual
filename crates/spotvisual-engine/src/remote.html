@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SpotVisual remote</title>
+<style>
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; background: #0b0b14; color: #f4f4f8; font: 17px/1.4 system-ui, sans-serif; }
+main { max-width: 26rem; margin: auto; padding: 1.5rem 1.25rem 2rem; }
+h1 { margin: 0 0 .25rem; font-size: 1.7rem; line-height: 1.2; overflow-wrap: anywhere; }
+p { margin: 0; color: #a9a9bd; overflow-wrap: anywhere; }
+#next { margin-top: .75rem; font-size: .95rem; }
+.row { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: .75rem; margin-top: .75rem; }
+.row.main { margin-top: 1.75rem; }
+button { min-height: 4rem; padding: .5rem; border: 1px solid #34344a; border-radius: .9rem; background: #1a1a28; color: inherit; font: inherit; font-weight: 600; touch-action: manipulation; }
+button:active { background: #45238c; }
+button:focus-visible { outline: 3px solid #b18cff; }
+button.go { background: #c6ff1a; color: #0b0b14; border-color: #c6ff1a; }
+button small { display: block; font-weight: 400; color: #a9a9bd; }
+#lost { margin-top: 1rem; color: #ffb03a; }
+</style>
+</head>
+<body>
+<main>
+<h1 id="title">SpotVisual</h1>
+<p id="artists"></p>
+<p id="next"></p>
+<div class="row main">
+<button data-do="previous">Previous</button>
+<button data-do="play" class="go" id="play">Play / pause</button>
+<button data-do="next">Next</button>
+</div>
+<div class="row">
+<button data-do="back">Back 5 s</button>
+<button data-do="forward">Forward 5 s</button>
+</div>
+<div class="row">
+<button data-do="style">Style<small id="style"></small></button>
+<button data-do="colours">Colours<small id="colours"></small></button>
+</div>
+<div class="row">
+<button data-do="party">Party mode<small id="party"></small></button>
+<button data-do="sleep">Sleep timer<small id="sleep"></small></button>
+</div>
+<p id="lost" role="status" hidden>No connection. Is the visualizer still running on the computer?</p>
+</main>
+<script>
+const base = location.pathname.replace(/\/?$/, "/");
+const el = (id) => document.getElementById(id);
+async function refresh() {
+  try {
+    const r = await fetch(base + "state");
+    if (!r.ok) throw 0;
+    const s = await r.json();
+    el("title").textContent = s.title || "Nothing playing";
+    for (const k of ["artists", "style", "colours", "sleep"]) el(k).textContent = s[k];
+    el("next").textContent = s.next ? "Next: " + s.next : "";
+    el("play").textContent = s.playing ? "Pause" : "Play";
+    el("party").textContent = s.party ? "On" : "Off";
+    el("lost").hidden = true;
+  } catch { el("lost").hidden = false; }
+}
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  try { await fetch(base + "do/" + b.dataset.do, { method: "POST" }); } catch {}
+  setTimeout(refresh, 350);
+});
+setInterval(() => { if (!document.hidden) refresh(); }, 2000);
+refresh();
+</script>
+</body>
+</html>
