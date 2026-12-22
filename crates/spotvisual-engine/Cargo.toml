@@ -22,6 +22,7 @@ sha2 = "0.11"
 base64 = "0.23"
 getrandom = "0.4"
 keyring = "4.2"
+zbus = "5" # already in the tree through keyring
 rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "flac", "vorbis", "wav"] }
 rtrb = "0.4"
 rustfft = "6.4"
