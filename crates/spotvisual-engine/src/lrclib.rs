@@ -5,7 +5,7 @@
 use crate::provider::LyricsProvider;
 use async_trait::async_trait;
 use serde::Deserialize;
-use spotvisual_core::lyrics::{LyricsError, TimedLyrics, parse_lrc};
+use spotvisual_core::lyrics::{LyricsError, TimedLyrics, is_spaceless, parse_lrc};
 use spotvisual_core::{Track, TrackKey};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -63,7 +63,8 @@ fn stamp(ms: u64) -> String {
 
 /// Turn LRCLIB's word-timed `lyricsfile` into enhanced LRC so `parse_lrc`
 /// applies the same validation, bounds and line-end rules. Fragments of one
-/// word (no whitespace between them) keep the first fragment's time.
+/// word (no whitespace between them) keep the first fragment's time, except
+/// in scripts without spaces, where every fragment is timed.
 fn word_lrc(yaml: &str) -> Option<String> {
     let doc: WordDoc = serde_yaml_ng::from_str(yaml).ok()?;
     if !doc.lines.iter().any(|l| !l.words.is_empty()) {
@@ -78,7 +79,7 @@ fn word_lrc(yaml: &str) -> Option<String> {
         }
         let mut joined = true;
         for w in &l.words {
-            if joined {
+            if joined || w.text.starts_with(is_spaceless) {
                 out.push_str(&format!("<{}>", stamp(w.start_ms)));
             }
             out.push_str(&clean(&w.text));

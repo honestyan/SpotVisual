@@ -47,6 +47,8 @@ pub struct PlayerTrack {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayerCommand {
     TogglePause,
+    /// Pause if playing (sleep timer).
+    Pause,
     Seek(u64),
     SeekBy(i64),
     Next,
@@ -116,6 +118,7 @@ pub fn load_playlist(path: &Path) -> Result<Vec<PlayerTrack>, PlaylistError> {
         .into_iter()
         .map(|e| {
             let audio = e.audio.as_ref().map(resolve);
+            let art = audio.as_deref().and_then(crate::cover::beside);
             let id = match (&e.id, &audio) {
                 (Some(id), _) => id.clone(),
                 (None, Some(a)) => {
@@ -138,7 +141,9 @@ pub fn load_playlist(path: &Path) -> Result<Vec<PlayerTrack>, PlaylistError> {
                     artists: e.artists,
                     album: e.album,
                     duration_ms,
-                    art: None,
+                    art: art
+                        .and_then(|p| p.canonicalize().ok())
+                        .map(|p| p.to_string_lossy().into_owned()),
                 },
                 audio: audio.map_or(AudioSpec::None, AudioSpec::File),
                 lyrics: e
@@ -352,7 +357,8 @@ fn player_thread(
                 }
                 return;
             }
-            Ok(PlayerCommand::TogglePause) => {
+            Ok(PlayerCommand::Pause) if !st.playing => {}
+            Ok(PlayerCommand::TogglePause | PlayerCommand::Pause) => {
                 let pos = st.position(now);
                 st.playing = !st.playing;
                 st.set_position(pos, now);

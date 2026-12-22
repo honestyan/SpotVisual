@@ -182,6 +182,7 @@ fn to_track(app: &str, props: &Props) -> Option<Track> {
         (title, artists) = clean_video_title(&title, artists);
     }
     let album = get("xesam:album").and_then(text);
+    let art = get("mpris:artUrl").and_then(text);
     let duration_ms = get("mpris:length")
         .and_then(micros)
         .map(|us| us / 1000)
@@ -206,7 +207,7 @@ fn to_track(app: &str, props: &Props) -> Option<Track> {
         artists,
         album,
         duration_ms,
-        art: None,
+        art,
     })
 }
 
@@ -392,6 +393,7 @@ impl PlaybackProvider for Mpris {
     async fn control(&self, cmd: &PlayerCommand) -> Result<(), PlaybackError> {
         match cmd {
             PlayerCommand::TogglePause => self.call("PlayPause", None).await,
+            PlayerCommand::Pause => self.call("Pause", None).await,
             PlayerCommand::Next => self.call("Next", None).await,
             PlayerCommand::Previous => self.call("Previous", None).await,
             PlayerCommand::SeekBy(ms) => self.call("Seek", Some(ms * 1000)).await,
@@ -432,10 +434,42 @@ impl LyricsProvider for SongsOnly {
     }
 }
 
+/// A private D-Bus daemon that ends with the value (`None`: not installed).
+#[cfg(test)]
+pub(crate) struct TestBus {
+    pub address: String,
+    daemon: std::process::Child,
+}
+
+#[cfg(test)]
+impl Drop for TestBus {
+    fn drop(&mut self) {
+        let _ = self.daemon.kill();
+        let _ = self.daemon.wait();
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_bus() -> Option<TestBus> {
+    use std::io::BufRead;
+    let mut daemon = std::process::Command::new("dbus-daemon")
+        .args(["--session", "--nofork", "--print-address"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .ok()?;
+    let mut address = String::new();
+    std::io::BufReader::new(daemon.stdout.take()?)
+        .read_line(&mut address)
+        .ok()?;
+    Some(TestBus {
+        address: address.trim().to_string(),
+        daemon,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::BufRead;
     use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
     use zbus::zvariant::ObjectPath;
 
@@ -543,6 +577,9 @@ mod tests {
         fn next(&self) {
             self.calls.fetch_add(10, Ordering::SeqCst);
         }
+        fn pause(&self) {
+            self.calls.fetch_add(100, Ordering::SeqCst);
+        }
         fn seek(&self, offset: i64) {
             self.seek.store(offset, Ordering::SeqCst);
         }
@@ -567,6 +604,10 @@ mod tests {
                 ("xesam:title".to_string(), Value::from("Night Drive")),
                 ("xesam:artist".to_string(), Value::from(vec!["Test Band"])),
                 ("xesam:url".to_string(), Value::from(self.url)),
+                (
+                    "mpris:artUrl".to_string(),
+                    Value::from("file:///tmp/cover.png"),
+                ),
             ])
         }
     }
@@ -574,19 +615,11 @@ mod tests {
     /// Real D-Bus round trip on a private bus (skipped without dbus-daemon).
     #[tokio::test(flavor = "multi_thread")]
     async fn reads_and_controls_a_player_over_dbus() {
-        let Ok(mut daemon) = std::process::Command::new("dbus-daemon")
-            .args(["--session", "--nofork", "--print-address"])
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-        else {
+        let Some(bus) = test_bus() else {
             eprintln!("skipped: no dbus-daemon");
             return;
         };
-        let mut address = String::new();
-        std::io::BufReader::new(daemon.stdout.take().unwrap())
-            .read_line(&mut address)
-            .unwrap();
-        let connect = || zbus::connection::Builder::address(address.trim()).unwrap();
+        let connect = || zbus::connection::Builder::address(bus.address.as_str()).unwrap();
         let mpris = Mpris::with_connection(connect().build().await.unwrap());
 
         let none = mpris.current().await.unwrap();
@@ -622,7 +655,9 @@ mod tests {
         mpris.control(&PlayerCommand::TogglePause).await.unwrap();
         mpris.control(&PlayerCommand::Next).await.unwrap();
         mpris.control(&PlayerCommand::SeekBy(-5_000)).await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 11);
+        mpris.control(&PlayerCommand::Pause).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 111);
+        assert_eq!(t.art.as_deref(), Some("file:///tmp/cover.png"));
         assert_eq!(seek.load(Ordering::SeqCst), -5_000_000);
         drop(player);
 
@@ -652,7 +687,5 @@ mod tests {
             ..t
         };
         assert!(!songs(true).allowed(&film));
-        let _ = daemon.kill();
-        let _ = daemon.wait();
     }
 }

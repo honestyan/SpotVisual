@@ -3,6 +3,7 @@
 
 use crate::provider::{PlaybackError, PlaybackProvider};
 use crate::scheduler::{SchedulerEvent, SchedulerHandle};
+use spotvisual_core::timeline::Palette;
 use spotvisual_core::{PlaybackSnapshot, PlaybackStatus, QueueSnapshot, TrackKey};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,6 +14,8 @@ pub enum EngineEvent {
     Playback(PlaybackSnapshot),
     Queue(QueueSnapshot),
     Prepared(SchedulerEvent),
+    /// Palettes in the colours of a track's album cover.
+    Cover(TrackKey, Vec<Palette>),
     /// Human-readable provider status (errors, rate limits); no secrets.
     Status(String),
     /// Short message flashed on screen (e.g. a failed play/pause request).
