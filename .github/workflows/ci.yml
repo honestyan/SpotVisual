@@ -37,3 +37,20 @@ jobs:
         run: cargo clippy --workspace --all-targets --features spotvisual-app/projectm -- -D warnings
       - name: Test
         run: cargo test --workspace
+
+  other-systems:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        shell: bash
+        run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace

@@ -3,21 +3,26 @@ name: Release
 on:
   push:
     tags: ["v*"]
+  # Builds the packages without publishing them.
+  pull_request:
+    paths: [".github/workflows/release.yml", "packaging/**"]
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  TARGET: x86_64-unknown-linux-gnu
 
 jobs:
   linux-x86_64:
     # Oldest supported Ubuntu LTS runner, for the widest glibc compatibility.
     runs-on: ubuntu-22.04
+    env:
+      TARGET: x86_64-unknown-linux-gnu
     steps:
       - uses: actions/checkout@v5
       - name: Check tag matches the crate version
+        if: github.ref_type == 'tag'
         run: |
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           [ "${GITHUB_REF_NAME}" = "v${version}" ] || { echo "tag ${GITHUB_REF_NAME} != v${version}"; exit 1; }
@@ -44,17 +49,113 @@ jobs:
           cp assets/fonts/OFL-*.txt assets/fonts/LICENSE-Lucide.txt "$dir/"
           tar -czf "$dir.tar.gz" "$dir"
           sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"
-          sed -e "s/@VERSION@/${GITHUB_REF_NAME#v}/" -e "s/@SHA256@/$(cut -d' ' -f1 "$dir.tar.gz.sha256")/" \
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          sed -e "s/@VERSION@/$version/" -e "s/@SHA256@/$(cut -d' ' -f1 "$dir.tar.gz.sha256")/" \
             packaging/PKGBUILD.in > PKGBUILD
       - name: AppImage
         run: |
           packaging/appimage.sh .
           for f in SpotVisual-*.AppImage; do sha256sum "$f" > "$f.sha256"; done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          if-no-files-found: error
+          path: |
+            spotvisual-*.tar.gz
+            spotvisual-*.tar.gz.sha256
+            SpotVisual-*.AppImage
+            SpotVisual-*.AppImage.sha256
+            PKGBUILD
+
+  windows-x86_64:
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: bash
+    env:
+      # No separate Visual C++ runtime to install.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v5
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Build
+        run: cargo build --release --locked -p spotvisual-app --bin spotvisual
+      - name: Start it
+        timeout-minutes: 5
+        run: packaging/smoke.sh target/release/spotvisual.exe pictures
+      - name: Package
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          dir="SpotVisual-$version-windows-x86_64"
+          mkdir "$dir"
+          cp target/release/spotvisual.exe README.md LICENSE-MIT LICENSE-APACHE config.example.toml "$dir/"
+          cp assets/fonts/OFL.txt "$dir/OFL-Inter.txt"
+          cp assets/fonts/OFL-*.txt assets/fonts/LICENSE-Lucide.txt "$dir/"
+          7z a "$dir.zip" "$dir"
+          sha256sum "$dir.zip" > "$dir.zip.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          if-no-files-found: error
+          path: SpotVisual-*.zip*
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures-windows
+          path: pictures
+
+  macos-universal:
+    runs-on: macos-15
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v5
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - name: Build
+        run: |
+          cargo build --release --locked -p spotvisual-app --bin spotvisual \
+            --target aarch64-apple-darwin --target x86_64-apple-darwin
+      - name: Package
+        run: |
+          packaging/macos.sh .
+          for f in SpotVisual-*.dmg; do shasum -a 256 "$f" > "$f.sha256"; done
+      - name: Start it
+        timeout-minutes: 5
+        run: |
+          hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/dmg" SpotVisual-*.dmg
+          packaging/smoke.sh "$RUNNER_TEMP/dmg/SpotVisual.app/Contents/MacOS/spotvisual" pictures
+          hdiutil detach "$RUNNER_TEMP/dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          if-no-files-found: error
+          path: SpotVisual-*.dmg*
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pictures-macos
+          path: pictures
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [linux-x86_64, windows-x86_64, macos-universal]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          pattern: "{linux,windows,macos}"
+          path: files
+          merge-multiple: true
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh release create "${GITHUB_REF_NAME}" \
-            "spotvisual-${TARGET}.tar.gz" "spotvisual-${TARGET}.tar.gz.sha256" \
-            SpotVisual-*.AppImage SpotVisual-*.AppImage.sha256 PKGBUILD \
+          gh release create "${GITHUB_REF_NAME}" files/* \
             --title "SpotVisual ${GITHUB_REF_NAME}" --generate-notes
