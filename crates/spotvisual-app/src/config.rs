@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use spotvisual_core::planner::Preset;
+use spotvisual_core::planner::{Preset, Theme};
 use spotvisual_core::topology::DisplaySpec;
 use spotvisual_core::{DisplayProfile, VisualMode};
 use std::path::{Path, PathBuf};
@@ -57,6 +57,7 @@ pub struct Visualizer {
     pub layout: Layout,
     pub reduced_motion: bool,
     pub preset: Preset,
+    pub theme: Theme,
     pub offset_ms: i64,
     pub background_fps: u32,
 }
@@ -71,6 +72,7 @@ impl Default for Visualizer {
             layout: Layout::Single,
             reduced_motion: false,
             preset: Preset::Adaptive,
+            theme: Theme::Vivid,
             offset_ms: 0,
             background_fps: 30,
         }

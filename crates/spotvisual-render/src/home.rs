@@ -10,6 +10,7 @@ use bevy::prelude::*;
 use bevy::text::EditableText;
 use bevy::ui::{InteractionDisabled, Pressed};
 use bevy::ui_widgets::{Activate, Button as UiButton, TextInput};
+use spotvisual_core::planner::{Preset, Theme};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -78,6 +79,10 @@ pub struct Choices {
     pub reduced_motion: bool,
     /// Shift Spotify lyrics in ms (positive = earlier), tuned per setup.
     pub spotify_offset_ms: i64,
+    /// Animation style (planner preset).
+    pub preset: Preset,
+    /// Colour family.
+    pub theme: Theme,
 }
 
 pub struct StartRequest {
@@ -127,6 +132,8 @@ enum Action {
     ReducedMotion,
     /// Nudge the Spotify lyric offset by this many ms.
     SpotifyOffset(i64),
+    Style(Preset),
+    Colours(Theme),
 }
 
 #[derive(Component)]
@@ -360,6 +367,20 @@ fn spawn_home(
                         r.spawn(button(Action::Layout(LayoutMode::Independent), "Each screen"));
                     });
                     c.spawn(row()).with_children(|r| {
+                        r.spawn(label("Style", 16.0, TEXT));
+                        r.spawn(button(Action::Style(Preset::Adaptive), "Adaptive"));
+                        r.spawn(button(Action::Style(Preset::Calm), "Calm"));
+                        r.spawn(button(Action::Style(Preset::Energetic), "Club"));
+                        r.spawn(button(Action::Style(Preset::Karaoke), "Karaoke"));
+                        r.spawn(button(Action::Style(Preset::MatchCut), "Match cut"));
+                    });
+                    c.spawn(row()).with_children(|r| {
+                        r.spawn(label("Colours", 16.0, TEXT));
+                        r.spawn(button(Action::Colours(Theme::Vivid), "Vivid"));
+                        r.spawn(button(Action::Colours(Theme::Dark), "Dark"));
+                        r.spawn(button(Action::Colours(Theme::Mono), "Mono"));
+                    });
+                    c.spawn(row()).with_children(|r| {
                         r.spawn(button(Action::Fullscreen, "Fullscreen"));
                         r.spawn(button(Action::ReducedMotion, "Reduced motion"));
                     });
@@ -469,6 +490,8 @@ fn refresh_home(
             Action::Layout(l) => (true, c.layout == l),
             Action::Fullscreen => (true, c.fullscreen),
             Action::ReducedMotion => (true, c.reduced_motion),
+            Action::Style(p) => (true, c.preset == p),
+            Action::Colours(t) => (true, c.theme == t),
             _ => (true, false),
         };
         if enabled == disabled {
@@ -537,6 +560,8 @@ fn on_activate(
         Action::Layout(l) => home.choices.layout = l,
         Action::Fullscreen => home.choices.fullscreen = !home.choices.fullscreen,
         Action::ReducedMotion => home.choices.reduced_motion = !home.choices.reduced_motion,
+        Action::Style(p) => home.choices.preset = p,
+        Action::Colours(t) => home.choices.theme = t,
         Action::SpotifyOffset(d) => {
             home.choices.spotify_offset_ms =
                 (home.choices.spotify_offset_ms + d).clamp(-MAX_OFFSET_MS, MAX_OFFSET_MS);
@@ -561,6 +586,8 @@ fn on_activate(
             | Action::Fullscreen
             | Action::ReducedMotion
             | Action::SpotifyOffset(_)
+            | Action::Style(_)
+            | Action::Colours(_)
     ) {
         backend.save_choices(&home.choices);
     }
