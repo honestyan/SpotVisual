@@ -158,6 +158,8 @@ enum Cmd {
         current: Option<Track>,
         upcoming: Vec<Track>,
     },
+    /// Prepare this track again (its lyrics source changed).
+    Refresh(TrackKey),
     Shutdown,
 }
 
@@ -170,6 +172,10 @@ impl SchedulerHandle {
     /// New playback/queue observation. Cheap; call on every queue revision.
     pub fn update(&self, current: Option<Track>, upcoming: Vec<Track>) {
         let _ = self.tx.send(Cmd::Update { current, upcoming });
+    }
+    /// Re-prepare a track whose lyrics changed (e.g. another match picked).
+    pub fn refresh(&self, key: TrackKey) {
+        let _ = self.tx.send(Cmd::Refresh(key));
     }
     pub fn shutdown(&self) {
         let _ = self.tx.send(Cmd::Shutdown);
@@ -219,6 +225,23 @@ async fn run(shared: Arc<Shared>, mut rx: mpsc::UnboundedReceiver<Cmd>) {
                 None | Some(Cmd::Shutdown) => {
                     for j in jobs.values() { j.cancel.cancel(); }
                     return;
+                }
+                Some(Cmd::Refresh(key)) => {
+                    if let Some(j) = jobs.get_mut(&key) {
+                        match j.status {
+                            // A cancelled run in the window is requeued, then
+                            // runs again with the new lyrics revision.
+                            Status::Running => {
+                                j.cancel_requested = true;
+                                j.cancel.cancel();
+                            }
+                            _ => {
+                                j.status = Status::Pending;
+                                j.attempt = 0;
+                                j.not_before = Instant::now();
+                            }
+                        }
+                    }
                 }
                 Some(Cmd::Update { current: cur, upcoming }) => {
                     let new_current = cur.as_ref().map(|t| t.key.clone());

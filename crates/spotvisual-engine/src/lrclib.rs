@@ -5,8 +5,11 @@
 use crate::provider::LyricsProvider;
 use async_trait::async_trait;
 use serde::Deserialize;
-use spotvisual_core::Track;
 use spotvisual_core::lyrics::{LyricsError, TimedLyrics, parse_lrc};
+use spotvisual_core::{Track, TrackKey};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
 use std::time::Duration;
 
 pub const DEFAULT_BASE: &str = "https://lrclib.net";
@@ -14,6 +17,10 @@ pub const DEFAULT_BASE: &str = "https://lrclib.net";
 pub struct Lrclib {
     http: reqwest::Client,
     base: String,
+    /// User-picked upload per track: file and track key -> LRCLIB id.
+    choices: Option<(PathBuf, Mutex<HashMap<String, u64>>)>,
+    /// Upload last used per track, the starting point for `next_match`.
+    used: Mutex<HashMap<TrackKey, u64>>,
 }
 
 #[derive(Deserialize)]
@@ -95,6 +102,8 @@ impl Lrclib {
                 .build()
                 .expect("http client"),
             base: base.into(),
+            choices: None,
+            used: Mutex::new(HashMap::new()),
         }
     }
 
@@ -147,41 +156,50 @@ fn has_words(r: &Record) -> bool {
         .is_some_and(|y| word_lrc(y).is_some())
 }
 
-#[async_trait]
-impl LyricsProvider for Lrclib {
-    async fn lyrics(&self, track: &Track) -> Result<TimedLyrics, LyricsError> {
+impl Lrclib {
+    /// Remember the user's match choices (L key) in this JSON file.
+    pub fn with_choices(mut self, path: PathBuf) -> Self {
+        let saved = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        self.choices = Some((path, Mutex::new(saved)));
+        self
+    }
+
+    fn choice(&self, track: &Track) -> Option<u64> {
+        let (_, map) = self.choices.as_ref()?;
+        map.lock().ok()?.get(&track.key.to_string()).copied()
+    }
+
+    fn set_choice(&self, track: &Track, id: Option<u64>) {
+        let Some((path, map)) = self.choices.as_ref() else {
+            return;
+        };
+        let Ok(mut map) = map.lock() else { return };
+        match id {
+            Some(id) => map.insert(track.key.to_string(), id),
+            None => map.remove(&track.key.to_string()),
+        };
+        let write = || -> std::io::Result<()> {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(path, serde_json::to_vec_pretty(&*map)?)
+        };
+        if let Err(e) = write() {
+            tracing::warn!("could not save the lyrics match choice: {e}");
+        }
+    }
+
+    /// Synced uploads whose length fits the track, word-synced first.
+    async fn search(&self, track: &Track) -> Result<Vec<Record>, LyricsError> {
         let artist = track.artists.first().ok_or(LyricsError::NotFound)?;
-        let mut q = vec![
+        let q = [
             ("track_name", track.title.clone()),
             ("artist_name", artist.clone()),
         ];
-        // Exact signature match first (LRCLIB matches duration within ±2 s).
-        // Without word timing, keep it as the fallback and look for a
-        // duplicate upload that has word timing.
-        let mut exact_hit = None;
-        if let (Some(album), Some(ms)) = (&track.album, track.duration_ms) {
-            let mut exact = q.clone();
-            exact.push(("album_name", album.clone()));
-            exact.push(("duration", (ms / 1000).to_string()));
-            if let Some(r) = self.fetch::<Record>("/api/get", &exact).await?
-                && (r.instrumental || r.synced_lyrics.is_some())
-            {
-                if r.instrumental || has_words(&r) {
-                    return into_lyrics(r, track.duration_ms);
-                }
-                exact_hit = Some(r);
-            }
-        }
-        // Album names differ between catalogs (deluxe, remaster...): search by
-        // title/artist and keep a synced record whose length fits the track.
-        q.truncate(2);
-        let hits: Vec<Record> = match self.fetch("/api/search", &q).await {
-            Ok(h) => h.unwrap_or_default(),
-            Err(e) => match exact_hit {
-                Some(r) => return into_lyrics(r, track.duration_ms),
-                None => return Err(e),
-            },
-        };
+        let hits: Vec<Record> = self.fetch("/api/search", &q).await?.unwrap_or_default();
         let fits = |r: &Record| match (track.duration_ms, r.duration) {
             (Some(ms), Some(d)) => (ms as f64 / 1000.0 - d).abs() <= 3.0,
             _ => true,
@@ -190,20 +208,97 @@ impl LyricsProvider for Lrclib {
             .into_iter()
             .filter(|r| r.synced_lyrics.is_some() && fits(r))
             .collect();
-        let r = match hits.iter().position(has_words) {
-            Some(i) => hits.swap_remove(i),
-            None => exact_hit
-                .or_else(|| hits.into_iter().next())
-                .ok_or(LyricsError::NotFound)?,
-        };
+        hits.sort_by_cached_key(|r| !has_words(r)); // stable: keeps LRCLIB's order
+        Ok(hits)
+    }
+
+    fn finish(&self, track: &Track, r: Record) -> Result<TimedLyrics, LyricsError> {
+        if let Ok(mut used) = self.used.lock() {
+            used.insert(track.key.clone(), r.id);
+        }
         into_lyrics(r, track.duration_ms)
+    }
+
+    /// Switch the track to the next fitting upload and remember the choice.
+    /// Returns (position, count) of the new match. The caller re-prepares
+    /// the track; `revision` changes, so the old timeline is not reused.
+    pub async fn next_match(&self, track: &Track) -> Result<(usize, usize), LyricsError> {
+        let hits = self.search(track).await?;
+        if hits.is_empty() {
+            return Err(LyricsError::NotFound);
+        }
+        let current = self
+            .used
+            .lock()
+            .ok()
+            .and_then(|u| u.get(&track.key).copied());
+        let i = current
+            .and_then(|id| hits.iter().position(|r| r.id == id))
+            .map_or(0, |p| (p + 1) % hits.len());
+        self.set_choice(track, Some(hits[i].id));
+        Ok((i + 1, hits.len()))
+    }
+}
+
+#[async_trait]
+impl LyricsProvider for Lrclib {
+    async fn revision(&self, track: &Track) -> Option<String> {
+        Some(match self.choice(track) {
+            Some(id) => format!("lrclib:{id}"),
+            None => "lrclib:auto".into(),
+        })
+    }
+
+    async fn lyrics(&self, track: &Track) -> Result<TimedLyrics, LyricsError> {
+        // The user's pick (L key) wins while LRCLIB still has it.
+        if let Some(id) = self.choice(track) {
+            match self.fetch::<Record>(&format!("/api/get/{id}"), &[]).await? {
+                Some(r) => return self.finish(track, r),
+                None => self.set_choice(track, None),
+            }
+        }
+        let artist = track.artists.first().ok_or(LyricsError::NotFound)?;
+        // Exact signature match first (LRCLIB matches duration within ±2 s).
+        // Without word timing, keep it as the fallback and look for a
+        // duplicate upload that has word timing.
+        let mut exact_hit = None;
+        if let (Some(album), Some(ms)) = (&track.album, track.duration_ms) {
+            let exact = [
+                ("track_name", track.title.clone()),
+                ("artist_name", artist.clone()),
+                ("album_name", album.clone()),
+                ("duration", (ms / 1000).to_string()),
+            ];
+            if let Some(r) = self.fetch::<Record>("/api/get", &exact).await?
+                && (r.instrumental || r.synced_lyrics.is_some())
+            {
+                if r.instrumental || has_words(&r) {
+                    return self.finish(track, r);
+                }
+                exact_hit = Some(r);
+            }
+        }
+        // Album names differ between catalogs (deluxe, remaster...): search by
+        // title/artist and keep a synced record whose length fits the track.
+        let hits = match self.search(track).await {
+            Ok(h) => h,
+            Err(e) => match exact_hit {
+                Some(r) => return self.finish(track, r),
+                None => return Err(e),
+            },
+        };
+        let mut hits = hits.into_iter();
+        let r = match hits.next() {
+            Some(r) if has_words(&r) => r,
+            first => exact_hit.or(first).ok_or(LyricsError::NotFound)?,
+        };
+        self.finish(track, r)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use spotvisual_core::TrackKey;
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -283,6 +378,47 @@ mod tests {
             .await;
         let l = Lrclib::new(server.uri()).lyrics(&track()).await.unwrap();
         assert_eq!(l.format, "lrclib");
+    }
+
+    #[tokio::test]
+    async fn next_match_cycles_and_is_remembered() {
+        let server = MockServer::start().await;
+        Mock::given(path("/api/get"))
+            .respond_with(ResponseTemplate::new(404))
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": 1, "syncedLyrics": LRC, "duration": 30.0},
+                {"id": 2, "syncedLyrics": "[00:02.00]other take", "duration": 30.0},
+                {"id": 3, "syncedLyrics": LRC, "duration": 99.0}
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/get/2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 2, "syncedLyrics": "[00:02.00]other take", "duration": 30.0
+            })))
+            .mount(&server)
+            .await;
+        let file = std::env::temp_dir().join(format!("sv-choices-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let l = Lrclib::new(server.uri()).with_choices(file.clone());
+        let t = track();
+        assert_eq!(
+            l.lyrics(&t).await.unwrap().lines.len(),
+            2,
+            "auto: first fit"
+        );
+        let r_auto = l.revision(&t).await;
+        assert_eq!(l.next_match(&t).await.unwrap(), (2, 2), "id 3 does not fit");
+        assert_ne!(l.revision(&t).await, r_auto);
+        assert_eq!(l.lyrics(&t).await.unwrap().lines.len(), 1, "picked id 2");
+        // A new session remembers the pick.
+        let again = Lrclib::new(server.uri()).with_choices(file.clone());
+        assert_eq!(again.lyrics(&t).await.unwrap().lines.len(), 1);
+        assert_eq!(again.next_match(&t).await.unwrap(), (1, 2), "wraps around");
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[tokio::test]

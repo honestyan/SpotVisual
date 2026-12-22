@@ -55,6 +55,8 @@ pub enum PlayerCommand {
     RotateUpcoming,
     /// Queue reorder: swap the next two upcoming tracks.
     SwapNext,
+    /// Use the next lyrics match for the current track (online lyrics only).
+    NextLyricsMatch,
     Shutdown,
 }
 
@@ -407,7 +409,11 @@ fn player_thread(
                 }
                 st.queue_generation += 1;
             }
-            Ok(PlayerCommand::RotateUpcoming | PlayerCommand::SwapNext) => {}
+            Ok(
+                PlayerCommand::RotateUpcoming
+                | PlayerCommand::SwapNext
+                | PlayerCommand::NextLyricsMatch,
+            ) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
         // Auto-advance at end of track (repeat-all).
