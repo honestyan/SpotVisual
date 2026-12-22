@@ -41,7 +41,7 @@ jobs:
           cp target/release/spotvisual README.md LICENSE-MIT LICENSE-APACHE config.example.toml "$dir/"
           cp packaging/spotvisual.desktop packaging/spotvisual.svg "$dir/"
           cp assets/fonts/OFL.txt "$dir/OFL-Inter.txt"
-          cp assets/fonts/OFL-*.txt "$dir/"
+          cp assets/fonts/OFL-*.txt assets/fonts/LICENSE-Lucide.txt "$dir/"
           tar -czf "$dir.tar.gz" "$dir"
           sha256sum "$dir.tar.gz" > "$dir.tar.gz.sha256"
           sed -e "s/@VERSION@/${GITHUB_REF_NAME#v}/" -e "s/@SHA256@/$(cut -d' ' -f1 "$dir.tar.gz.sha256")/" \

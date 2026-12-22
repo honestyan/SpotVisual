@@ -28,7 +28,8 @@ ln -s usr/bin/spotvisual "$DIR/AppRun"
 install -m644 packaging/spotvisual.desktop packaging/spotvisual.svg "$DIR/"
 ln -s spotvisual.svg "$DIR/.DirIcon"
 DOC="$DIR/usr/share/doc/spotvisual"
-install -Dm644 -t "$DOC" LICENSE-MIT LICENSE-APACHE assets/fonts/OFL-*.txt
+install -Dm644 -t "$DOC" LICENSE-MIT LICENSE-APACHE assets/fonts/OFL-*.txt \
+    assets/fonts/LICENSE-Lucide.txt
 install -m644 assets/fonts/OFL.txt "$DOC/OFL-Inter.txt"
 
 # Extract-and-run: build machines often have no FUSE.
