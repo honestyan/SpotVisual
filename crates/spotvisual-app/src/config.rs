@@ -2,7 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use spotvisual_core::planner::{Preset, Theme};
+use spotvisual_core::planner::{EffectMix, PlannerConfig, Preset, Theme};
 use spotvisual_core::topology::DisplaySpec;
 use spotvisual_core::{DisplayProfile, VisualMode};
 use std::path::{Path, PathBuf};
@@ -58,6 +58,8 @@ pub struct Visualizer {
     pub reduced_motion: bool,
     pub preset: Preset,
     pub theme: Theme,
+    /// Effect groups to use more or not at all, e.g. `{ match_cut = "more" }`.
+    pub effects: EffectMix,
     pub offset_ms: i64,
     pub background_fps: u32,
 }
@@ -73,6 +75,7 @@ impl Default for Visualizer {
             reduced_motion: false,
             preset: Preset::Adaptive,
             theme: Theme::Vivid,
+            effects: EffectMix::default(),
             offset_ms: 0,
             background_fps: 30,
         }
@@ -193,6 +196,22 @@ impl Default for Spotify {
     }
 }
 
+/// Other media players on this computer (MPRIS).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Mpris {
+    /// Look up lyrics on LRCLIB by title and artist. Off = only your own files.
+    pub online_lyrics: bool,
+}
+
+impl Default for Mpris {
+    fn default() -> Self {
+        Self {
+            online_lyrics: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Diagnostics {
@@ -233,6 +252,7 @@ pub struct Config {
     pub prefetch: Prefetch,
     pub cache: Cache,
     pub spotify: Spotify,
+    pub mpris: Mpris,
     pub ai: Ai,
     pub diagnostics: Diagnostics,
     pub shared_canvas: SharedCanvas,
@@ -240,6 +260,14 @@ pub struct Config {
 }
 
 impl Config {
+    pub fn planner(&self) -> PlannerConfig {
+        PlannerConfig {
+            preset: self.visualizer.preset,
+            theme: self.visualizer.theme,
+            mix: self.visualizer.effects,
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let mut cfg = match std::fs::read_to_string(path) {
             Ok(s) => toml::from_str::<Config>(&s)
@@ -376,6 +404,7 @@ pub fn paths() -> Result<Paths> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spotvisual_core::planner::{Amount, EffectKind};
 
     #[test]
     fn example_config_parses() {
@@ -402,6 +431,9 @@ mod tests {
             cfg.apply_env(|k| (k == "SPOTVISUAL_OFFSET_MS").then(|| "x".into()))
                 .is_err()
         );
+        let mix = toml::from_str::<Config>("[visualizer.effects]\ntunnel = \"off\"").unwrap();
+        assert_eq!(mix.planner().mix.get(EffectKind::Tunnel), Amount::Off);
+        assert!(toml::from_str::<Config>("[visualizer.effects]\nbogus = \"off\"").is_err());
         cfg.prefetch.max_concurrent_jobs = 8;
         assert!(cfg.validate().is_err());
         assert!(

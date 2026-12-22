@@ -2,10 +2,12 @@
 //! and session start/stop for the desktop app.
 
 use crate::config::{Config, Layout, Mode, paths};
-use crate::{Engine, ViewArgs, render_cfg, spotify_cfg, start_local, start_spotify, token_store};
+use crate::{
+    Engine, ViewArgs, render_cfg, spotify_cfg, start_local, start_mpris, start_spotify, token_store,
+};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
-use spotvisual_core::planner::{Preset, Theme};
+use spotvisual_core::planner::{EffectMix, Preset, Theme};
 use spotvisual_engine::demo::demo_tracks;
 use spotvisual_engine::local::load_playlist;
 use spotvisual_engine::spotify;
@@ -21,8 +23,8 @@ use std::time::Duration;
 /// of a PKCE app is public; tokens live in the keyring.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
-struct Prefs {
-    client_id: Option<String>,
+pub struct Prefs {
+    pub client_id: Option<String>,
     playlist: Option<PathBuf>,
     mode: Option<Mode>,
     layout: Option<Layout>,
@@ -30,8 +32,16 @@ struct Prefs {
     reduced_motion: Option<bool>,
     preset: Option<Preset>,
     theme: Option<Theme>,
+    effects: Option<EffectMix>,
     /// Spotify-only lyric offset; overrides spotify.offset_ms in config.toml.
     spotify_offset_ms: Option<i64>,
+}
+
+pub fn load_prefs(path: &std::path::Path) -> Prefs {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| toml::from_str(&s).ok())
+        .unwrap_or_default()
 }
 
 struct State {
@@ -51,16 +61,9 @@ struct AppBackend {
     projectm: bool,
 }
 
-pub fn run(mut cfg: Config, config_path: PathBuf) -> Result<()> {
+pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
     let prefs_path = paths()?.app_state;
-    let prefs: Prefs = std::fs::read_to_string(&prefs_path)
-        .ok()
-        .and_then(|s| toml::from_str(&s).ok())
-        .unwrap_or_default();
-    // Env/config.toml win over the saved client ID.
-    if cfg.spotify.client_id.is_none() {
-        cfg.spotify.client_id = prefs.client_id.clone();
-    }
+    let prefs = load_prefs(&prefs_path);
     let spotify = initial_spotify_status(&cfg);
     let base = render_cfg(
         &cfg,
@@ -155,6 +158,7 @@ impl Backend for AppBackend {
                 spotify_offset_ms: p.spotify_offset_ms.unwrap_or(s.cfg.spotify.offset_ms),
                 preset: p.preset.unwrap_or(s.cfg.visualizer.preset),
                 theme: p.theme.unwrap_or(s.cfg.visualizer.theme),
+                mix: p.effects.unwrap_or(s.cfg.visualizer.effects),
             },
             notice: s.notice.clone(),
         }
@@ -297,8 +301,10 @@ impl Backend for AppBackend {
         let mut cfg = s.cfg.clone();
         cfg.visualizer.preset = c.preset;
         cfg.visualizer.theme = c.theme;
+        cfg.visualizer.effects = c.mix;
         let started = match request.source {
             Source::Demo => start_local(&cfg, &view, demo_tracks(Duration::from_secs(36)), "demo"),
+            Source::Players => start_mpris(&cfg, &view),
             Source::Playlist => match &s.prefs.playlist {
                 Some(p) => load_playlist(p)
                     .map_err(anyhow::Error::from)
@@ -340,6 +346,7 @@ impl Backend for AppBackend {
             s.prefs.spotify_offset_ms = Some(c.spotify_offset_ms);
             s.prefs.preset = Some(c.preset);
             s.prefs.theme = Some(c.theme);
+            s.prefs.effects = Some(c.mix);
             s.prefs.clone()
         };
         self.save_prefs(&prefs);
@@ -349,6 +356,7 @@ impl Backend for AppBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use spotvisual_core::planner::{Amount, EffectKind};
 
     #[test]
     fn client_id_shape() {
@@ -360,6 +368,8 @@ mod tests {
 
     #[test]
     fn prefs_round_trip() {
+        let mut mix = EffectMix::default();
+        mix.set(EffectKind::Travel, Amount::Off);
         let p = Prefs {
             client_id: Some("0123456789abcdef0123456789abcdef".into()),
             playlist: Some("/music/list.json".into()),
@@ -370,6 +380,7 @@ mod tests {
             spotify_offset_ms: Some(-120),
             preset: Some(Preset::MatchCut),
             theme: Some(Theme::Dark),
+            effects: Some(mix),
         };
         let back: Prefs = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
         assert_eq!(back.mode, Some(Mode::Hybrid));
@@ -378,5 +389,6 @@ mod tests {
         assert_eq!(back.spotify_offset_ms, Some(-120));
         assert_eq!(back.preset, Some(Preset::MatchCut));
         assert_eq!(back.theme, Some(Theme::Dark));
+        assert_eq!(back.effects, Some(mix));
     }
 }
