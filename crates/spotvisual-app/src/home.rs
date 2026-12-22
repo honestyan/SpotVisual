@@ -104,13 +104,13 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
     if backend.status().choices.check_updates {
         backend.check_updates();
     }
-    spotvisual_render::run_home(base, Arc::new(backend));
+    let failed = spotvisual_render::run_home(base, Arc::new(backend)).is_error();
     // Window closed during a session: stop the engine too.
     let engine = state.lock().ok().and_then(|mut s| s.engine.take());
     if let Some(e) = engine {
         e.stop();
     }
-    Ok(())
+    crate::drawn(failed)
 }
 
 fn initial_spotify_status(cfg: &Config) -> SpotifyStatus {
