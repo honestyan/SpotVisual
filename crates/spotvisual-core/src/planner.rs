@@ -1,5 +1,6 @@
 //! Deterministic procedural composition planner.
 
+use crate::cover;
 use crate::hash::{Rng, fingerprint, fnv1a64};
 use crate::lyrics::{
     MAX_LINES, MAX_WORDS_PER_LINE, TimedLine, TimedLyrics, estimate_words, join_words,
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
 
-pub const PLANNER_VERSION: &str = "procedural-v6";
+pub const PLANNER_VERSION: &str = "procedural-v7";
 
 /// Lines with more words are split into chunks of `CHUNK_WORDS`.
 const SPLIT_ABOVE_WORDS: usize = 8;
@@ -519,6 +520,7 @@ fn show_lines(track: &Track, duration: u64) -> Vec<TimedLine> {
                 end_ms: end,
                 text: text.clone(),
                 words,
+                voice: 0,
             });
             at = end;
         }
@@ -649,6 +651,7 @@ fn normalize_lines(lyrics: &TimedLyrics, duration: u64) -> Vec<TimedLine> {
             end_ms: end,
             text,
             words,
+            voice: l.voice,
         });
     }
     out
@@ -841,7 +844,7 @@ fn plan(
     track: &Track,
     lyrics: Option<&TimedLyrics>,
     config: &PlannerConfig,
-    cover: Option<&[Palette]>,
+    art: Option<&[Palette]>,
 ) -> Result<Timeline, PlannerError> {
     let lyric_end = lyrics.and_then(|l| l.lines.last()).map(|l| l.end_ms);
     let known = track.duration_ms.filter(|d| *d > 0);
@@ -873,7 +876,7 @@ fn plan(
     let match_cut = config.preset == Preset::MatchCut;
     let colours = Colours {
         theme: config.theme,
-        cover,
+        cover: art,
     };
     let palettes = colours.of(only);
     // Highlighter colours are not readable as text on paper, so title and
@@ -1057,7 +1060,10 @@ fn plan(
                 first_word: c.first as u32,
                 end_word: c.end as u32,
                 effect,
-                palette,
+                palette: match line.voice {
+                    0 | 1 => palette,
+                    v => cover::singer(palette, v, effect, config.theme == Theme::Mono),
+                },
                 intensity,
                 transition_ms: (dur / 4).clamp(120, 400) as u32,
                 variant,
@@ -1573,5 +1579,40 @@ mod tests {
         assert!(t.scenes.len() >= 400);
         // Generous bound for debug builds; README documents the release benchmark.
         assert!(start.elapsed().as_millis() < 1_000);
+    }
+
+    #[test]
+    fn singers_have_their_own_readable_colours() {
+        let src: String = (0..40)
+            .map(|i| {
+                let who = if i % 2 == 0 { "M" } else { "F" };
+                format!("[00:{:02}]{who}: line number {i}\n", i + 5)
+            })
+            .collect();
+        let lyrics = parse_lrc(&src, Some(60_000)).unwrap().0;
+        for preset in Preset::ALL {
+            for theme in Theme::ALL {
+                let config = PlannerConfig {
+                    preset,
+                    theme,
+                    ..Default::default()
+                };
+                let tl = ProceduralPlanner
+                    .plan(&track(Some(60_000)), Some(&lyrics), &config)
+                    .unwrap();
+                for w in tl.scenes.windows(2) {
+                    let (Some(a), Some(b)) = (w[0].line, w[1].line) else {
+                        continue;
+                    };
+                    assert_ne!(tl.lines[a as usize].voice, tl.lines[b as usize].voice);
+                    let colours = |s: &Scene| (s.palette.foreground, s.palette.accent);
+                    assert_ne!(colours(&w[0]), colours(&w[1]), "{preset:?} {theme:?}");
+                    for s in w {
+                        let p = s.palette;
+                        assert!(p.foreground.contrast(p.background) >= 4.5, "{p:?}");
+                    }
+                }
+            }
+        }
     }
 }

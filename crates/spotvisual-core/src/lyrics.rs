@@ -52,6 +52,14 @@ pub struct TimedLine {
     pub end_ms: u64,
     pub text: String,
     pub words: Vec<TimedWord>,
+    /// Singer when the lyrics mark who sings: 1, 2, … in order of their first
+    /// line. 0 = not marked, or everyone together.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub voice: u8,
+}
+
+fn is_zero(v: &u8) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -148,6 +156,7 @@ struct RawEntry {
     text: String,
     /// Enhanced LRC word tags.
     words: Vec<Tag>,
+    voice: u8,
 }
 
 /// Word text with the time of its tag (-1: the line start).
@@ -195,6 +204,89 @@ fn split_enhanced(text: &str) -> Option<(String, Vec<Tag>)> {
         rest = &after[close + 1..];
     }
     Some((plain, words))
+}
+
+/// Singer label at the start of a line, like `F: …`, `v2: …` or `Anna: …`,
+/// and the text after it.
+fn singer_label(text: &str) -> Option<(&str, &str)> {
+    let at = text.find([':', '：'])?;
+    let label = text[..at].trim();
+    let rest = text[at..].trim_start_matches([':', '：']).trim_start();
+    let name = |c: char| c.is_alphanumeric() || " .'’-&+/".contains(c);
+    let fits = !label.is_empty()
+        && label.chars().count() <= 24
+        && label.split_whitespace().count() <= 4
+        && label.chars().all(name)
+        && label.starts_with(char::is_alphabetic)
+        && (!label.starts_with(char::is_lowercase) || is_voice_code(label));
+    fits.then_some((label, rest))
+}
+
+/// `F`, `M` and `D` (male, female, duet) of the Walaoke format; `v1`, `v2`.
+fn is_voice_code(label: &str) -> bool {
+    matches!(label, "F" | "M" | "D")
+        || label
+            .strip_prefix(['v', 'V'])
+            .is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit())
+}
+
+fn is_together(label: &str) -> bool {
+    label == "D"
+        || label.contains(['&', '+', '/'])
+        || label.split(' ').any(|w| w == "and")
+        || ["both", "all", "duet", "together"]
+            .iter()
+            .any(|w| label.eq_ignore_ascii_case(w))
+}
+
+/// Take singer labels off the lines and number the singers. A label holds
+/// until the next one. An ordinary line can have a colon too, so labels only
+/// count when two singers are marked, each more than once or with a code.
+fn assign_voices(entries: &mut [RawEntry]) {
+    let mut times = std::collections::HashMap::<&str, usize>::new();
+    let mut singers: Vec<&str> = Vec::new();
+    for e in entries.iter() {
+        if let Some((label, _)) = singer_label(&e.text) {
+            *times.entry(label).or_default() += 1;
+        }
+    }
+    for e in entries.iter() {
+        if let Some((label, _)) = singer_label(&e.text)
+            && !singers.contains(&label)
+            && !is_together(label)
+            && (is_voice_code(label) || times[label] > 1)
+        {
+            singers.push(label);
+        }
+    }
+    if singers.len() < 2 {
+        return;
+    }
+    let singers: Vec<String> = singers.into_iter().map(String::from).collect();
+    let mut voice = 0;
+    for e in entries {
+        if let Some((label, rest)) = singer_label(&e.text) {
+            let known = singers.iter().position(|s| s == label);
+            if known.is_some() || is_together(label) {
+                voice = known.map_or(0, |i| u8::try_from(i + 1).unwrap_or(0));
+                let taken = &e.text[..e.text.len() - rest.len()];
+                // The word tags carry the same text without the spaces.
+                let mut left: usize = taken.split_whitespace().map(str::len).sum();
+                while left > 0 && !e.words.is_empty() {
+                    let n = e.words[0].text.len();
+                    if n > left {
+                        e.words[0].text.drain(..left);
+                        e.words[0].glued = false;
+                        break;
+                    }
+                    left -= n;
+                    e.words.remove(0);
+                }
+                e.text = rest.to_string();
+            }
+        }
+        e.voice = voice;
+    }
 }
 
 pub fn parse_lrc(
@@ -274,6 +366,7 @@ pub fn parse_lrc(
                 order,
                 text: text.clone(),
                 words: words.clone(),
+                voice: 0,
             });
         }
         if entries.len() > MAX_LINES {
@@ -298,6 +391,7 @@ pub fn parse_lrc(
         }
     }
     entries.sort_by_key(|e| (e.time, e.order));
+    assign_voices(&mut entries);
 
     // Merge equal timestamps deterministically (file order).
     let mut merged: Vec<RawEntry> = Vec::with_capacity(entries.len());
@@ -306,8 +400,13 @@ pub fn parse_lrc(
             Some(prev) if prev.time == e.time => {
                 if !e.text.is_empty() {
                     report.merged_equal_timestamps += 1;
-                    if !prev.text.is_empty() {
+                    if prev.text.is_empty() {
+                        prev.voice = e.voice;
+                    } else {
                         prev.text.push(' ');
+                    }
+                    if prev.voice != e.voice {
+                        prev.voice = 0; // both at the same time
                     }
                     prev.text.push_str(&e.text);
                     prev.words.extend(e.words);
@@ -353,6 +452,7 @@ pub fn parse_lrc(
             end_ms: end,
             text: e.text.clone(),
             words,
+            voice: e.voice,
         });
     }
     let fingerprint = fingerprint(&[b"lrc", src.as_bytes()]);
@@ -623,6 +723,8 @@ struct JsonLine {
     text: Option<String>,
     #[serde(default)]
     words: Vec<JsonWord>,
+    #[serde(default)]
+    voice: u8,
 }
 
 #[derive(Deserialize)]
@@ -724,6 +826,7 @@ pub fn parse_word_json(src: &str, duration_ms: Option<u64>) -> Result<TimedLyric
             end_ms: end,
             text,
             words,
+            voice: l.voice,
         });
     }
     let instrumental = lines.is_empty();
@@ -969,5 +1072,43 @@ mod tests {
         let parts: Vec<&str> = row_breaks(text).iter().map(|i| &text[*i..]).collect();
         assert_eq!(parts, ["boats 東京の夜空", "東京の夜空", "夜空"]);
         assert!(row_breaks("Slowly").is_empty());
+    }
+
+    #[test]
+    fn singer_labels_become_voices() {
+        let voices = |src: &str| -> Vec<(u8, String)> {
+            let l = parse_lrc(src, Some(60_000)).unwrap().0;
+            l.lines.into_iter().map(|l| (l.voice, l.text)).collect()
+        };
+        let v = |n: u8, t: &str| (n, t.to_string());
+        // Walaoke codes hold until the next one; D is both.
+        assert_eq!(
+            voices("[00:01]M: one\n[00:02]two\n[00:03]F: three\n[00:04]D: four"),
+            [v(1, "one"), v(1, "two"), v(2, "three"), v(0, "four")]
+        );
+        // Names count when both come back.
+        assert_eq!(
+            voices(
+                "[00:01]Anna: a\n[00:02]Ben Lee: b\n[00:03]Anna: c\n[00:04]Ben Lee: d\n[00:05]Anna & Ben Lee: e"
+            ),
+            [v(1, "a"), v(2, "b"), v(1, "c"), v(2, "d"), v(0, "e")]
+        );
+        // Ordinary colons stay.
+        assert_eq!(
+            voices("[00:01]Listen: one\n[00:02]Listen: two\n[00:03]Answer: three"),
+            [
+                v(0, "Listen: one"),
+                v(0, "Listen: two"),
+                v(0, "Answer: three")
+            ]
+        );
+        // Labels leave the word tags too, joined to the word or not.
+        let src =
+            "[00:01]v1: <00:01.00>big <00:01.50>city\n[00:03]<00:03.00>v2:small <00:03.50>town";
+        let l = parse_lrc(src, Some(60_000)).unwrap().0.lines;
+        assert_eq!((l[0].voice, l[1].voice), (1, 2));
+        assert_eq!(join_words(&l[0].words), "big city");
+        assert_eq!(join_words(&l[1].words), "small town");
+        assert_eq!(l[0].words[0].start_ms, 1_000);
     }
 }

@@ -413,6 +413,7 @@ mod tests {
                     accuracy: TimingAccuracy::Exact,
                 })
                 .collect(),
+            voice: 0,
         }
     }
 
