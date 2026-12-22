@@ -8,9 +8,12 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use config::{Config, Layout, Mode, TokenStoreKind, paths};
 use session_log::SessionLog;
+use spotvisual_core::Track;
 use spotvisual_core::planner::{PlannerConfig, ProceduralPlanner, TimelinePlanner};
+use spotvisual_core::taps::Taps;
 use spotvisual_engine::audio::audio_ring;
 use spotvisual_engine::cache::TimelineCache;
+use spotvisual_engine::cover::Covers;
 use spotvisual_engine::demo::demo_tracks;
 use spotvisual_engine::local::{
     LocalLyrics, LocalPlayer, PlayerCommand, PlayerTrack, load_playlist,
@@ -24,7 +27,7 @@ use spotvisual_engine::spotify::{
     self, FileStore, KeyringStore, SpotifyClient, SpotifyConfig, TokenManager, TokenStore,
 };
 use spotvisual_engine::watcher::{EngineEvent, EngineSink, WatchConfig, watch};
-use spotvisual_render::{DeviceOffsets, EngineLink, LayoutMode, RenderConfig, VisualLayer};
+use spotvisual_render::{EngineLink, LayoutMode, RenderConfig, Saved, VisualLayer};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -326,6 +329,7 @@ fn render_cfg(
             ..Default::default()
         });
     }
+    let screens = paths().map_or_else(|_| Vec::new(), |p| home::load_prefs(&p.app_state).screens);
     let rc = RenderConfig {
         fullscreen: cfg.visualizer.fullscreen && !view.windowed,
         layout: match layout {
@@ -334,7 +338,11 @@ fn render_cfg(
             Layout::SharedCanvas => LayoutMode::SharedCanvas,
         },
         displays,
-        topology_override,
+        // The arrangement made on the home screen is newer than the file.
+        topology_override: topology_override
+            .filter(|_| view.simulate_stacked || screens.is_empty()),
+        screens,
+        all_monitors: cfg.displays.is_empty(),
         bezel_gap: cfg.shared_canvas.bezel_gap,
         global_offset_ms: view.offset_ms.unwrap_or(cfg.visualizer.offset_ms),
         reduced_motion: view.reduced_motion || cfg.visualizer.reduced_motion,
@@ -356,6 +364,8 @@ fn render_cfg(
             .map(Duration::from_secs),
         lyrics_matches: false,
         style: cfg.planner(),
+        keep_awake: cfg.visualizer.keep_awake,
+        sleep_timer_min: cfg.visualizer.sleep_timer_min,
     };
     (rc, visual)
 }
@@ -414,34 +424,105 @@ fn engine_events(
     (sink, rx, log)
 }
 
-/// Saved per-device offsets, and a sender that persists changes off the
-/// render thread (and records them in the session log).
-fn device_offsets(log: Option<SessionLog>) -> Option<DeviceOffsets> {
-    let path = paths().ok()?.device_offsets;
-    let saved: HashMap<String, i64> = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| toml::from_str(&s).ok())
-        .unwrap_or_default();
-    let (save, rx) = std::sync::mpsc::channel::<(String, i64)>();
+/// Values saved in the file `path`, and a sender that persists changes off
+/// the render thread. `text` returns the file's content.
+fn saved<T: Clone + Send + 'static>(
+    path: PathBuf,
+    load: impl Fn(&str) -> Option<HashMap<String, T>>,
+    text: impl Fn(&HashMap<String, T>) -> std::io::Result<String> + Send + 'static,
+    keep: impl Fn(&str, &T) -> bool + Send + 'static,
+) -> Saved<T> {
+    let saved = match std::fs::read_to_string(&path) {
+        Ok(s) => load(&s).unwrap_or_else(|| {
+            // Keep a damaged file for the user instead of writing over it.
+            let backup = path.with_extension("damaged");
+            tracing::warn!(
+                "{} is damaged; kept as {}",
+                path.display(),
+                backup.display()
+            );
+            let _ = std::fs::rename(&path, backup);
+            HashMap::new()
+        }),
+        Err(_) => HashMap::new(),
+    };
+    let (save, rx) = std::sync::mpsc::channel::<(String, T)>();
     let mut all = saved.clone();
     std::thread::spawn(move || {
-        for (device, offset) in rx {
-            if let Some(l) = &log {
-                l.offset(&device, offset);
+        for (key, value) in rx {
+            if keep(&key, &value) {
+                all.insert(key, value);
+            } else {
+                all.remove(&key);
             }
-            all.insert(device, offset.clamp(-10_000, 10_000));
             let write = || -> std::io::Result<()> {
                 if let Some(dir) = path.parent() {
                     std::fs::create_dir_all(dir)?;
                 }
-                std::fs::write(&path, toml::to_string(&all).map_err(std::io::Error::other)?)
+                // Never leave half a file behind.
+                let new = path.with_extension("new");
+                std::fs::write(&new, text(&all)?)?;
+                std::fs::rename(new, &path)
             };
             if let Err(e) = write() {
-                tracing::warn!("could not save the device offset: {e}");
+                tracing::warn!("could not save {}: {e}", path.display());
             }
         }
     });
-    Some(DeviceOffsets { saved, save })
+    Saved { saved, save }
+}
+
+fn saved_offsets(path: PathBuf, keep: impl Fn(&str, &i64) -> bool + Send + 'static) -> Saved<i64> {
+    saved(
+        path,
+        |s| toml::from_str(s).ok(),
+        |all| toml::to_string(all).map_err(std::io::Error::other),
+        keep,
+    )
+}
+
+/// Offsets per playback device; changes also go to the session log.
+fn device_offsets(log: Option<SessionLog>) -> Option<Saved<i64>> {
+    Some(saved_offsets(
+        paths().ok()?.device_offsets,
+        move |device, o| {
+            if let Some(l) = &log {
+                l.offset(device, *o);
+            }
+            true
+        },
+    ))
+}
+
+fn song_offsets() -> Option<Saved<i64>> {
+    Some(saved_offsets(paths().ok()?.song_offsets, |_, o| *o != 0))
+}
+
+fn tapped_words() -> Option<Saved<Taps>> {
+    Some(saved(
+        paths().ok()?.taps,
+        |s| serde_json::from_str(s).ok(),
+        |all| serde_json::to_string(all).map_err(std::io::Error::other),
+        |_, t: &Taps| !t.lines.is_empty(),
+    ))
+}
+
+/// Answers requests for cover colours until the session ends.
+fn cover_service(rt: &tokio::runtime::Runtime, sink: EngineSink) -> std::sync::mpsc::Sender<Track> {
+    let (tx, rx) = std::sync::mpsc::channel::<Track>();
+    let handle = rt.handle().clone();
+    std::thread::spawn(move || {
+        let covers = Arc::new(Covers::default());
+        for track in rx {
+            let (covers, sink) = (covers.clone(), sink.clone());
+            handle.spawn(async move {
+                if let Some(p) = covers.palettes(&track).await {
+                    sink(EngineEvent::Cover(track.key, p));
+                }
+            });
+        }
+    });
+    tx
 }
 
 fn run_local(cfg: &Config, view: &ViewArgs, tracks: Vec<PlayerTrack>, label: &str) -> Result<()> {
@@ -464,6 +545,7 @@ fn start_local(
     let player = LocalPlayer::spawn(tracks.clone(), audio, audio.then_some(tap));
     let cache = open_cache(cfg, view);
     let cancel = CancellationToken::new();
+    let covers = cover_service(&rt, sink.clone());
     {
         let _guard = rt.enter();
         let s2 = sink.clone();
@@ -498,6 +580,9 @@ fn start_local(
         analyzer: audio.then_some(analyzer),
         visual,
         devices: None,
+        songs: song_offsets(),
+        taps: tapped_words(),
+        covers: Some(covers),
     };
     Ok((
         rc,
@@ -642,6 +727,7 @@ fn start_remote(
     } = remote;
     let (sink, rx, log) = engine_events(cfg, label);
     let cancel = CancellationToken::new();
+    let covers = cover_service(&rt, sink.clone());
     let scheduler = {
         let _guard = rt.enter();
         let s2 = sink.clone();
@@ -707,6 +793,9 @@ fn start_remote(
         analyzer: None,
         visual,
         devices: device_offsets(log.clone()),
+        songs: song_offsets(),
+        taps: tapped_words(),
+        covers: Some(covers),
     };
     Ok((
         rc,
@@ -1077,4 +1166,35 @@ fn doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<()> {
         }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_values_survive_and_damage_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sub").join("songs.toml");
+        let open = || saved_offsets(path.clone(), |_, o| *o != 0);
+        let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() {
+                assert!(start.elapsed() < Duration::from_secs(5), "{what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let s = open();
+        s.save.send(("spotify:a".into(), 40)).unwrap();
+        s.save.send(("spotify:b".into(), -20)).unwrap();
+        wait_for("two songs", &|| open().saved.len() == 2);
+        s.save.send(("spotify:a".into(), 0)).unwrap();
+        wait_for("back to normal: forgotten", &|| open().saved.len() == 1);
+        assert_eq!(open().saved["spotify:b"], -20);
+        drop(s);
+        std::fs::write(&path, "not = [valid").unwrap();
+        assert!(open().saved.is_empty());
+        let kept = std::fs::read_to_string(path.with_extension("damaged")).unwrap();
+        assert_eq!(kept, "not = [valid");
+    }
 }

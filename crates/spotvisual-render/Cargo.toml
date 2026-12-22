@@ -21,6 +21,7 @@ bevy = { workspace = true, features = [
     "x11",
     "wayland",
     "default_font",
+    "system_font_discovery", # fallback for scripts the bundled fonts lack
     "png",
     "ui_bevy_render",
     "bevy_ui_widgets",
