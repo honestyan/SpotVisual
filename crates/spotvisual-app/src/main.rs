@@ -2,10 +2,12 @@
 
 mod config;
 mod home;
+mod session_log;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use config::{Config, Layout, Mode, TokenStoreKind, paths};
+use session_log::SessionLog;
 use spotvisual_core::planner::{PlannerConfig, ProceduralPlanner, TimelinePlanner};
 use spotvisual_engine::audio::audio_ring;
 use spotvisual_engine::cache::TimelineCache;
@@ -14,13 +16,15 @@ use spotvisual_engine::local::{
     LocalLyrics, LocalPlayer, PlayerCommand, PlayerTrack, load_playlist,
 };
 use spotvisual_engine::lrclib::Lrclib;
+use spotvisual_engine::overrides::WithOverrides;
 use spotvisual_engine::provider::{LyricsProvider, NoLyrics, PlaybackError, PlaybackProvider};
 use spotvisual_engine::scheduler::{Deps, SchedulerConfig, spawn_scheduler};
 use spotvisual_engine::spotify::{
     self, FileStore, KeyringStore, SpotifyClient, SpotifyConfig, TokenManager, TokenStore,
 };
 use spotvisual_engine::watcher::{EngineEvent, EngineSink, WatchConfig, watch};
-use spotvisual_render::{EngineLink, LayoutMode, RenderConfig, VisualLayer};
+use spotvisual_render::{DeviceOffsets, EngineLink, LayoutMode, RenderConfig, VisualLayer};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -347,6 +351,7 @@ fn render_cfg(
             .ok()
             .and_then(|v| v.parse().ok())
             .map(Duration::from_secs),
+        lyrics_matches: false,
     };
     (rc, visual)
 }
@@ -369,6 +374,7 @@ struct Engine {
     rt: tokio::runtime::Runtime,
     cancel: CancellationToken,
     player: Option<LocalPlayer>,
+    log: Option<SessionLog>,
 }
 
 impl Engine {
@@ -378,7 +384,60 @@ impl Engine {
             p.send(spotvisual_engine::local::PlayerCommand::Shutdown);
         }
         self.rt.shutdown_timeout(Duration::from_secs(1));
+        if let Some(l) = &self.log {
+            l.flush();
+        }
     }
+}
+
+/// Engine event channel, recorded by the session log when it is enabled.
+fn engine_events(
+    cfg: &Config,
+    provider: &str,
+) -> (
+    EngineSink,
+    std::sync::mpsc::Receiver<EngineEvent>,
+    Option<SessionLog>,
+) {
+    let (sink, rx) = engine_channel();
+    let log = cfg
+        .diagnostics
+        .session_log
+        .then(|| paths().ok())
+        .flatten()
+        .and_then(|p| SessionLog::start(p.session_log, provider));
+    let sink = log.as_ref().map_or(sink.clone(), |l| l.wrap(sink));
+    (sink, rx, log)
+}
+
+/// Saved per-device offsets, and a sender that persists changes off the
+/// render thread (and records them in the session log).
+fn device_offsets(log: Option<SessionLog>) -> Option<DeviceOffsets> {
+    let path = paths().ok()?.device_offsets;
+    let saved: HashMap<String, i64> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| toml::from_str(&s).ok())
+        .unwrap_or_default();
+    let (save, rx) = std::sync::mpsc::channel::<(String, i64)>();
+    let mut all = saved.clone();
+    std::thread::spawn(move || {
+        for (device, offset) in rx {
+            if let Some(l) = &log {
+                l.offset(&device, offset);
+            }
+            all.insert(device, offset.clamp(-10_000, 10_000));
+            let write = || -> std::io::Result<()> {
+                if let Some(dir) = path.parent() {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(&path, toml::to_string(&all).map_err(std::io::Error::other)?)
+            };
+            if let Err(e) = write() {
+                tracing::warn!("could not save the device offset: {e}");
+            }
+        }
+    });
+    Some(DeviceOffsets { saved, save })
 }
 
 fn run_local(cfg: &Config, view: &ViewArgs, tracks: Vec<PlayerTrack>, label: &str) -> Result<()> {
@@ -395,7 +454,7 @@ fn start_local(
     label: &str,
 ) -> Result<(RenderConfig, EngineLink, Engine)> {
     let rt = runtime()?;
-    let (sink, rx) = engine_channel();
+    let (sink, rx, log) = engine_events(cfg, label);
     let (tap, analyzer) = audio_ring(16_384, cfg.audio.fft_size);
     let audio = !view.mute;
     let player = LocalPlayer::spawn(tracks.clone(), audio, audio.then_some(tap));
@@ -434,6 +493,7 @@ fn start_local(
         commands: Some(player.commands()),
         analyzer: audio.then_some(analyzer),
         visual,
+        devices: None,
     };
     Ok((
         rc,
@@ -442,6 +502,7 @@ fn start_local(
             rt,
             cancel,
             player: Some(player),
+            log,
         },
     ))
 }
@@ -480,25 +541,28 @@ fn start_spotify(cfg: &Config, view: &ViewArgs) -> Result<(RenderConfig, EngineL
     let spotify = Arc::new(spotify_client(cfg)?);
     let client: Arc<dyn PlaybackProvider> = spotify.clone();
     // Synchronized lyrics stay disabled unless the user marks them authorized;
-    // then synced lyrics come from LRCLIB (third-party, fetched, never stored).
-    let (notice, lyrics): (&str, Arc<dyn LyricsProvider>) = if cfg
-        .spotify
-        .synchronized_visuals_authorized
-    {
-        (
-            "Spotify: synced lyrics from LRCLIB (marked authorized in config). Tracks without synced lyrics show title/ambient visuals.",
-            Arc::new(Lrclib::new(spotvisual_engine::lrclib::DEFAULT_BASE)),
+    // then synced lyrics come from the user's own files or LRCLIB
+    // (third-party, fetched, never stored).
+    let p = paths()?;
+    let lrclib = cfg.spotify.synchronized_visuals_authorized.then(|| {
+        Arc::new(
+            Lrclib::new(spotvisual_engine::lrclib::DEFAULT_BASE).with_choices(p.lyrics_choices),
         )
-    } else {
-        (
+    });
+    let (notice, lyrics): (&str, Arc<dyn LyricsProvider>) = match &lrclib {
+        Some(l) => (
+            "Spotify: synced lyrics from your lyrics folder or LRCLIB (marked authorized in config). Tracks without synced lyrics show title/ambient visuals.",
+            Arc::new(WithOverrides::new(p.lyrics_dir, l.clone())),
+        ),
+        None => (
             "Spotify: metadata only. Synchronized lyrics are disabled (see README, Spotify policy).",
             Arc::new(NoLyrics),
-        )
+        ),
     };
     let rt = runtime()?;
-    let (sink, rx) = engine_channel();
+    let (sink, rx, log) = engine_events(cfg, "spotify");
     let cancel = CancellationToken::new();
-    {
+    let scheduler = {
         let _guard = rt.enter();
         let s2 = sink.clone();
         let scheduler = spawn_scheduler(
@@ -511,16 +575,33 @@ fn start_spotify(cfg: &Config, view: &ViewArgs) -> Result<(RenderConfig, EngineL
             Arc::new(move |e| s2(EngineEvent::Prepared(e))),
         );
         let wc = WatchConfig::spotify(cfg.spotify.playback_poll_ms, cfg.spotify.queue_poll_ms);
-        rt.spawn(watch(client, scheduler, wc, sink.clone(), cancel.clone()));
-    }
+        rt.spawn(watch(
+            client,
+            scheduler.clone(),
+            wc,
+            sink.clone(),
+            cancel.clone(),
+        ));
+        scheduler
+    };
     // Play/pause/skip keys: forwarded to the official player API one at a time.
+    // L picks another LRCLIB match for the current track.
     let (commands, command_rx) = std::sync::mpsc::channel::<PlayerCommand>();
     {
         let (handle, cancel) = (rt.handle().clone(), cancel.clone());
+        let lrclib = lrclib.clone();
         std::thread::spawn(move || {
             for cmd in command_rx {
                 if cancel.is_cancelled() {
                     break;
+                }
+                if cmd == PlayerCommand::NextLyricsMatch {
+                    let msg = match &lrclib {
+                        Some(l) => handle.block_on(next_lyrics_match(&spotify, l, &scheduler)),
+                        None => "Lyrics matches need LRCLIB (see README, Spotify policy).".into(),
+                    };
+                    sink(EngineEvent::Notice(msg));
+                    continue;
                 }
                 if let Err(e) = handle.block_on(spotify.control(&cmd)) {
                     let hint = match e {
@@ -539,11 +620,13 @@ fn start_spotify(cfg: &Config, view: &ViewArgs) -> Result<(RenderConfig, EngineL
     // No PCM from Spotify: presets still animate, but do not react to the music.
     let (mut rc, visual) = render_cfg(cfg, view, "spotify", Some(notice.into()));
     rc.global_offset_ms = (rc.global_offset_ms + cfg.spotify.offset_ms).clamp(-10_000, 10_000);
+    rc.lyrics_matches = lrclib.is_some();
     let link = EngineLink {
         events: rx,
         commands: Some(commands),
         analyzer: None,
         visual,
+        devices: device_offsets(log.clone()),
     };
     Ok((
         rc,
@@ -552,8 +635,36 @@ fn start_spotify(cfg: &Config, view: &ViewArgs) -> Result<(RenderConfig, EngineL
             rt,
             cancel,
             player: None,
+            log,
         },
     ))
+}
+
+/// L key: switch the current track to the next LRCLIB upload and prepare it
+/// again. Returns the message to flash.
+async fn next_lyrics_match(
+    spotify: &SpotifyClient,
+    lrclib: &Lrclib,
+    scheduler: &spotvisual_engine::scheduler::SchedulerHandle,
+) -> String {
+    let track = match spotify.current().await {
+        Ok(s) => s.track,
+        Err(e) => return format!("Could not read the current track: {e}"),
+    };
+    let Some(track) = track else {
+        return "Nothing is playing.".into();
+    };
+    match lrclib.next_match(&track).await {
+        Ok((i, n)) => {
+            scheduler.refresh(track.key);
+            if n == 1 {
+                "This is the only synced match on LRCLIB.".into()
+            } else {
+                format!("Lyrics match {i} of {n}")
+            }
+        }
+        Err(_) => "No other synced lyrics on LRCLIB for this track.".into(),
+    }
 }
 
 fn auth(cfg: &Config, action: AuthAction) -> Result<()> {
@@ -831,6 +942,16 @@ fn doctor(cfg: &Config, cfg_path: &std::path::Path) -> Result<()> {
         }
     );
     println!("  cache:  {}", p.cache_db.display());
+    println!("  lyrics folder: {}", p.lyrics_dir.display());
+    println!(
+        "  session log: {} ({})",
+        p.session_log.display(),
+        if cfg.diagnostics.session_log {
+            "on"
+        } else {
+            "off; set [diagnostics] session_log = true"
+        }
+    );
     println!(
         "  mode {:?}, layout {:?}, prefetch depth {}, workers {}",
         cfg.visualizer.mode,

@@ -195,6 +195,13 @@ impl Default for Spotify {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+pub struct Diagnostics {
+    /// Opt-in local JSON-lines log of lyric availability, timing and drift.
+    pub session_log: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct Ai {
     pub enabled: bool,
 }
@@ -227,6 +234,7 @@ pub struct Config {
     pub cache: Cache,
     pub spotify: Spotify,
     pub ai: Ai,
+    pub diagnostics: Diagnostics,
     pub shared_canvas: SharedCanvas,
     pub displays: Vec<Display>,
 }
@@ -335,6 +343,13 @@ pub struct Paths {
     pub app_state: PathBuf,
     pub cache_db: PathBuf,
     pub token_file: PathBuf,
+    /// User lyrics files that replace online lyrics ("Artist - Title.lrc").
+    pub lyrics_dir: PathBuf,
+    /// Lyrics match picked per track with the L key.
+    pub lyrics_choices: PathBuf,
+    /// Lyrics offset remembered per Spotify playback device.
+    pub device_offsets: PathBuf,
+    pub session_log: PathBuf,
 }
 
 pub fn paths() -> Result<Paths> {
@@ -348,6 +363,13 @@ pub fn paths() -> Result<Paths> {
             .data_local_dir()
             .join("private")
             .join("spotify-refresh-token"),
+        lyrics_dir: dirs.config_dir().join("lyrics"),
+        lyrics_choices: dirs.data_local_dir().join("lyrics-choices.json"),
+        device_offsets: dirs.config_dir().join("device-offsets.toml"),
+        session_log: dirs
+            .state_dir()
+            .unwrap_or(dirs.data_local_dir())
+            .join("session-log.jsonl"),
     })
 }
 
