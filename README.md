@@ -131,7 +131,7 @@ Spotify playback is controlled only when you press these keys, through the offic
 
 Pick a **Style** and **Colours** on the home screen, or set `visualizer.preset` and `visualizer.theme` in `config.toml`:
 
-* `adaptive` (default) mixes effects by line density, repetition and emphasis. `calm` keeps to slow editorial effects. `energetic` ("Club" on the home screen) favours punchy ones.
+* `adaptive` (default) mixes effects by line density, repetition and emphasis, with karaoke and match cut lines at random among them. `calm` keeps to slow editorial effects. `energetic` ("Club" on the home screen) favours punchy ones.
 * `karaoke`: one steady line at a time. The sung word is highlighted, a rule follows the singing and the next line is previewed below. The palette stays the same for the whole song.
 * `match_cut`: a text match cut in the style of a printed magazine. A paragraph of the song's own lines, in a serif face, has the sung word under a highlighter in the centre. The title and artist run up the side as a vertical headline, with small print around them, and the print blurs toward the edges. Every word cuts to a new layout, with its own slight tilt and zoom, that has the next word in the same spot. In `shared-canvas` the other monitors show the headline and more of the text. The paper never flashes, and reduced motion removes the tilt and zoom. Themes change the paper: `vivid` is white stock with a yellow marker, `dark` is a night page, `mono` marks words in black.
 * Themes: `vivid` (saturated posters), `dark` (light and neon text on dark), `mono` (black, white, grey).
