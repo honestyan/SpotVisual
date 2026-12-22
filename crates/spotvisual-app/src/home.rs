@@ -27,6 +27,8 @@ use std::time::Duration;
 pub struct Prefs {
     pub client_id: Option<String>,
     playlist: Option<PathBuf>,
+    /// Label of the source to start with.
+    source: Option<String>,
     mode: Option<Mode>,
     layout: Option<Layout>,
     fullscreen: Option<bool>,
@@ -165,6 +167,10 @@ impl Backend for AppBackend {
             projectm_available: self.projectm,
             redirect_uri: s.cfg.spotify.redirect_uri.clone(),
             choices: Choices {
+                source: Source::ALL
+                    .into_iter()
+                    .find(|v| p.source.as_deref() == Some(v.label()))
+                    .unwrap_or_default(),
                 visual: match p.mode.unwrap_or(s.cfg.visualizer.mode) {
                     Mode::Hybrid if self.projectm => VisualChoice::Hybrid,
                     Mode::Milkdrop if self.projectm => VisualChoice::Milkdrop,
@@ -368,6 +374,7 @@ impl Backend for AppBackend {
     fn save_choices(&self, c: &Choices) {
         let prefs = {
             let mut s = self.lock();
+            s.prefs.source = Some(c.source.label().into());
             s.prefs.mode = Some(match c.visual {
                 VisualChoice::Lyrics => Mode::Lyrics,
                 VisualChoice::Hybrid => Mode::Hybrid,
@@ -426,6 +433,7 @@ mod tests {
         let p = Prefs {
             client_id: Some("0123456789abcdef0123456789abcdef".into()),
             playlist: Some("/music/list.json".into()),
+            source: Some("Demo".into()),
             mode: Some(Mode::Hybrid),
             layout: Some(Layout::SharedCanvas),
             fullscreen: Some(true),

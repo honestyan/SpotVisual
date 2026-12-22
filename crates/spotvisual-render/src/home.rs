@@ -2,18 +2,17 @@
 //! Shown when the app is launched without a subcommand. "Start" asks the
 //! [`Backend`] for a session and switches to the visualizer; Esc comes back.
 
+use crate::dashboard::{self, ScreenBox};
+use crate::preview;
 use crate::screens::{self, MAX_SCALE, MIN_SCALE, MapView, Screen};
-use crate::{Cfg, EngineLink, LayoutMode, Link, RenderConfig, Shell, SleepTimer};
-use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
-use bevy::input_focus::tab_navigation::{TabGroup, TabIndex};
-use bevy::input_focus::{AutoFocus, InputFocus, InputFocusVisible};
+use crate::{Cfg, EngineLink, LayoutMode, Link, RenderConfig, Shell};
+use bevy::input_focus::{InputFocus, InputFocusVisible};
 use bevy::picking::events::{PointerDrag, PointerDragEnd, PointerPress};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::text::EditableText;
-use bevy::ui::{InteractionDisabled, Pressed};
-use bevy::ui_widgets::{Activate, Button as UiButton, TextInput};
-use bevy::window::Monitor;
+use bevy::ui::InteractionDisabled;
+use bevy::ui_widgets::Activate;
 use spotvisual_core::planner::{Amount, EffectKind, EffectMix, PlannerConfig, Preset, Theme};
 use spotvisual_core::topology::ScreenSetup;
 use std::path::PathBuf;
@@ -68,13 +67,33 @@ pub struct HomeStatus {
     pub update: Option<(String, &'static str)>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What the visualizer follows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Source {
+    #[default]
     Spotify,
     /// Any other media player on this computer (MPRIS).
     Players,
     Playlist,
     Demo,
+}
+
+impl Source {
+    pub const ALL: [Source; 4] = [
+        Source::Spotify,
+        Source::Players,
+        Source::Playlist,
+        Source::Demo,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Source::Spotify => "Spotify",
+            Source::Players => "Other players",
+            Source::Playlist => "Local playlist",
+            Source::Demo => "Demo",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +105,7 @@ pub enum VisualChoice {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Choices {
+    pub source: Source,
     pub visual: VisualChoice,
     pub layout: LayoutMode,
     pub fullscreen: bool,
@@ -120,23 +140,36 @@ pub struct Session {
 
 #[derive(Resource)]
 pub(crate) struct Home {
-    backend: Arc<dyn Backend>,
-    choices: Choices,
-    root: Option<Entity>,
-    camera: Option<Entity>,
-    message: Option<String>,
-    advanced: bool,
+    pub(crate) backend: Arc<dyn Backend>,
+    pub(crate) choices: Choices,
+    pub(crate) root: Option<Entity>,
+    pub(crate) camera: Option<Entity>,
+    pub(crate) message: Option<String>,
+    pub(crate) page: Page,
+    pub(crate) menu: Option<Menu>,
     /// Arrangement as saved, unplugged monitors included.
-    saved_screens: Vec<ScreenSetup>,
+    pub(crate) saved_screens: Vec<ScreenSetup>,
     /// Attached monitors as arranged.
-    screens: Vec<Screen>,
-    selected: usize,
+    pub(crate) screens: Vec<Screen>,
+    pub(crate) selected: usize,
     /// Kept while dragging, so that the map does not move under the pointer.
-    view: MapView,
-    dragging: bool,
+    pub(crate) view: MapView,
+    pub(crate) dragging: bool,
 }
 
 impl Home {
+    pub(crate) fn choices(&self) -> &Choices {
+        &self.choices
+    }
+
+    pub(crate) fn screens(&self) -> &[Screen] {
+        &self.screens
+    }
+
+    pub(crate) fn shows_preview(&self) -> bool {
+        matches!(self.page, Page::Overview | Page::Styles)
+    }
+
     /// Remember the arrangement on screen.
     fn save_screens(&mut self) {
         for s in &self.screens {
@@ -173,41 +206,71 @@ impl Home {
             root: None,
             camera: None,
             message: None,
-            advanced: false,
+            page: Page::default(),
+            menu: None,
         }
     }
 }
 
+/// A page of the home screen.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum Page {
+    #[default]
+    Overview,
+    Styles,
+    Displays,
+    Sources,
+    Settings,
+    Keys,
+    About,
+}
+
+/// A list that opens under its button.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Menu {
+    Style,
+    Colours,
+    Timing,
+    Sleep,
+}
+
 #[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
-enum Action {
-    /// Start with Spotify, or log in first. Also the Enter key.
+pub(crate) enum Action {
+    /// Start the chosen source, or do what it still needs. Also the Enter key.
     Go,
+    /// Try the choices on the demo songs, in a window.
+    Preview,
+    Page(Page),
+    Menu(Menu),
+    Source(Source),
     SaveClientId,
     OpenDashboard,
     Connect,
     Disconnect,
     ChangeApp,
-    Start(Source),
     ChoosePlaylist,
     Visual(VisualChoice),
     Layout(LayoutMode),
     Fullscreen,
     ReducedMotion,
-    /// Nudge the Spotify lyric offset by this many ms.
-    SpotifyOffset(i64),
+    Party,
+    Remote,
+    /// Spotify lyric offset in ms.
+    Timing(i64),
+    /// Nudge it by this many ms.
+    TimingBy(i64),
     Style(Preset),
     Colours(Theme),
     /// Cycle an effect group: normal, more, off.
     Mix(EffectKind),
-    /// Next length of the sleep timer.
-    SleepTimer,
-    /// Show or hide the rarely used settings.
-    Advanced,
+    /// Length of the sleep timer in minutes.
+    Sleep(u32),
     CheckUpdates,
     OpenUpdate,
-    /// Use the selected monitor or leave it free.
-    ScreenOn,
-    /// Change its scale by percent points.
+    OpenRepository,
+    /// Use this monitor or leave it free.
+    ScreenOn(usize),
+    /// Change the scale of the selected one by percent points.
     ScreenScale(i32),
     /// Move it by canvas pixels.
     ScreenMove(i32, i32),
@@ -215,453 +278,16 @@ enum Action {
     ScreenReset,
 }
 
-/// The box with the monitors, and one monitor in it.
 #[derive(Component)]
-struct ScreenMap;
-#[derive(Component)]
-struct ScreenBox(usize);
-#[derive(Component)]
-struct ScreenText;
-/// Parts of the home screen that show only when they are of use.
-#[derive(Component, Clone, Copy)]
-enum When {
-    NeedsClientId,
-    LoggedOut,
-    LoggedIn,
-    /// Spotify is set up, logged in or not.
-    HasClientId,
-    UpdateOut,
-    MilkdropWorks,
-    ManyScreens,
-    Advanced,
-}
-
-#[derive(Component)]
-struct ClientIdInput;
-#[derive(Component)]
-struct SpotifyStatusText;
-#[derive(Component)]
-struct PlaylistText;
-#[derive(Component)]
-struct MessageText;
-#[derive(Component)]
-struct SpotifyOffsetText;
-
-const BG: Color = Color::srgb(0.06, 0.06, 0.07);
-const CARD: Color = Color::srgb(0.11, 0.11, 0.13);
-const TEXT: Color = Color::srgb(0.94, 0.94, 0.92);
-const MUTED: Color = Color::srgb(0.6, 0.6, 0.62);
-const ACCENT: Color = Color::srgb(0.98, 0.76, 0.32);
-const BUTTON: Color = Color::srgb(0.2, 0.2, 0.23);
-const BUTTON_HOVER: Color = Color::srgb(0.27, 0.27, 0.31);
-const SELECTED: Color = Color::srgb(0.95, 0.95, 0.92);
-const DISABLED: Color = Color::srgb(0.14, 0.14, 0.16);
-
-/// Proportional UI font (Inter, OFL) replacing Bevy's monospace default.
-const UI_FONT: &[u8] = include_bytes!("../../../assets/fonts/Inter-Medium.otf");
-
+pub(crate) struct ClientIdInput;
 pub(crate) fn plugin(app: &mut App) {
-    let _ = app
-        .world_mut()
-        .resource_mut::<Assets<Font>>()
-        .insert(AssetId::default(), Font::from_bytes(UI_FONT.to_vec()));
-    app.add_systems(PostStartup, spawn_home)
-        .add_systems(
-            Update,
-            (refresh_home, scroll_home, refresh_screens, enter_key),
-        )
+    dashboard::plugin(app);
+    app.add_systems(PostStartup, preview::setup)
+        .add_systems(Update, (enter_key, close_menu, preview::draw))
         .add_observer(on_activate)
         .add_observer(on_screen_press)
         .add_observer(on_screen_drag)
         .add_observer(on_screen_drop);
-}
-
-fn label(text: impl Into<String>, size: f32, color: Color) -> impl Bundle {
-    (
-        Text::new(text),
-        TextFont::from_font_size(size),
-        TextColor(color),
-    )
-}
-
-fn button(action: Action, caption: &str) -> impl Bundle {
-    (
-        UiButton,
-        TabIndex(0),
-        action,
-        Hovered::default(),
-        Node {
-            padding: UiRect::axes(px(18), px(10)),
-            justify_content: JustifyContent::Center,
-            align_items: AlignItems::Center,
-            border_radius: BorderRadius::all(px(8)),
-            ..default()
-        },
-        BackgroundColor(BUTTON),
-        children![label(caption, 17.0, TEXT)],
-    )
-}
-
-fn card(title: &str) -> impl Bundle {
-    (
-        Node {
-            flex_direction: FlexDirection::Column,
-            row_gap: px(12),
-            padding: UiRect::all(px(18)),
-            border_radius: BorderRadius::all(px(14)),
-            width: percent(100),
-            ..default()
-        },
-        BackgroundColor(CARD),
-        children![label(title, 15.0, MUTED)],
-    )
-}
-
-fn row() -> Node {
-    Node {
-        flex_direction: FlexDirection::Row,
-        column_gap: px(10),
-        row_gap: px(10),
-        flex_wrap: FlexWrap::Wrap,
-        align_items: AlignItems::Center,
-        ..default()
-    }
-}
-
-fn spawn_home(
-    mut commands: Commands,
-    mut home: ResMut<Home>,
-    shell: Res<Shell>,
-    font: Res<crate::FontHandle>,
-) {
-    if shell.running {
-        return;
-    }
-    let status = home.backend.status();
-    let camera = commands
-        .spawn((
-            Camera2d,
-            Camera {
-                order: 100,
-                clear_color: ClearColorConfig::Custom(BG),
-                ..default()
-            },
-        ))
-        .id();
-    let title = (
-        Text::new("SpotVisual"),
-        TextFont::from(font.0.clone()).with_font_size(FontSize::Px(48.0)),
-        TextColor(TEXT),
-    );
-    let root = commands
-        .spawn((
-            UiTargetCamera(camera),
-            Node {
-                width: percent(100),
-                height: percent(100),
-                flex_direction: FlexDirection::Column,
-                align_items: AlignItems::Center,
-                overflow: Overflow::scroll_y(),
-                padding: UiRect::axes(px(24), px(16)),
-                ..default()
-            },
-            BackgroundColor(BG),
-            TabGroup::default(),
-        ))
-        .with_children(|r| {
-            r.spawn(Node {
-                flex_direction: FlexDirection::Column,
-                row_gap: px(12),
-                width: px(960),
-                max_width: percent(100),
-                ..default()
-            })
-            .with_children(|col| {
-                col.spawn(title);
-                col.spawn(label(
-                    "See the sound. Press Enter to start with Spotify. Esc returns here, H shows all keys.",
-                    16.0,
-                    MUTED,
-                ));
-                col.spawn(row()).with_child(button(Action::Go, ""));
-                col.spawn((MessageText, label("", 15.0, ACCENT)));
-                col.spawn((When::UpdateOut, row())).with_children(|r| {
-                    r.spawn(label("A new version of SpotVisual is out.", 15.0, ACCENT));
-                    r.spawn(button(Action::OpenUpdate, "Open download page"));
-                });
-
-                // Spotify
-                col.spawn(card("SPOTIFY")).with_children(|c| {
-                    c.spawn((SpotifyStatusText, label("", 18.0, TEXT)));
-                    c.spawn((When::NeedsClientId, row())).with_children(|r| {
-                        r.spawn(label(
-                            format!(
-                                "SpotVisual needs your own Spotify app. Create one in the Spotify developer \
-                                 dashboard, add the redirect URI {} and paste its Client ID here (not the secret):",
-                                status.redirect_uri
-                            ),
-                            14.0,
-                            MUTED,
-                        ));
-                        r.spawn((
-                            ClientIdInput,
-                            TextInput,
-                            TabIndex(0),
-                            AutoFocus,
-                            EditableText::default(),
-                            TextFont::from_font_size(16.0),
-                            TextColor(TEXT),
-                            Node {
-                                width: px(380),
-                                padding: UiRect::all(px(10)),
-                                border: UiRect::all(px(1)),
-                                border_radius: BorderRadius::all(px(6)),
-                                ..default()
-                            },
-                            BorderColor::all(MUTED),
-                            BackgroundColor(BG),
-                        ));
-                        r.spawn(button(Action::SaveClientId, "Save"));
-                        r.spawn(button(Action::OpenDashboard, "Open dashboard"));
-                    });
-                    c.spawn(row()).with_children(|r| {
-                        r.spawn((When::LoggedOut, button(Action::Connect, "Log in with Spotify")));
-                        r.spawn((When::LoggedIn, button(Action::Disconnect, "Log out")));
-                        r.spawn((When::HasClientId, button(Action::ChangeApp, "Change app ID")));
-                    });
-                });
-
-                // Source
-                col.spawn(card("PLAY")).with_children(|c| {
-                    c.spawn(row()).with_children(|r| {
-                        r.spawn(button(Action::Start(Source::Players), "Other players"));
-                        r.spawn(button(Action::Start(Source::Playlist), "Local playlist"));
-                        r.spawn(button(Action::ChoosePlaylist, "Choose playlist…"));
-                        r.spawn(button(Action::Start(Source::Demo), "Demo"));
-                        r.spawn(button(Action::SleepTimer, ""));
-                    });
-                    c.spawn(label(
-                        "Other players: follows VLC, mpv, a browser and most other players on this \
-                         computer. Song titles and artists are looked up on lrclib.net for lyrics.",
-                        13.0,
-                        MUTED,
-                    ));
-                    c.spawn((PlaylistText, label("", 14.0, MUTED)));
-                });
-
-                // Visuals
-                col.spawn(card("VISUALS")).with_children(|c| {
-                    c.spawn((When::MilkdropWorks, row())).with_children(|r| {
-                        r.spawn(label("Show", 16.0, TEXT));
-                        r.spawn(button(Action::Visual(VisualChoice::Lyrics), "Lyrics"));
-                        r.spawn(button(Action::Visual(VisualChoice::Hybrid), "Lyrics + MilkDrop"));
-                        r.spawn(button(Action::Visual(VisualChoice::Milkdrop), "MilkDrop"));
-                    });
-                    c.spawn(row()).with_children(|r| {
-                        r.spawn(label("Style", 16.0, TEXT));
-                        for p in Preset::ALL {
-                            r.spawn(button(Action::Style(p), p.label()));
-                        }
-                    });
-                    c.spawn(row()).with_children(|r| {
-                        r.spawn(label("Colours", 16.0, TEXT));
-                        for t in Theme::ALL {
-                            r.spawn(button(Action::Colours(t), t.label()));
-                        }
-                    });
-                });
-
-                // Screens
-                col.spawn((When::ManyScreens, card("SCREENS"))).with_children(|c| {
-                    c.spawn(row()).with_children(|r| {
-                        r.spawn(button(Action::Layout(LayoutMode::Single), "One screen"));
-                        r.spawn(button(Action::Layout(LayoutMode::SharedCanvas), "Across screens"));
-                        r.spawn(button(Action::Layout(LayoutMode::Independent), "Each screen"));
-                    });
-                    c.spawn(label(
-                        "Drag the screens to where they stand on your desk. Across screens and Each \
-                         screen use all that are on; One screen uses the first.",
-                        13.0,
-                        MUTED,
-                    ));
-                    c.spawn((
-                        ScreenMap,
-                        Node {
-                            width: percent(100),
-                            height: px(MAP_HEIGHT),
-                            overflow: Overflow::clip(),
-                            border_radius: BorderRadius::all(px(8)),
-                            ..default()
-                        },
-                        BackgroundColor(BG),
-                    ));
-                    c.spawn((ScreenText, label("", 15.0, TEXT)));
-                    c.spawn(row()).with_children(|r| {
-                        r.spawn(button(Action::ScreenOn, "On"));
-                        r.spawn(label("Scale", 16.0, TEXT));
-                        r.spawn(button(Action::ScreenScale(-5), "−5 %"));
-                        r.spawn(button(Action::ScreenScale(5), "+5 %"));
-                        r.spawn(label("Move", 16.0, TEXT));
-                        r.spawn(button(Action::ScreenMove(-10, 0), "Left"));
-                        r.spawn(button(Action::ScreenMove(10, 0), "Right"));
-                        r.spawn(button(Action::ScreenMove(0, -10), "Up"));
-                        r.spawn(button(Action::ScreenMove(0, 10), "Down"));
-                        r.spawn(button(Action::ScreenReset, "Use detected layout"));
-                    });
-                });
-
-                // Rarely used
-                col.spawn(row()).with_child(button(Action::Advanced, ""));
-                col.spawn((When::Advanced, card("ADVANCED"))).with_children(|c| {
-                    c.spawn(row()).with_children(|r| {
-                        r.spawn(button(Action::Fullscreen, "Fullscreen"));
-                        r.spawn(button(Action::ReducedMotion, "Reduced motion"));
-                        r.spawn(button(Action::CheckUpdates, "Check for updates"));
-                    });
-                    c.spawn(row()).with_children(|r| {
-                        r.spawn(label("Mix", 16.0, TEXT));
-                        for k in EffectKind::ALL {
-                            r.spawn(button(Action::Mix(k), k.label()));
-                        }
-                        r.spawn(label("Click for more, again for off.", 13.0, MUTED));
-                    });
-                    c.spawn(row()).with_children(|r| {
-                        r.spawn(label("Lyrics timing", 16.0, TEXT));
-                        r.spawn(button(Action::SpotifyOffset(-50), "−50 ms"));
-                        // Fixed width so the +50 button does not move as the value changes.
-                        r.spawn(Node {
-                            width: px(150),
-                            justify_content: JustifyContent::Center,
-                            ..default()
-                        })
-                        .with_child((SpotifyOffsetText, label("", 16.0, ACCENT)));
-                        r.spawn(button(Action::SpotifyOffset(50), "+50 ms"));
-                    });
-                    c.spawn(label(
-                        "Raise it if lyrics come after the singing, lower it if they come before. \
-                         Fine-tune during playback with ←/→ (Shift = 100 ms), then copy the shown \
-                         change here. Lyrics need spotify.synchronized_visuals_authorized in \
-                         config.toml (see README, Spotify policy); otherwise Spotify sessions show \
-                         the track title with ambient or MilkDrop visuals.",
-                        13.0,
-                        MUTED,
-                    ));
-                });
-            });
-        })
-        .id();
-    home.root = Some(root);
-    home.camera = Some(camera);
-}
-
-const MAP_HEIGHT: f32 = 210.0;
-
-/// Keep the map in line with the attached monitors and their arrangement.
-#[allow(clippy::type_complexity)]
-fn refresh_screens(
-    mut home: ResMut<Home>,
-    shell: Res<Shell>,
-    monitors: Query<(Entity, &Monitor)>,
-    map: Single<(Entity, &ComputedNode), With<ScreenMap>>,
-    mut boxes: Query<
-        (
-            Entity,
-            &ScreenBox,
-            &mut Node,
-            &mut BackgroundColor,
-            &mut BorderColor,
-            &mut ZIndex,
-        ),
-        Without<ScreenMap>,
-    >,
-    mut text: Single<&mut Text, With<ScreenText>>,
-    mut commands: Commands,
-) {
-    if shell.running {
-        return;
-    }
-    let mut mons: Vec<(Entity, Monitor)> = monitors.iter().map(|(e, m)| (e, m.clone())).collect();
-    mons.sort_by_key(|(e, _)| *e);
-    let mons: Vec<Monitor> = mons.into_iter().map(|(_, m)| m).collect();
-    let (map, computed) = *map;
-    if !home.dragging {
-        let screens = screens::arrange(&mons, &home.saved_screens);
-        if home.screens != screens {
-            home.screens = screens;
-        }
-        let view = MapView::fit(
-            &home.screens,
-            computed.size() * computed.inverse_scale_factor(),
-        );
-        if home.view != view && view.k.is_finite() {
-            home.view = view;
-        }
-    }
-    home.selected = home.selected.min(home.screens.len().saturating_sub(1));
-    if boxes.iter().len() != home.screens.len() {
-        for (e, ..) in &boxes {
-            commands.entity(e).despawn();
-        }
-        commands.entity(map).with_children(|m| {
-            for (i, s) in home.screens.iter().enumerate() {
-                m.spawn((
-                    ScreenBox(i),
-                    Node {
-                        position_type: PositionType::Absolute,
-                        border: UiRect::all(px(2)),
-                        border_radius: BorderRadius::all(px(4)),
-                        justify_content: JustifyContent::Center,
-                        align_items: AlignItems::Center,
-                        overflow: Overflow::clip(),
-                        ..default()
-                    },
-                    BackgroundColor(BUTTON),
-                    BorderColor::all(MUTED),
-                    ZIndex(0),
-                ))
-                .with_child((label(&s.setup.name, 14.0, TEXT), Pickable::IGNORE));
-            }
-        });
-        return;
-    }
-    for (_, b, mut node, mut bg, mut border, mut z) in &mut boxes {
-        // The one being dragged passes over the others.
-        z.set_if_neq(ZIndex(i32::from(b.0 == home.selected)));
-        let Some(s) = home.screens.get(b.0) else {
-            continue;
-        };
-        let (at, size) = home.view.rect(s.bounds());
-        let want = (px(at.x), px(at.y), px(size.x), px(size.y));
-        if (node.left, node.top, node.width, node.height) != want {
-            (node.left, node.top, node.width, node.height) = want;
-        }
-        let color = if s.setup.on { BUTTON_HOVER } else { DISABLED };
-        if bg.0 != color {
-            bg.0 = color;
-        }
-        let edge = BorderColor::all(if b.0 == home.selected { ACCENT } else { MUTED });
-        if *border != edge {
-            *border = edge;
-        }
-    }
-    let line = home.screens.get(home.selected).map_or_else(
-        || "No screens found yet.".into(),
-        |s| {
-            format!(
-                "{}: {}×{} pixels, scale {:.0} %, position {:.0}, {:.0}{}",
-                s.setup.name,
-                s.size.0,
-                s.size.1,
-                s.setup.scale * 100.0,
-                s.setup.x,
-                s.setup.y,
-                if s.setup.on { "" } else { ", off" }
-            )
-        },
-    );
-    if text.0 != line {
-        text.0 = line;
-    }
 }
 
 fn on_screen_press(ev: On<PointerPress>, boxes: Query<&ScreenBox>, mut home: ResMut<Home>) {
@@ -670,9 +296,14 @@ fn on_screen_press(ev: On<PointerPress>, boxes: Query<&ScreenBox>, mut home: Res
     }
 }
 
-fn on_screen_drag(ev: On<PointerDrag>, boxes: Query<&ScreenBox>, mut home: ResMut<Home>) {
+fn on_screen_drag(
+    ev: On<PointerDrag>,
+    boxes: Query<&ScreenBox>,
+    mut home: ResMut<Home>,
+    ui_scale: Res<UiScale>,
+) {
     let Ok(b) = boxes.get(ev.entity) else { return };
-    let step = ev.delta / home.view.k;
+    let step = ev.delta / (home.view.k * ui_scale.0);
     if let Some(s) = home.screens.get_mut(b.0)
         && step.is_finite()
     {
@@ -691,8 +322,11 @@ fn on_screen_drop(ev: On<PointerDragEnd>, boxes: Query<&ScreenBox>, mut home: Re
     home.dragging = false;
 }
 
-/// A button of the SCREENS card.
+/// A button that changes the arrangement of the monitors.
 fn change_screen(home: &mut Home, action: Action) {
+    if let Action::ScreenOn(i) = action {
+        home.selected = i;
+    }
     let i = home.selected;
     if action == Action::ScreenReset {
         let attached: Vec<&str> = home.screens.iter().map(|s| s.setup.name.as_str()).collect();
@@ -710,11 +344,11 @@ fn change_screen(home: &mut Home, action: Action) {
         return;
     };
     match action {
-        Action::ScreenOn if s.setup.on && !others_on => {
+        Action::ScreenOn(_) if s.setup.on && !others_on => {
             home.message = Some("At least one screen has to stay on.".into());
             return;
         }
-        Action::ScreenOn => s.setup.on = !s.setup.on,
+        Action::ScreenOn(_) => s.setup.on = !s.setup.on,
         Action::ScreenScale(d) => {
             let percent = (s.setup.scale * 100.0).round() + d as f32;
             s.setup.scale = (percent / 100.0).clamp(MIN_SCALE, MAX_SCALE);
@@ -729,218 +363,7 @@ fn change_screen(home: &mut Home, action: Action) {
     home.save_screens();
 }
 
-/// Mouse wheel, for windows too small for the whole page.
-fn scroll_home(
-    home: Res<Home>,
-    shell: Res<Shell>,
-    mut wheel: MessageReader<MouseWheel>,
-    mut nodes: Query<(&mut ScrollPosition, &ComputedNode)>,
-) {
-    let delta: f32 = wheel
-        .read()
-        .map(|e| match e.unit {
-            MouseScrollUnit::Line => e.y * 40.0,
-            MouseScrollUnit::Pixel => e.y,
-        })
-        .sum();
-    if shell.running || delta == 0.0 {
-        return;
-    }
-    if let Some((mut pos, node)) = home.root.and_then(|r| nodes.get_mut(r).ok()) {
-        let hidden = (node.content_size().y - node.size().y) * node.inverse_scale_factor();
-        pos.y = (pos.y - delta).clamp(0.0, hidden.max(0.0));
-    }
-}
-
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn refresh_home(
-    home: Res<Home>,
-    shell: Res<Shell>,
-    mut commands: Commands,
-    mut texts: ParamSet<(
-        Query<&mut Text, With<SpotifyStatusText>>,
-        Query<&mut Text, With<PlaylistText>>,
-        Query<&mut Text, With<MessageText>>,
-        Query<&mut Text, With<SpotifyOffsetText>>,
-        Query<&mut Text>, // button captions
-    )>,
-    mut parts: Query<(&When, &mut Node)>,
-    mut buttons: Query<(
-        Entity,
-        &Action,
-        &mut BackgroundColor,
-        &Hovered,
-        Has<Pressed>,
-        Has<InteractionDisabled>,
-        &Children,
-    )>,
-    mut captions: Query<&mut TextColor>,
-) {
-    if shell.running {
-        return;
-    }
-    let status = home.backend.status();
-    let spotify_line = match &status.spotify {
-        SpotifyStatus::NeedsClientId => "Not set up".to_string(),
-        SpotifyStatus::Disconnected => "Not logged in".to_string(),
-        SpotifyStatus::Connecting => "Finish logging in in your browser…".to_string(),
-        SpotifyStatus::Connected => "Logged in ✓".to_string(),
-        SpotifyStatus::Error(e) => format!("Login failed: {e}"),
-    };
-    if let Ok(mut t) = texts.p0().single_mut()
-        && t.0 != spotify_line
-    {
-        t.0 = spotify_line;
-    }
-    let playlist_line = status.playlist.as_ref().map_or_else(
-        || "No playlist chosen. A playlist is a JSON file listing your audio and lyrics files (see README).".into(),
-        |p| format!("Playlist: {}", p.display()),
-    );
-    if let Ok(mut t) = texts.p1().single_mut()
-        && t.0 != playlist_line
-    {
-        t.0 = playlist_line;
-    }
-    let message = home
-        .message
-        .clone()
-        .or_else(|| status.notice.clone())
-        .unwrap_or_default();
-    if let Ok(mut t) = texts.p2().single_mut()
-        && t.0 != message
-    {
-        t.0 = message;
-    }
-    let offset_line = offset_label(home.choices.spotify_offset_ms);
-    if let Ok(mut t) = texts.p3().single_mut()
-        && t.0 != offset_line
-    {
-        t.0 = offset_line;
-    }
-    let needs_id = status.spotify == SpotifyStatus::NeedsClientId;
-    let connected = status.spotify == SpotifyStatus::Connected;
-    for (when, mut node) in &mut parts {
-        let shown = match when {
-            When::NeedsClientId => needs_id,
-            When::HasClientId => !needs_id,
-            When::LoggedOut => !needs_id && !connected,
-            When::LoggedIn => connected,
-            When::UpdateOut => status.update.is_some(),
-            When::MilkdropWorks => status.projectm_available,
-            When::ManyScreens => home.screens.len() > 1,
-            When::Advanced => home.advanced,
-        };
-        let display = if shown { Display::Flex } else { Display::None };
-        if node.display != display {
-            node.display = display;
-        }
-    }
-    for (e, action, mut bg, hovered, pressed, disabled, kids) in &mut buttons {
-        let c = home.choices;
-        let (enabled, selected) = match *action {
-            Action::Connect => (
-                !needs_id && !connected && status.spotify != SpotifyStatus::Connecting,
-                false,
-            ),
-            Action::Disconnect => (connected, false),
-            Action::ChangeApp => (
-                !needs_id && status.spotify != SpotifyStatus::Connecting,
-                false,
-            ),
-            Action::Go => (
-                !needs_id && status.spotify != SpotifyStatus::Connecting,
-                false,
-            ),
-            Action::Start(Source::Playlist) => (status.playlist.is_some(), false),
-            Action::Visual(v) => (
-                v == VisualChoice::Lyrics || status.projectm_available,
-                c.visual == v,
-            ),
-            Action::Layout(l) => (true, c.layout == l),
-            Action::Fullscreen => (true, c.fullscreen),
-            Action::ReducedMotion => (true, c.reduced_motion),
-            Action::Style(p) => (true, c.preset == p),
-            Action::Colours(t) => (true, c.theme == t),
-            Action::Mix(k) => (c.preset.is_mixed(), c.mix.get(k) == Amount::More),
-            Action::SleepTimer => (true, c.sleep_timer_min > 0),
-            Action::Advanced => (true, home.advanced),
-            Action::CheckUpdates => (true, c.check_updates),
-            Action::ScreenOn => {
-                let s = home.screens.get(home.selected);
-                (s.is_some(), s.is_some_and(|s| s.setup.on))
-            }
-            Action::ScreenScale(_) | Action::ScreenMove(..) => (!home.screens.is_empty(), false),
-            _ => (true, false),
-        };
-        if enabled == disabled {
-            if enabled {
-                commands.entity(e).remove::<InteractionDisabled>();
-            } else {
-                commands.entity(e).insert(InteractionDisabled);
-            }
-        }
-        let caption = match *action {
-            Action::Go => Some(
-                match status.spotify {
-                    SpotifyStatus::Connected => "Start Spotify visuals (Enter)",
-                    SpotifyStatus::NeedsClientId => "Set up Spotify below to start",
-                    SpotifyStatus::Connecting => "Finish logging in in your browser",
-                    _ => "Log in with Spotify (Enter)",
-                }
-                .into(),
-            ),
-            Action::Mix(k) => Some(mix_label(k, c.mix.get(k))),
-            Action::SleepTimer => Some(match c.sleep_timer_min {
-                0 => "Sleep timer: off".into(),
-                m => format!("Sleep timer: {m} min"),
-            }),
-            Action::Advanced => Some(
-                if home.advanced {
-                    "Hide advanced settings"
-                } else {
-                    "Advanced settings"
-                }
-                .into(),
-            ),
-            Action::OpenUpdate => status.update.as_ref().map(|u| format!("Get {}", u.0)),
-            _ => None,
-        };
-        if let Some(caption) = caption {
-            for kid in kids {
-                if let Ok(mut t) = texts.p4().get_mut(*kid)
-                    && t.0 != caption
-                {
-                    t.0.clone_from(&caption);
-                }
-            }
-        }
-        let color = match (enabled, selected) {
-            (false, _) => DISABLED,
-            (true, true) => SELECTED,
-            _ if *action == Action::Go => ACCENT,
-            _ if pressed || hovered.get() => BUTTON_HOVER,
-            _ => BUTTON,
-        };
-        if bg.0 != color {
-            bg.0 = color;
-        }
-        let text = match (enabled, selected) {
-            (false, _) => MUTED.with_alpha(0.6),
-            (true, true) => BG,
-            _ if *action == Action::Go => BG,
-            _ => TEXT,
-        };
-        for k in kids {
-            if let Ok(mut tc) = captions.get_mut(*k)
-                && tc.0 != text
-            {
-                tc.0 = text;
-            }
-        }
-    }
-}
-
-/// Enter saves the client ID being typed, and otherwise starts with Spotify.
+/// Enter saves the client ID being typed, and otherwise starts.
 /// A button reached with Tab handles the key itself.
 fn enter_key(
     keys: Res<ButtonInput<KeyCode>>,
@@ -991,15 +414,18 @@ fn on_activate(
     tracing::debug!(?action, "home action");
     let backend = home.backend.clone();
     home.message = None;
-    let action = match *action {
-        Action::Go if backend.status().spotify == SpotifyStatus::Connected => {
-            Action::Start(Source::Spotify)
-        }
-        Action::Go => Action::Connect,
-        a => a,
-    };
-    match action {
-        Action::Go => {}
+    let open = home.menu.take();
+    match *action {
+        Action::Go => match next_step(home.choices.source, &backend.status()) {
+            Step::Start => start(&mut home, &mut commands, false),
+            Step::LogIn => backend.connect_spotify(),
+            Step::SetUp => home.page = Page::Sources,
+            Step::ChoosePlaylist => backend.choose_playlist(),
+            Step::Wait => {}
+        },
+        Action::Preview => start(&mut home, &mut commands, true),
+        Action::Page(p) => home.page = p,
+        Action::Menu(m) => home.menu = (open != Some(m)).then_some(m),
         Action::SaveClientId => {
             let id: String = inputs
                 .single()
@@ -1011,71 +437,107 @@ fn on_activate(
             }
             focus.clear();
         }
-        Action::SleepTimer => {
-            home.choices.sleep_timer_min =
-                crate::next_of(&SleepTimer::STEPS, home.choices.sleep_timer_min);
-        }
-        Action::Advanced => home.advanced = !home.advanced,
-        Action::CheckUpdates => home.choices.check_updates = !home.choices.check_updates,
         Action::OpenUpdate => {
             if let Some((_, page)) = backend.status().update {
                 open_url(page);
             }
         }
-        a @ (Action::ScreenOn
-        | Action::ScreenScale(_)
-        | Action::ScreenMove(..)
-        | Action::ScreenReset) => change_screen(&mut home, a),
+        Action::OpenRepository => open_url(env!("CARGO_PKG_REPOSITORY")),
         Action::OpenDashboard => open_url("https://developer.spotify.com/dashboard"),
         Action::Connect => backend.connect_spotify(),
         Action::Disconnect => backend.disconnect_spotify(),
         Action::ChangeApp => backend.forget_client_id(),
         Action::ChoosePlaylist => backend.choose_playlist(),
-        Action::Visual(v) => home.choices.visual = v,
-        Action::Layout(l) => home.choices.layout = l,
-        Action::Fullscreen => home.choices.fullscreen = !home.choices.fullscreen,
-        Action::ReducedMotion => home.choices.reduced_motion = !home.choices.reduced_motion,
-        Action::Style(p) => home.choices.preset = p,
-        Action::Colours(t) => home.choices.theme = t,
-        Action::Mix(k) => {
-            let next = home.choices.mix.get(k).next();
-            home.choices.mix.set(k, next);
+        a @ (Action::ScreenOn(_)
+        | Action::ScreenScale(_)
+        | Action::ScreenMove(..)
+        | Action::ScreenReset) => change_screen(&mut home, a),
+        a => {
+            choose(&mut home.choices, a);
+            backend.save_choices(&home.choices);
         }
-        Action::SpotifyOffset(d) => {
-            home.choices.spotify_offset_ms =
-                (home.choices.spotify_offset_ms + d).clamp(-MAX_OFFSET_MS, MAX_OFFSET_MS);
-        }
-        Action::Start(source) => {
-            let request = StartRequest {
-                source,
-                choices: home.choices,
-            };
-            match backend.start(&request) {
-                Ok(session) => {
-                    commands.queue(move |world: &mut World| begin_session(world, session));
-                }
-                Err(e) => home.message = Some(e),
-            }
-        }
-    }
-    if matches!(
-        action,
-        Action::Visual(_)
-            | Action::Layout(_)
-            | Action::Fullscreen
-            | Action::ReducedMotion
-            | Action::SpotifyOffset(_)
-            | Action::Style(_)
-            | Action::Colours(_)
-            | Action::Mix(_)
-            | Action::SleepTimer
-            | Action::CheckUpdates
-    ) {
-        backend.save_choices(&home.choices);
     }
 }
 
-fn mix_label(k: EffectKind, a: Amount) -> String {
+/// Apply a button that sets one of the saved choices.
+fn choose(c: &mut Choices, action: Action) {
+    match action {
+        Action::Source(s) => c.source = s,
+        Action::Visual(v) => c.visual = v,
+        Action::Layout(l) => c.layout = l,
+        Action::Fullscreen => c.fullscreen = !c.fullscreen,
+        Action::ReducedMotion => c.reduced_motion = !c.reduced_motion,
+        Action::Party => c.party = !c.party,
+        Action::Remote => c.remote = !c.remote,
+        Action::CheckUpdates => c.check_updates = !c.check_updates,
+        Action::Style(p) => c.preset = p,
+        Action::Colours(t) => c.theme = t,
+        Action::Mix(k) => {
+            let next = c.mix.get(k).next();
+            c.mix.set(k, next);
+        }
+        Action::Sleep(m) => c.sleep_timer_min = m,
+        Action::Timing(ms) => c.spotify_offset_ms = ms,
+        Action::TimingBy(d) => {
+            c.spotify_offset_ms = (c.spotify_offset_ms + d).clamp(-MAX_OFFSET_MS, MAX_OFFSET_MS);
+        }
+        _ => {}
+    }
+}
+
+/// What the start button does for the chosen source.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Step {
+    Start,
+    LogIn,
+    /// Spotify needs a client ID first.
+    SetUp,
+    /// The login is open in the browser.
+    Wait,
+    ChoosePlaylist,
+}
+
+pub(crate) fn next_step(source: Source, status: &HomeStatus) -> Step {
+    match (source, &status.spotify) {
+        (Source::Playlist, _) if status.playlist.is_none() => Step::ChoosePlaylist,
+        (Source::Spotify, SpotifyStatus::NeedsClientId) => Step::SetUp,
+        (Source::Spotify, SpotifyStatus::Connecting) => Step::Wait,
+        (Source::Spotify, SpotifyStatus::Connected) => Step::Start,
+        (Source::Spotify, _) => Step::LogIn,
+        _ => Step::Start,
+    }
+}
+
+fn start(home: &mut Home, commands: &mut Commands, preview: bool) {
+    let mut request = StartRequest {
+        source: home.choices.source,
+        choices: home.choices,
+    };
+    if preview {
+        request.source = Source::Demo;
+        request.choices.fullscreen = false;
+    }
+    match home.backend.start(&request) {
+        Ok(session) => commands.queue(move |world: &mut World| begin_session(world, session)),
+        Err(e) => home.message = Some(e),
+    }
+}
+
+/// A click next to an open list, or Esc, closes it.
+fn close_menu(
+    mut home: ResMut<Home>,
+    shell: Res<Shell>,
+    mouse: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Query<&Hovered, With<Action>>,
+) {
+    let outside = mouse.just_pressed(MouseButton::Left) && !buttons.iter().any(|h| h.get());
+    if !shell.running && home.menu.is_some() && (outside || keys.just_pressed(KeyCode::Escape)) {
+        home.menu = None;
+    }
+}
+
+pub(crate) fn mix_label(k: EffectKind, a: Amount) -> String {
     match a {
         Amount::Off => format!("{}: off", k.label()),
         Amount::Normal => k.label().into(),
@@ -1086,7 +548,7 @@ fn mix_label(k: EffectKind, a: Amount) -> String {
 /// Same bound as the config file and the in-session arrow keys.
 const MAX_OFFSET_MS: i64 = 10_000;
 
-fn offset_label(ms: i64) -> String {
+pub(crate) fn offset_label(ms: i64) -> String {
     match ms {
         0 => "0 ms".into(),
         m if m > 0 => format!("+{m} ms (earlier)"),
@@ -1177,6 +639,7 @@ mod tests {
                 projectm_available: false,
                 redirect_uri: String::new(),
                 choices: Choices {
+                    source: Source::Spotify,
                     visual: VisualChoice::Lyrics,
                     layout: LayoutMode::Single,
                     fullscreen: false,
@@ -1237,7 +700,7 @@ mod tests {
             .world_mut()
             .spawn((ClientIdInput, EditableText::default()))
             .id();
-        let other = app.world_mut().spawn(Action::Start(Source::Demo)).id();
+        let other = app.world_mut().spawn(Action::Source(Source::Demo)).id();
         let mut enter = |focus: Option<Entity>, status: SpotifyStatus| {
             *fake.spotify.lock().unwrap() = status;
             let mut f = app.world_mut().resource_mut::<InputFocus>();
@@ -1258,5 +721,22 @@ mod tests {
         assert_eq!(enter(Some(input), SpotifyStatus::Connected), started);
         assert_eq!(enter(None, SpotifyStatus::Connected), started);
         assert!(enter(Some(other), SpotifyStatus::Connected).is_empty());
+    }
+
+    #[test]
+    fn start_button_does_what_the_source_needs() {
+        let mut status = Fake {
+            spotify: Mutex::new(SpotifyStatus::NeedsClientId),
+            asked: Mutex::default(),
+        }
+        .status();
+        assert_eq!(next_step(Source::Spotify, &status), Step::SetUp);
+        assert_eq!(next_step(Source::Demo, &status), Step::Start);
+        assert_eq!(next_step(Source::Players, &status), Step::Start);
+        assert_eq!(next_step(Source::Playlist, &status), Step::ChoosePlaylist);
+        status.playlist = Some("/music/list.json".into());
+        assert_eq!(next_step(Source::Playlist, &status), Step::Start);
+        status.spotify = SpotifyStatus::Error("denied".into());
+        assert_eq!(next_step(Source::Spotify, &status), Step::LogIn);
     }
 }

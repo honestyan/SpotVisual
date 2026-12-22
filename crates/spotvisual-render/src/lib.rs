@@ -36,8 +36,10 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod dashboard;
 mod extras;
 mod home;
+mod preview;
 mod screens;
 
 pub use home::{
@@ -312,24 +314,35 @@ struct Tapping {
     generation: u64,
 }
 
-const HELP: &str = "KEYS
+/// Every key of a session, for the on-screen help and the home screen.
+const KEYS: [(&str, &str); 18] = [
+    ("Space", "play / pause"),
+    ("N / P", "next / previous song"),
+    ("[ / ]", "back / forward 5 seconds"),
+    ("V", "next style"),
+    ("C", "next colours"),
+    ("B", "party mode: big text, next song, QR code"),
+    ("M", "phone remote: show its QR code"),
+    ("T", "sleep timer: pause the song later"),
+    ("W", "tap to sync: time every word yourself"),
+    (
+        "\u{2190} / \u{2192}",
+        "lyrics later / earlier (Shift: bigger step)",
+    ),
+    ("Ctrl + \u{2190} / \u{2192}", "the same, for this song only"),
+    ("L", "try another lyrics match"),
+    ("R", "reduced motion"),
+    ("O / S", "reorder the queue"),
+    ("Tab", "technical details"),
+    ("F11", "fullscreen"),
+    ("H", "these keys"),
+    ("Esc / Q", "back / quit"),
+];
 
-Space   play / pause          N / P   next / previous song
-[ / ]   back / forward 5 s        F11   fullscreen
-Esc   back        Q   quit
-
-V   next style        C   next colours        R   reduced motion
-T   sleep timer: pause the song later
-B   party mode: big text, next song, QR code
-M   phone remote: show its QR code
-W   tap to sync: time every word yourself
-
-\u{2190} / \u{2192}   lyrics later / earlier (Shift: bigger step)
-Ctrl + \u{2190} / \u{2192}   the same, for this song only
-L   try another lyrics match
-
-Tab   technical details        O / S   reorder the queue
-H   close this help";
+fn help() -> String {
+    let rows: Vec<String> = KEYS.iter().map(|(k, d)| format!("{k}   {d}")).collect();
+    format!("KEYS\n\n{}", rows.join("\n"))
+}
 
 const FLASH: Duration = Duration::from_secs(2);
 
@@ -445,7 +458,7 @@ pub fn run_home(cfg: RenderConfig, backend: Arc<dyn Backend>) -> AppExit {
     run_app(cfg, idle_link(), Some(backend))
 }
 
-const HOME_SIZE: (u32, u32) = (1040, 900);
+const HOME_SIZE: (u32, u32) = (1360, 850);
 
 fn settings_from(cfg: &RenderConfig) -> Settings {
     Settings {
@@ -591,6 +604,8 @@ fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) 
     let first = cfg.displays.first().cloned().unwrap_or_default();
     let primary = Window {
         title: "SpotVisual — See the sound".into(),
+        // The desktop finds the icon of the app by this name.
+        name: Some("spotvisual".into()),
         mode: if cfg.fullscreen && home.is_none() {
             WindowMode::BorderlessFullscreen(monitor_sel(first.monitor))
         } else {
@@ -941,6 +956,7 @@ fn build_stages(
             commands
                 .spawn(Window {
                     title: format!("SpotVisual — display {}", i + 1),
+                    name: Some("spotvisual".into()),
                     mode: if cfg.fullscreen {
                         WindowMode::BorderlessFullscreen(
                             monitor
@@ -2176,8 +2192,8 @@ fn overlay(
     let text = if settings.help {
         // Keep answering the keys that are tried while reading.
         Some(match &settings.flash {
-            Some((m, _)) => format!("{HELP}\n\n{m}"),
-            None => HELP.to_string(),
+            Some((m, _)) => format!("{}\n\n{m}", help()),
+            None => help(),
         })
     } else if let Some(url) = &remote {
         Some(format!(
