@@ -11,6 +11,7 @@ use bevy::camera::visibility::RenderLayers;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::sprite::Anchor;
+use bevy::text::{TextBackgroundColor, TextLayoutInfo};
 use bevy::window::{
     Monitor, MonitorSelection, PresentMode, PrimaryWindow, WindowMode, WindowRef, WindowResolution,
 };
@@ -72,6 +73,8 @@ pub struct RenderConfig {
     pub screenshot_every: Option<Duration>,
     /// Diagnostics: exit after this long and log frame-time statistics.
     pub exit_after: Option<Duration>,
+    /// The lyrics source can switch to another match (L key).
+    pub lyrics_matches: bool,
 }
 
 pub struct EngineLink {
@@ -80,6 +83,15 @@ pub struct EngineLink {
     pub analyzer: Option<Analyzer>,
     /// projectM layer for milkdrop/hybrid modes.
     pub visual: Option<VisualLayer>,
+    /// Remembered lyric offset per playback device (Spotify).
+    pub devices: Option<DeviceOffsets>,
+}
+
+/// Lyric offsets by playback source ID. The renderer updates `saved` and
+/// sends each change to `save`; the receiver persists it off the render thread.
+pub struct DeviceOffsets {
+    pub saved: HashMap<String, i64>,
+    pub save: Sender<(String, i64)>,
 }
 
 /// Bridge to the projectM visualizer thread.
@@ -126,6 +138,7 @@ fn idle_link() -> EngineLink {
         commands: None,
         analyzer: None,
         visual: None,
+        devices: None,
     }
 }
 
@@ -153,6 +166,8 @@ struct Playback {
     last_generation: u64,
     audio: AudioFeatures,
     handoffs: u64,
+    /// Track whose lyrics timing was last announced on screen.
+    announced: Option<TrackKey>,
 }
 
 #[derive(Resource)]
@@ -160,8 +175,35 @@ struct Settings {
     offset_ms: i64,
     reduced_motion: bool,
     overlay: bool,
+    /// Short message and when it disappears.
     flash: Option<(String, Instant)>,
     fullscreen: bool,
+    /// Current playback device, when per-device offsets are on.
+    device: Option<String>,
+}
+
+const FLASH: Duration = Duration::from_secs(2);
+
+fn flash(settings: &mut Settings, msg: String, for_: Duration) {
+    settings.flash = Some((msg, Instant::now() + for_));
+}
+
+/// One-line summary of the current track's lyric timing, shown at track start.
+fn lyrics_badge(tl: &Timeline, matches: bool) -> String {
+    let hint = if matches {
+        " · L: try another match"
+    } else {
+        ""
+    };
+    if tl.instrumental {
+        "Instrumental".into()
+    } else if !tl.lyrics_available {
+        format!("No synced lyrics for this track{hint}")
+    } else if tl.estimated_words {
+        format!("Lyrics: line-synced, word timing estimated{hint}")
+    } else {
+        "Lyrics: word-synced".into()
+    }
 }
 
 #[derive(Resource, Default)]
@@ -210,6 +252,9 @@ struct Stages {
 
 #[derive(Component)]
 struct PoolText;
+/// Span 1 of this pool text is the marked word, centred on the item's x.
+#[derive(Component, Default)]
+struct Marked(bool);
 #[derive(Component)]
 struct PoolSpan;
 #[derive(Component)]
@@ -243,6 +288,7 @@ fn settings_from(cfg: &RenderConfig) -> Settings {
         overlay: false,
         flash: None,
         fullscreen: cfg.fullscreen,
+        device: None,
     }
 }
 
@@ -257,6 +303,7 @@ fn new_playback() -> Playback {
         last_generation: 0,
         audio: AudioFeatures::default(),
         handoffs: 0,
+        announced: None,
     }
 }
 
@@ -392,6 +439,14 @@ fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) 
         )
             .chain(),
     );
+    // After layout and transform propagation, so the shift uses this frame's
+    // measured text and lands before rendering.
+    app.add_systems(
+        PostUpdate,
+        centre_marked
+            .after(bevy::sprite::update_text2d_layout)
+            .after(bevy::transform::TransformSystems::Propagate),
+    );
     if let Some(backend) = home {
         app.insert_resource(home::Home::new(backend));
         home::plugin(&mut app);
@@ -412,6 +467,7 @@ fn spawn_pool(commands: &mut Commands, layer: usize, font: &Handle<Font>) -> Poo
             let root = commands
                 .spawn((
                     PoolText,
+                    Marked::default(),
                     Text2d::new(""),
                     font.clone(),
                     TextLayout::justify(Justify::Center),
@@ -420,7 +476,14 @@ fn spawn_pool(commands: &mut Commands, layer: usize, font: &Handle<Font>) -> Poo
                 ))
                 .with_children(|p| {
                     for s in &mut spans {
-                        *s = p.spawn((PoolSpan, TextSpan::new(""), font.clone())).id();
+                        *s = p
+                            .spawn((
+                                PoolSpan,
+                                TextSpan::new(""),
+                                font.clone(),
+                                TextBackgroundColor(Color::NONE),
+                            ))
+                            .id();
                     }
                 })
                 .id();
@@ -688,10 +751,12 @@ fn ingest(
     mut settings: ResMut<Settings>,
     time: Res<Time>,
     visual: Option<Res<Visual>>,
+    cfg: Res<Cfg>,
 ) {
     let Ok(mut link) = link.0.try_lock() else {
         return;
     };
+    let lyrics_matches = cfg.0.lyrics_matches;
     let now = Instant::now();
     while let Ok(ev) = link.events.try_recv() {
         match ev {
@@ -702,6 +767,20 @@ fn ingest(
                     generation = snap.generation,
                     "observation"
                 );
+                if let Some(d) = link.devices.as_ref()
+                    && snap.source_id != "spotify:none"
+                    && settings.device.as_deref() != Some(snap.source_id.as_str())
+                {
+                    settings.device = Some(snap.source_id.clone());
+                    if let Some(o) = d.saved.get(&snap.source_id) {
+                        settings.offset_ms = *o;
+                        flash(
+                            &mut settings,
+                            format!("Lyrics offset {o:+} ms (saved for this device)"),
+                            FLASH,
+                        );
+                    }
+                }
                 let before = pb.clock.track_key().cloned();
                 pb.clock.observe(&snap, now);
                 let after = pb.clock.track_key().cloned();
@@ -712,6 +791,9 @@ fn ingest(
             }
             EngineEvent::Queue(q) => pb.queue = q,
             EngineEvent::Prepared(SchedulerEvent::Ready { key, timeline, .. }) => {
+                if pb.clock.track_key() == Some(&key) {
+                    pb.announced = None; // new lyrics for the current track
+                }
                 if pb.timelines.insert(key.clone(), timeline).is_none() {
                     pb.inserted.push_back(key);
                 }
@@ -740,12 +822,21 @@ fn ingest(
                 }
             }
             EngineEvent::Status(s) => pb.status = Some(s),
-            EngineEvent::Notice(s) => settings.flash = Some((s, Instant::now())),
+            EngineEvent::Notice(s) => flash(&mut settings, s, Duration::from_secs(3)),
             EngineEvent::Disconnected => {
                 pb.clock.disconnect();
                 pb.status = Some("playback provider disconnected".into());
             }
         }
+    }
+    let current = pb.clock.track_key().cloned();
+    if current.is_some()
+        && current != pb.announced
+        && let Some(tl) = current.as_ref().and_then(|k| pb.timelines.get(k))
+    {
+        let msg = lyrics_badge(tl, lyrics_matches);
+        flash(&mut settings, msg, Duration::from_secs(4));
+        pb.announced = current;
     }
     let generation = pb.clock.generation();
     let playing = pb.clock.is_playing();
@@ -834,12 +925,28 @@ fn input(
         } else {
             "neutral"
         };
-        settings.flash = Some((format!("Lyrics offset {o:+} ms ({label})"), Instant::now()));
+        let mut saved = "";
+        if let Some(dev) = settings.device.clone()
+            && let Ok(mut l) = link.0.try_lock()
+            && let Some(d) = l.devices.as_mut()
+        {
+            d.saved.insert(dev.clone(), o);
+            let _ = d.save.send((dev, o));
+            saved = " · saved for this device";
+        }
+        flash(
+            &mut settings,
+            format!("Lyrics offset {o:+} ms ({label}){saved}"),
+            FLASH,
+        );
     }
     if keys.just_pressed(KeyCode::KeyR) {
         settings.reduced_motion = !settings.reduced_motion;
         let m = if settings.reduced_motion { "on" } else { "off" };
-        settings.flash = Some((format!("Reduced motion {m}"), Instant::now()));
+        flash(&mut settings, format!("Reduced motion {m}"), FLASH);
+    }
+    if keys.just_pressed(KeyCode::KeyL) {
+        send(PlayerCommand::NextLyricsMatch);
     }
     if keys.any_just_pressed([KeyCode::Space, KeyCode::MediaPlayPause]) {
         send(PlayerCommand::TogglePause);
@@ -873,6 +980,7 @@ type TextQ<'w, 's> = Query<
         &'static mut TextColor,
         &'static mut Transform,
         &'static mut Visibility,
+        &'static mut Marked,
     ),
     (
         With<PoolText>,
@@ -888,6 +996,7 @@ type SpanQ<'w, 's> = Query<
         &'static mut TextSpan,
         &'static mut TextFont,
         &'static mut TextColor,
+        &'static mut TextBackgroundColor,
     ),
     (With<PoolSpan>, Without<PoolText>),
 >;
@@ -919,7 +1028,9 @@ type CamQ<'w, 's> = Query<
 
 fn apply(frame: &Frame, pool: &Pool, texts: &mut TextQ, spans: &mut SpanQ, rects: &mut RectQ) {
     for (i, (root, kids)) in pool.texts.iter().enumerate() {
-        let Ok((mut text, mut font, mut tcolor, mut tf, mut vis)) = texts.get_mut(*root) else {
+        let Ok((mut text, mut font, mut tcolor, mut tf, mut vis, mut marked)) =
+            texts.get_mut(*root)
+        else {
             continue;
         };
         let Some(item) = frame.texts.get(i) else {
@@ -950,8 +1061,18 @@ fn apply(frame: &Frame, pool: &Pool, texts: &mut TextQ, spans: &mut SpanQ, rects
         .with_scale(Vec3::splat(item.scale.clamp(0.05, 8.0) * extra_scale))
         .with_rotation(Quat::from_rotation_z(item.rotation));
         *vis = Visibility::Inherited;
+        if marked.0 != item.marked.is_some() {
+            marked.0 = item.marked.is_some();
+        }
         for (k, span_e) in kids.iter().enumerate() {
-            if let Ok((mut span, mut sfont, mut scolor)) = spans.get_mut(*span_e) {
+            if let Ok((mut span, mut sfont, mut scolor, mut sbg)) = spans.get_mut(*span_e) {
+                let bg = match item.marked {
+                    Some(c) if k == 0 => color(c),
+                    _ => Color::NONE,
+                };
+                if sbg.0 != bg {
+                    sbg.0 = bg;
+                }
                 let src = item.spans[k + 1];
                 if span.0 != src.text {
                     span.0.clear();
@@ -1116,6 +1237,26 @@ fn draw(
     }
 }
 
+/// Shift texts with a marked word so that word, not the whole line, sits on
+/// the item's x. Uses the text layout Bevy measured this frame.
+fn centre_marked(
+    mut q: Query<(&Marked, &TextLayoutInfo, &Transform, &mut GlobalTransform), With<PoolText>>,
+) {
+    for (marked, info, tf, mut gt) in &mut q {
+        if !marked.0 {
+            continue;
+        }
+        // Section 0 is the root text, section 1 the first child span.
+        let Some(run) = info.run_geometry.iter().find(|r| r.section_index == 1) else {
+            continue;
+        };
+        let width = info.size.x / info.scale_factor.max(1e-3);
+        let mut t = *tf; // pool texts have no parent: global = local
+        t.translation.x += (width / 2.0 - run.bounds.center().x) * tf.scale.x;
+        *gt = GlobalTransform::from(t);
+    }
+}
+
 fn visual_image(width: u32, height: u32, rgba: Vec<u8>) -> Image {
     Image::new(
         Extent3d {
@@ -1210,7 +1351,7 @@ fn overlay(
     if settings
         .flash
         .as_ref()
-        .is_some_and(|(_, t)| t.elapsed() > Duration::from_secs(2))
+        .is_some_and(|(_, until)| Instant::now() >= *until)
     {
         settings.flash = None;
     }
@@ -1280,10 +1421,12 @@ fn overlay(
                 "timeline {} · {} scenes{}",
                 tl.planner_version,
                 tl.scenes.len(),
-                if tl.estimated_words {
+                if !tl.lyrics_available {
+                    " · no synced lyrics"
+                } else if tl.estimated_words {
                     " · word timing estimated"
                 } else {
-                    ""
+                    " · word timing exact"
                 }
             ));
         }
@@ -1308,7 +1451,7 @@ fn overlay(
         if let Some(s) = &pb.status {
             lines.push(format!("status: {s}"));
         }
-        lines.push("Tab overlay · ←/→ offset · R reduced motion · F11 fullscreen · Space pause · N/P skip · [ ] seek · O/S reorder · Q quit".into());
+        lines.push("Tab overlay · ←/→ offset · R reduced motion · F11 fullscreen · Space pause · N/P skip · [ ] seek · O/S reorder · L lyrics match · Q quit".into());
         Some(lines.join("\n"))
     } else {
         settings.flash.as_ref().map(|(m, _)| m.clone())
