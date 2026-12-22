@@ -22,7 +22,11 @@ SpotVisual is a native Rust desktop app for Linux. It shows song lyrics as full-
 | Area | State |
 |---|---|
 | Offline demo (3 original songs + 1 instrumental, synthesized audio) | ✅ works, no network or credentials |
-| Styles (adaptive, calm, club, karaoke, magazine match cut) and colour themes (vivid, dark, mono) | ✅ unit-tested; karaoke and match cut checked in the demo |
+| Styles (adaptive, calm, club, karaoke, magazine match cut, typewriter, neon, film credits, handwritten) and colour themes (vivid, dark, mono, album cover) | ✅ unit-tested and checked in screenshots; album colours checked with a local cover, not yet with a real Spotify one |
+| Japanese, Korean and Chinese lyrics | ✅ word splitting unit-tested, every new style checked in screenshots |
+| Tap to sync, song offset, on-screen help, sleep timer | ✅ unit-tested and tried with simulated key presses |
+| Keep the screen on while playing | ✅ checked on GNOME (inhibitor taken and released); other desktops untested |
+| Screens card (arrange, scale and switch monitors) | ✅ unit-tested; dragging and the result checked on two virtual monitors, not yet on real ones |
 | Kinetic typography: 8 MVP effects + 5 cross-screen effects, title/ambient | ✅ deterministic, unit-tested |
 | Playback clock (pause/seek/drift/stale/offset) | ✅ unit-tested |
 | LRC (standard + enhanced), word-level JSON, estimated word timing | ✅ unit-tested |
@@ -45,7 +49,7 @@ Rust is pinned by `rust-toolchain.toml` (1.98.0; Bevy 0.20.1 needs ≥ 1.97.1). 
 
 ```bash
 sudo apt install build-essential pkg-config libasound2-dev libudev-dev \
-  libwayland-dev libxkbcommon-dev libvulkan-dev mesa-vulkan-drivers libssl-dev libdbus-1-dev
+  libwayland-dev libxkbcommon-dev libvulkan-dev mesa-vulkan-drivers libssl-dev libdbus-1-dev libfontconfig1-dev
 # optional diagnostics
 sudo apt install vulkan-tools mesa-utils
 ```
@@ -62,7 +66,7 @@ curl -fsSL https://raw.githubusercontent.com/honestyan/SpotVisual/main/install.s
 
 The installer downloads the latest [release](https://github.com/honestyan/SpotVisual/releases), checks its SHA-256 and installs it. `SPOTVISUAL_VERSION=v0.1.0` pins a version and `PREFIX=...` changes the location. To remove it: `curl -fsSL https://raw.githubusercontent.com/honestyan/SpotVisual/main/install.sh | sh -s -- --uninstall`. You can also read [`install.sh`](install.sh) first, or download the archive from the releases page yourself.
 
-The release build runs on desktops that already have Wayland or X11, ALSA/PipeWire and a Vulkan or OpenGL driver; run `spotvisual doctor` to check. MilkDrop modes also need libprojectM 4 (see [projectM](#projectm-milkdrophybrid)). On other architectures, build from source (below).
+The release build runs on desktops that already have Wayland or X11, ALSA/PipeWire and a Vulkan or OpenGL driver; run `spotvisual doctor` to check. Japanese, Korean and Chinese lyrics use the fonts installed on your system (on Ubuntu: `fonts-noto-cjk`). MilkDrop modes also need libprojectM 4 (see [projectM](#projectm-milkdrophybrid)). On other architectures, build from source (below).
 
 **Other packages** (from version 0.3.0, on the [releases page](https://github.com/honestyan/SpotVisual/releases)):
 
@@ -86,6 +90,10 @@ Run `spotvisual` with no arguments (or use the SpotVisual entry in the app menu)
 * **Spotify:** paste the Client ID of your own Spotify app (created in the [developer dashboard](https://developer.spotify.com/dashboard) with the redirect URI `http://127.0.0.1:8888/callback`), then press *Log in with Spotify*. You sign in on Spotify's own page in your browser; SpotVisual only receives the authorization code on `127.0.0.1`, and the refresh token goes to the system keyring. *Log out* removes it; *Change app ID* lets you enter a different Client ID.
 * **Play:** *Other players* follows any other media player (see [Other media players](#other-media-players-mpris)). *Spotify (now playing)* follows your Spotify playback (title and ambient or MilkDrop visuals; see [Spotify](#spotify-official-metadata-only)), *Choose playlist…* opens a file chooser for a local playlist (see [Local playlists](#local-playlists)), and *Demo* plays the built-in demo.
 * **Visuals:** lyrics, lyrics with MilkDrop behind them, or MilkDrop alone (the last two need projectM, see below); one screen, one picture across all screens, or a separate picture per screen; style, effect mix and colours (see [Styles and colours](#styles-and-colours)); fullscreen and reduced motion.
+
+* **Sleep timer:** pauses the song after the chosen time (see [Screen and sleep timer](#screen-and-sleep-timer)).
+* **Screens:** a map of your monitors (see [Arranging screens](#arranging-screens)).
+* **Check for updates:** when the home screen opens, SpotVisual asks GitHub for the latest version number and shows a button to its page if it is newer. It never downloads or installs anything. Click to turn it off, or set `check = false` under `[updates]`.
 
 Esc returns from the visualizer to the home screen. The Client ID, playlist and display choices are saved in `~/.config/spotvisual/app-state.toml`. A Client ID set by `SPOTIFY_CLIENT_ID` or `config.toml` takes precedence.
 
@@ -122,21 +130,25 @@ spotvisual bench [--iterations 200]          # procedural planning benchmark
 
 | Key | Action |
 |---|---|
-| Esc | leave fullscreen |
+| H or ? | show or hide all keys on the screen |
+| Esc | back to the home screen, or leave fullscreen |
 | F11 | toggle fullscreen |
 | Q | quit |
 | Tab | diagnostics overlay (FPS, frame p50/p95, clock, queue readiness, displays) |
 | ← / → | visual lyrics offset −/+ 20 ms (Shift: 100 ms); the label says "earlier" or "later" |
+| Ctrl + ← / → | the same, for this song only (remembered in `song-offsets.toml`) |
+| T | sleep timer: 15, 30, 45, 60, 90, 120 minutes, off |
+| W | tap to sync (see [below](#tap-to-sync)) |
 | R | toggle reduced motion |
 | V | next style; also saved as the home-screen choice |
 | C | next colours; also saved as the home-screen choice |
 | L | Spotify and other players: use the next lyrics match for this track (remembered) |
 | Space / media Play | play/pause (demo, local, other players; Spotify needs Premium) |
 | N / P, media Next / Previous | next / previous (demo, local, other players; Spotify needs Premium) |
-| [ / ] | seek −5 s / +5 s (demo, local, other players) |
+| [ / ] | seek −5 s / +5 s (demo, local, other players; Spotify needs Premium) |
 | O / S | reorder the queue: rotate upcoming / swap the next two (demo/local) |
 
-Spotify playback is controlled only when you press these keys, through the official Web API.
+Spotify playback is controlled only when you press these keys or the sleep timer you set ends, through the official Web API.
 
 ## Styles and colours
 
@@ -145,10 +157,28 @@ Pick a **Style** and **Colours** on the home screen, press **V** and **C** durin
 * `adaptive` (default) mixes effects by line density, repetition and emphasis, with karaoke and match cut lines at random among them. It also follows the song: lines that come back as a group are treated as the chorus, which gets the bigger effects and the same look every time, while verses stay calmer. Songs without such repeats use the plain mix. `calm` keeps to slow editorial effects. `energetic` ("Club" on the home screen) favours punchy ones.
 * `karaoke`: one steady line at a time. The sung word is highlighted, a rule follows the singing and the next line is previewed below. The palette stays the same for the whole song.
 * `match_cut`: a text match cut in the style of a printed magazine. A paragraph of the song's own lines, in a serif face, has the sung word under a highlighter in the centre. The title and artist run up the side as a vertical headline, with small print around them, and the print blurs toward the edges. Every word cuts to a new layout, with its own slight tilt and zoom, that has the next word in the same spot. In `shared-canvas` the other monitors show the headline and more of the text. The paper never flashes, and reduced motion removes the tilt and zoom. Themes change the paper: `vivid` is white stock with a yellow marker, `dark` is a night page, `mono` marks words in black.
+* `typewriter`: letters are typed in time with the singing and finished lines move up the page.
+* `neon`: a sign whose tubes light up word by word.
+* `credits` ("Film credits"): the whole song on one slow roll, with the sung line in the middle.
+* `handwritten`: written letter by letter on ruled paper.
 * **Mix:** for the first three styles, click an effect group on the home screen to use it more, and again to turn it off. In `config.toml`: `effects = { match_cut = "more", tunnel = "off" }` under `[visualizer]`.
-* Themes: `vivid` (saturated posters), `dark` (light and neon text on dark), `mono` (black, white, grey).
+* Themes: `vivid` (saturated posters), `dark` (light and neon text on dark), `mono` (black, white, grey), `album` (made from the song's cover).
+
+Each song opens with a title card when there is time before the first line, and closes with its title. A song without synced lyrics gets a show made of its title and artists.
+
+**Album cover colours** come from Spotify's cover address (its smallest image), a cover file that a media player reports, or `cover`, `folder` or `front` (`.jpg`, `.png`) beside a local song. The cover is loaded only while this theme is on. It is never shown or saved, and only `i.scdn.co` is contacted. Spotify's [design guidelines](https://developer.spotify.com/documentation/design) allow taking a background colour from artwork.
 
 The background leans slightly toward the accent colour on each beat: audio onsets for local files, sung words for Spotify (SpotVisual has no Spotify audio). It is off in reduced motion and in karaoke and match cut.
+
+## Tap to sync
+
+When the words of a song do not land where they are sung, time them yourself. Press **W** during a song that has synced lines. Tap **Space** each time the marked word is sung. **Backspace** starts the line again, **Delete** forgets all taps for the song, **W** saves and **Esc** leaves without saving. Lines you do not tap keep their old timing, so you can do one verse now and the rest later. The times are kept in `tapped-words.json` in the data folder, without the text of the lyrics, and are used whenever the same lyrics play again.
+
+## Screen and sleep timer
+
+The screen stays on while music plays and may turn off again when you pause. SpotVisual asks the desktop for this and changes no settings. `keep_awake = false` under `[visualizer]` turns it off.
+
+The sleep timer pauses the music after the chosen time, and then the screen may turn off. Set it on the home screen, with **T** during a song, or with `sleep_timer_min`. For Spotify, pausing needs Premium.
 
 ## Offset sign
 
@@ -210,11 +240,11 @@ Cache identity: `track key + lyrics source revision + schema version + planner v
 
 ## Motion design
 
-Original effects: punch zoom, word focus, editorial highlight (three-colour spans), grapheme-safe letter focus, repetition wall (bounded tiles), geometry tunnel, motion trails (computed from time, so seeking is deterministic), gradient/invert, karaoke and magazine match cut. Cross-screen effects: drop, rise, slide, seam span, bounce. Title and ambient scenes cover intros, gaps and tracks with no lyrics.
+Original effects: punch zoom, word focus, editorial highlight (three-colour spans), grapheme-safe letter focus, repetition wall (bounded tiles), geometry tunnel, motion trails (computed from time, so seeking is deterministic), gradient/invert, karaoke, magazine match cut, typewriter, neon, film credits and handwriting. Cross-screen effects: drop, rise, slide, seam span, bounce. Title and ambient scenes cover intros, gaps and tracks with no lyrics.
 
 The planner avoids repeating either of the last two effects. It picks effects from line density, repetition, emphasis and duration. Background colour changes at most once every 700 ms and always cross-fades, so the screen never strobes. Palettes keep ≥ 4.5:1 contrast. Reduced motion turns off scale punches, trails, scrolling and travel. Audio features (RMS/onset from the local player's own PCM) only add a small, clamped scale accent and the background pulse described under Styles. SpotVisual makes no beat-sync claims.
 
-The bundled fonts are Inter (SIL OFL 1.1, `assets/fonts/OFL.txt`) and, for the match-cut pages, Playfair Display (SIL OFL 1.1, `assets/fonts/OFL-PlayfairDisplay.txt`). They are embedded in the binary.
+The bundled fonts are Inter, Playfair Display (match cut and film credits), Courier Prime (typewriter), Tilt Neon (neon) and Caveat (handwritten), all under SIL OFL 1.1. They are embedded in the binary. Characters they lack, such as Japanese, Korean and Chinese, come from the fonts on your system.
 
 ## Multi-monitor and the shared canvas
 
@@ -224,7 +254,18 @@ The bundled fonts are Inter (SIL OFL 1.1, `assets/fonts/OFL.txt`) and, for the m
 
 Coordinates are documented in `crates/spotvisual-core/src/topology.rs`: global layout is in logical px with +y down, the world has +y up with its origin at the canvas centre, and each output converts to physical pixels only at its own viewport. Topology validation rejects overlaps, duplicate IDs and bad sizes, and normalizes negative origins. `bezel_gap` adds virtual space between displays. Routes only run through the shared edge of adjacent displays, never through empty canvas. With one display, or when no route exists, the effects fall back to in-screen variants. The choreography is planned in normalized form, so rearranging monitors never invalidates cached timelines.
 
-**GNOME/Wayland notes.** Windows request `BorderlessFullscreen` on an explicit monitor, and SpotVisual never relies on `set_outer_position`. The first window is pinned to its monitor too: Wayland reports no primary monitor, and two fullscreen windows on one output would hide one of them and stall vsync. On the test machine GNOME reported the real arrangement (HDMI-1 at 0,0, eDP-1 at 290,1080), and words crossed the physical seam correctly. Other compositors may not report true monitor positions. If the detected layout is wrong, set it by hand:
+### Arranging screens
+
+The home screen shows your monitors on a map. Use it when the detected positions or sizes do not match your desk:
+
+* Drag a screen to where it stands. Edges snap together, and a gap stays a gap.
+* *Scale* makes the text on a screen larger or smaller next to the others, for example when one has much smaller pixels.
+* *Move* shifts it by 10 px for fine tuning, and *On* leaves a screen out.
+* *Use detected layout* goes back to what the desktop reports.
+
+The arrangement is saved by monitor name and takes precedence over `[[shared_canvas.displays]]`.
+
+**GNOME/Wayland notes.** Windows request `BorderlessFullscreen` on an explicit monitor, and SpotVisual never relies on `set_outer_position`. The first window is pinned to its monitor too: Wayland reports no primary monitor, and two fullscreen windows on one output would hide one of them and stall vsync. On the test machine GNOME reported the real arrangement (HDMI-1 at 0,0, eDP-1 at 290,1080), and words crossed the physical seam correctly. Other compositors may not report true monitor positions. If the detected layout is wrong, arrange the screens on the home screen, or set it by hand:
 
 ```toml
 [visualizer]
@@ -252,7 +293,7 @@ Consumer 60 Hz displays are not frame-locked. Two windows may present one or mor
 1. Create an app at <https://developer.spotify.com/dashboard> (you do this yourself). Check the access tier, Premium requirements, allowed users and enabled endpoints.
 2. Register the redirect URI `http://127.0.0.1:8888/callback` (an IP address, not `localhost`).
 3. `export SPOTIFY_CLIENT_ID=<your client id>`. This is a public client ID; no client secret is used.
-4. `spotvisual auth spotify` opens the browser for the PKCE (S256) flow, with scopes `user-read-playback-state` and `user-modify-playback-state`; the second is used only when you press play/pause/next/previous. The refresh token goes to the system keyring. If no keyring is available, set `spotify.token_store = "file"` to opt in to a 0600 file. Tokens, the verifier and the callback code are never logged.
+4. `spotvisual auth spotify` opens the browser for the PKCE (S256) flow, with scopes `user-read-playback-state` and `user-modify-playback-state`; the second is used only when you press a playback key or the sleep timer ends. The refresh token goes to the system keyring. If no keyring is available, set `spotify.token_store = "file"` to opt in to a 0600 file. Tokens, the verifier and the callback code are never logged.
 5. `spotvisual auth status`, `spotvisual inspect --provider spotify`, `spotvisual auth logout`.
 
 ### Spotify policy
@@ -345,14 +386,15 @@ Diagnostics for screenshots and recordings: `SPOTVISUAL_SCREENSHOT_DIR=<dir>` sa
 
 * **Black window or llvmpipe:** run `spotvisual doctor` and make sure `mesa-vulkan-drivers` is installed. `WGPU_BACKEND=gl` forces OpenGL.
 * **No audio:** use `--mute` to run on the internal clock. Check `wpctl status`.
-* **Shared canvas misaligned:** set `[[shared_canvas.displays]]` bounds and `[[displays]] monitor` by hand (see above).
+* **Boxes instead of Japanese, Korean or Chinese text:** install a font for them, for example `sudo apt install fonts-noto-cjk`.
+* **Shared canvas misaligned:** arrange the screens on the home screen, or set `[[shared_canvas.displays]]` bounds and `[[displays]] monitor` by hand (see above).
 * **Corrupt cache:** it is moved aside automatically (`timelines.corrupt-<time>`). `spotvisual cache clear --yes` empties it.
 * **Logs:** `SPOTVISUAL_LOG=debug`. Logs never contain tokens or full lyrics.
 * **Lyrics timing reports:** set `[diagnostics] session_log = true`. SpotVisual then appends one JSON object per line to `session-log.jsonl` (path in `spotvisual doctor`): the lyric timing source of each track, how far Spotify's reported position drifted between polls, offset changes, lyric failures and provider errors. It logs track IDs, not titles, and nothing leaves your machine. Attach it to a bug report after reading it.
 
 ## Licenses
 
-Code: MIT ([LICENSE-MIT](LICENSE-MIT)) OR Apache-2.0 ([LICENSE-APACHE](LICENSE-APACHE)), at your option. Fonts: SIL OFL 1.1 (`assets/fonts/OFL.txt`, `assets/fonts/OFL-PlayfairDisplay.txt`). Every lyric fixture and the demo audio are original works made for this project.
+Code: MIT ([LICENSE-MIT](LICENSE-MIT)) OR Apache-2.0 ([LICENSE-APACHE](LICENSE-APACHE)), at your option. Fonts: SIL OFL 1.1 (`assets/fonts/OFL*.txt`). Every lyric fixture and the demo audio are original works made for this project.
 
 ## Contributing
 
