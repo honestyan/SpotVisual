@@ -1,6 +1,7 @@
 //! Provider interfaces. Object-safe (via `async_trait`) so the app can choose
 //! providers at runtime. Provider-specific details never leak into core models.
 
+use crate::local::PlayerCommand;
 use async_trait::async_trait;
 use spotvisual_core::lyrics::{LyricsError, TimedLyrics};
 use spotvisual_core::{PlaybackSnapshot, QueueSnapshot, Track};
@@ -29,6 +30,10 @@ pub enum PlaybackError {
 pub trait PlaybackProvider: Send + Sync {
     async fn current(&self) -> Result<PlaybackSnapshot, PlaybackError>;
     async fn queue(&self) -> Result<QueueSnapshot, PlaybackError>;
+    /// Remote control on a key press. Commands the provider lacks are ignored.
+    async fn control(&self, _cmd: &PlayerCommand) -> Result<(), PlaybackError> {
+        Ok(())
+    }
 }
 
 #[async_trait]

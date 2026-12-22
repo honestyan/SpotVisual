@@ -40,6 +40,16 @@ impl WatchConfig {
             disconnect_after: 3,
         }
     }
+    /// Local D-Bus calls. Polls often because players refresh their position
+    /// rarely, and only a fresh reading is exact.
+    pub fn mpris() -> Self {
+        Self {
+            active_poll: Duration::from_millis(200),
+            idle_poll: Duration::from_secs(1),
+            queue_poll: Duration::from_secs(3_600),
+            disconnect_after: 3,
+        }
+    }
     pub fn spotify(playback_poll_ms: u64, queue_poll_ms: u64) -> Self {
         Self {
             active_poll: Duration::from_millis(playback_poll_ms.max(1_000)),

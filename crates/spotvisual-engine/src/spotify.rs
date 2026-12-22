@@ -707,6 +707,10 @@ impl PlaybackProvider for SpotifyClient {
             generation: 0,
         })
     }
+
+    async fn control(&self, cmd: &PlayerCommand) -> Result<(), PlaybackError> {
+        SpotifyClient::control(self, cmd).await
+    }
 }
 
 #[cfg(test)]
