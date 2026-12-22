@@ -1190,7 +1190,7 @@ fn draw(
     (display, serif): (Res<FontHandle>, Res<SerifHandle>),
     mut paper: ResMut<Paper>,
 ) {
-    paper.0 = false;
+    paper.0 = 0.0;
     let (display, serif) = (
         FontSource::from(display.0.clone()),
         FontSource::from(serif.0.clone()),
@@ -1305,7 +1305,7 @@ fn draw(
             _ => compose::idle_frame(title.as_deref(), &waiting, vp),
         };
         tracing::trace!(pos = ?pos, effect = ?frame.effect, texts = frame.texts.len(), "draw");
-        paper.0 |= frame.paper;
+        paper.0 = paper.0.max(frame.paper);
         apply(
             &frame,
             &st.pools[s.pool],
@@ -1376,9 +1376,9 @@ fn paper_image() -> Image {
     visual_image(w, h, rgba)
 }
 
-/// Whether the current frame is printed on paper.
+/// How much of the current frame is printed on paper (0..1).
 #[derive(Resource, Default)]
-struct Paper(bool);
+struct Paper(f32);
 
 fn update_paper(
     paper: Res<Paper>,
@@ -1392,7 +1392,8 @@ fn update_paper(
         else {
             continue;
         };
-        *vis = if paper.0 {
+        sprite.color = Color::WHITE.with_alpha(paper.0);
+        *vis = if paper.0 > 0.0 {
             Visibility::Inherited
         } else {
             Visibility::Hidden
