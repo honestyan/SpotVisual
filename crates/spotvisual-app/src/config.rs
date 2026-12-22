@@ -62,6 +62,10 @@ pub struct Visualizer {
     pub effects: EffectMix,
     pub offset_ms: i64,
     pub background_fps: u32,
+    /// Keep the screen on while music plays.
+    pub keep_awake: bool,
+    /// Pause the music after this many minutes (0 = never).
+    pub sleep_timer_min: u32,
 }
 
 impl Default for Visualizer {
@@ -78,7 +82,22 @@ impl Default for Visualizer {
             effects: EffectMix::default(),
             offset_ms: 0,
             background_fps: 30,
+            keep_awake: true,
+            sleep_timer_min: 0,
         }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Updates {
+    /// Ask GitHub, when the home screen opens, whether a newer version is out.
+    pub check: bool,
+}
+
+impl Default for Updates {
+    fn default() -> Self {
+        Self { check: true }
     }
 }
 
@@ -255,6 +274,7 @@ pub struct Config {
     pub mpris: Mpris,
     pub ai: Ai,
     pub diagnostics: Diagnostics,
+    pub updates: Updates,
     pub shared_canvas: SharedCanvas,
     pub displays: Vec<Display>,
 }
@@ -322,6 +342,9 @@ impl Config {
         {
             bail!("visualizer fps out of range");
         }
+        if self.visualizer.sleep_timer_min > 24 * 60 {
+            bail!("visualizer.sleep_timer_min must be at most 1440");
+        }
         if self.visualizer.offset_ms.abs() > 10_000 {
             bail!("visualizer.offset_ms must be within ±10000");
         }
@@ -377,6 +400,10 @@ pub struct Paths {
     pub lyrics_choices: PathBuf,
     /// Lyrics offset remembered per Spotify playback device.
     pub device_offsets: PathBuf,
+    /// Lyrics offset remembered per track.
+    pub song_offsets: PathBuf,
+    /// Word times tapped by the user (no lyrics text).
+    pub taps: PathBuf,
     pub session_log: PathBuf,
 }
 
@@ -394,6 +421,8 @@ pub fn paths() -> Result<Paths> {
         lyrics_dir: dirs.config_dir().join("lyrics"),
         lyrics_choices: dirs.data_local_dir().join("lyrics-choices.json"),
         device_offsets: dirs.config_dir().join("device-offsets.toml"),
+        song_offsets: dirs.data_local_dir().join("song-offsets.toml"),
+        taps: dirs.data_local_dir().join("tapped-words.json"),
         session_log: dirs
             .state_dir()
             .unwrap_or(dirs.data_local_dir())

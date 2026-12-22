@@ -11,18 +11,22 @@ use bevy::camera::visibility::RenderLayers;
 use bevy::prelude::*;
 use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
 use bevy::sprite::Anchor;
-use bevy::text::{FontSource, LineHeight, TextBackgroundColor, TextLayoutInfo};
+use bevy::text::{FontSource, FontWeight, LineHeight, TextLayoutInfo};
 use bevy::window::{
     Monitor, MonitorSelection, PresentMode, PrimaryWindow, WindowMode, WindowRef, WindowResolution,
 };
 use bevy::winit::{UpdateMode, WinitSettings};
 use spotvisual_core::clock::{ClockConfig, PlaybackClock};
-use spotvisual_core::compose::{self, ComposeOptions, Frame, MAX_RECTS, MAX_TEXTS, Rgba, Viewport};
+use spotvisual_core::compose::{
+    self, ComposeOptions, Face, Frame, MAX_RECTS, MAX_TEXTS, Rgba, Viewport,
+};
 use spotvisual_core::planner::{PlannerConfig, Preset, Theme, restyle};
-use spotvisual_core::timeline::Timeline;
-use spotvisual_core::topology::{DisplaySpec, DisplayTopology, GlobalRect, Rotation};
-use spotvisual_core::{DisplayProfile, PreparationState, QueueSnapshot, TrackKey};
+use spotvisual_core::taps::{Tapper, Taps};
+use spotvisual_core::timeline::{Effect, Palette, Timeline};
+use spotvisual_core::topology::{DisplaySpec, DisplayTopology, GlobalRect, Rotation, ScreenSetup};
+use spotvisual_core::{DisplayProfile, PreparationState, QueueSnapshot, Track, TrackKey};
 use spotvisual_engine::audio::{Analyzer, AudioFeatures};
+use spotvisual_engine::awake::KeepAwake;
 use spotvisual_engine::local::PlayerCommand;
 use spotvisual_engine::scheduler::SchedulerEvent;
 use spotvisual_engine::watcher::EngineEvent;
@@ -32,6 +36,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod home;
+mod screens;
 
 pub use home::{
     Backend, Choices, HomeStatus, Session, Source, SpotifyStatus, StartRequest, VisualChoice,
@@ -41,6 +46,7 @@ pub use home::{
 const MAX_TIMELINES: usize = 12;
 /// Largest font size rasterized directly (logical px).
 const MAX_RASTER_PX: f32 = 384.0;
+const WIDE_RASTER_PX: f32 = 192.0;
 /// Must stay below 64: `RenderLayers::layer` is const-limited to one inline block.
 const OVERLAY_LAYER_BASE: usize = 32;
 
@@ -59,6 +65,10 @@ pub struct RenderConfig {
     pub displays: Vec<DisplayProfile>,
     /// Manual arrangement for the shared canvas (logical px, y down).
     pub topology_override: Option<Vec<DisplaySpec>>,
+    /// Monitors as arranged on the home screen; missing ones as detected.
+    pub screens: Vec<ScreenSetup>,
+    /// Multi-monitor layouts use every monitor that is on.
+    pub all_monitors: bool,
     pub bezel_gap: f32,
     pub global_offset_ms: i64,
     pub reduced_motion: bool,
@@ -78,6 +88,10 @@ pub struct RenderConfig {
     pub lyrics_matches: bool,
     /// Style and colours the engine plans with; V and C change them live.
     pub style: PlannerConfig,
+    /// Keep the screen on while music plays.
+    pub keep_awake: bool,
+    /// Pause the music after this many minutes (0 = never).
+    pub sleep_timer_min: u32,
 }
 
 pub struct EngineLink {
@@ -87,14 +101,27 @@ pub struct EngineLink {
     /// projectM layer for milkdrop/hybrid modes.
     pub visual: Option<VisualLayer>,
     /// Remembered lyric offset per playback device (Spotify).
-    pub devices: Option<DeviceOffsets>,
+    pub devices: Option<Saved<i64>>,
+    /// Remembered lyric offset per track, added to the other offsets.
+    pub songs: Option<Saved<i64>>,
+    /// Word times tapped by the user, per track.
+    pub taps: Option<Saved<Taps>>,
+    /// Requests for album cover colours; answered by `EngineEvent::Cover`.
+    pub covers: Option<Sender<Track>>,
 }
 
-/// Lyric offsets by playback source ID. The renderer updates `saved` and
+/// Remembered values by device or track. The renderer updates `saved` and
 /// sends each change to `save`; the receiver persists it off the render thread.
-pub struct DeviceOffsets {
-    pub saved: HashMap<String, i64>,
-    pub save: Sender<(String, i64)>,
+pub struct Saved<T> {
+    pub saved: HashMap<String, T>,
+    pub save: Sender<(String, T)>,
+}
+
+impl<T: Clone> Saved<T> {
+    fn set(&mut self, key: String, value: T) {
+        self.saved.insert(key.clone(), value.clone());
+        let _ = self.save.send((key, value));
+    }
 }
 
 /// Bridge to the projectM visualizer thread.
@@ -142,6 +169,9 @@ fn idle_link() -> EngineLink {
         analyzer: None,
         visual: None,
         devices: None,
+        songs: None,
+        taps: None,
+        covers: None,
     }
 }
 
@@ -158,19 +188,29 @@ struct Cfg(RenderConfig);
 #[derive(Resource)]
 struct FontHandle(Handle<Font>);
 
-/// Print face for the match cut (Playfair Display, OFL).
+/// One font per [`Face`], in the order of `Face::ALL` (all OFL).
 #[derive(Resource)]
-struct SerifHandle(Handle<Font>);
+struct Faces([FontSource; Face::ALL.len()]);
 
 #[derive(Resource)]
 struct PaperTexture(Handle<Image>);
 
 const SERIF_FONT: &[u8] = include_bytes!("../../../assets/fonts/PlayfairDisplay.ttf");
+const TYPEWRITER_FONT: &[u8] = include_bytes!("../../../assets/fonts/CourierPrime-Bold.ttf");
+const HAND_FONT: &[u8] = include_bytes!("../../../assets/fonts/Caveat.ttf");
+const NEON_FONT: &[u8] = include_bytes!("../../../assets/fonts/TiltNeon.ttf");
 
 #[derive(Resource)]
 struct Playback {
     clock: PlaybackClock,
+    /// As planned by the engine.
+    raw: HashMap<TrackKey, Arc<Timeline>>,
+    /// In the current style, with tapped words and cover colours.
     timelines: HashMap<TrackKey, Arc<Timeline>>,
+    covers: HashMap<TrackKey, Vec<Palette>>,
+    cover_asked: Option<TrackKey>,
+    /// Track whose successor was announced.
+    next_shown: Option<TrackKey>,
     inserted: VecDeque<TrackKey>,
     states: HashMap<TrackKey, (PreparationState, Option<String>)>,
     queue: QueueSnapshot,
@@ -184,7 +224,10 @@ struct Playback {
 
 #[derive(Resource)]
 struct Settings {
+    /// Offset for everything, or for this device when those are saved.
     offset_ms: i64,
+    /// Added for the current track only.
+    song_offset_ms: i64,
     reduced_motion: bool,
     overlay: bool,
     /// Short message and when it disappears.
@@ -193,7 +236,77 @@ struct Settings {
     /// Current playback device, when per-device offsets are on.
     device: Option<String>,
     style: PlannerConfig,
+    help: bool,
+    timer: SleepTimer,
+    tap: Option<Tapping>,
 }
+
+impl Settings {
+    fn total_offset(&self) -> i64 {
+        self.offset_ms + self.song_offset_ms
+    }
+}
+
+/// Pauses the music and lets the screen go off after a while.
+#[derive(Default)]
+struct SleepTimer {
+    minutes: u32,
+    ends: Option<Instant>,
+    warned: bool,
+    /// Ran out: the screen may sleep even if the pause request fails.
+    done: bool,
+}
+
+impl SleepTimer {
+    const STEPS: [u32; 7] = [0, 15, 30, 45, 60, 90, 120];
+    const WARNING: Duration = Duration::from_secs(60);
+
+    fn new(minutes: u32, now: Instant) -> Self {
+        Self {
+            minutes,
+            ends: (minutes > 0).then(|| now + Duration::from_secs(u64::from(minutes) * 60)),
+            ..default()
+        }
+    }
+
+    /// The next longer time, or off after the longest.
+    fn next(&self, now: Instant) -> Self {
+        let minutes = Self::STEPS.into_iter().find(|m| *m > self.minutes);
+        Self::new(minutes.unwrap_or(0), now)
+    }
+
+    fn label(&self) -> String {
+        match self.minutes {
+            0 => "Sleep timer off".into(),
+            m => format!("Sleep timer: pause in {m} minutes"),
+        }
+    }
+}
+
+/// Tap to sync in progress.
+struct Tapping {
+    track: TrackKey,
+    tapper: Tapper,
+    /// Playback generation, to notice jumps.
+    generation: u64,
+}
+
+const HELP: &str = "KEYS
+
+Space   play / pause          N / P   next / previous song
+[ / ]   back / forward 5 s        F11   fullscreen
+Esc   back        Q   quit
+
+V   next style        C   next colours        R   reduced motion
+T   sleep timer: pause the song later
+W   tap to sync: time every word yourself
+
+\u{2190} / \u{2192}   lyrics later / earlier (Shift: bigger step)
+Ctrl + \u{2190} / \u{2192}   the same, for this song only
+L   try another lyrics match
+
+Tab   technical details        O / S   reorder the queue
+H   close this help";
 
 const FLASH: Duration = Duration::from_secs(2);
 
@@ -285,6 +398,9 @@ struct PoolRect;
 #[derive(Component)]
 struct OverlayText;
 
+#[derive(Component)]
+struct OverlayBack;
+
 fn color(c: Rgba) -> Color {
     Color::srgba(c.r, c.g, c.b, c.a)
 }
@@ -313,20 +429,52 @@ fn settings_from(cfg: &RenderConfig) -> Settings {
         fullscreen: cfg.fullscreen,
         device: None,
         style: cfg.style.clone(),
+        song_offset_ms: 0,
+        help: false,
+        timer: SleepTimer::new(cfg.sleep_timer_min, Instant::now()),
+        tap: None,
     }
 }
 
-/// The timeline in the wanted style. The engine keeps planning in the style
-/// it started with; planning again takes well under a millisecond.
-fn in_style(tl: Arc<Timeline>, style: &PlannerConfig) -> Arc<Timeline> {
-    if tl.config_hash == style.hash() {
-        return tl;
+/// The engine's timeline in the wanted style, with the user's own word times
+/// and the colours of the cover. The engine keeps planning in the style it
+/// started with; planning again takes well under a millisecond.
+fn styled(
+    raw: &Arc<Timeline>,
+    style: &PlannerConfig,
+    taps: Option<&Taps>,
+    cover: Option<&[Palette]>,
+) -> Arc<Timeline> {
+    let taps = taps.filter(|t| t.source == raw.source_fingerprint && !t.lines.is_empty());
+    let cover = cover.filter(|_| style.theme == Theme::Album);
+    if taps.is_none() && cover.is_none() && raw.config_hash == style.hash() {
+        return raw.clone();
     }
-    match restyle(&tl, style) {
+    let mut tl = Timeline::clone(raw);
+    if let Some(t) = taps {
+        tl.lines = t.apply(&raw.lines);
+    }
+    match restyle(&tl, style, cover) {
         Ok(t) => Arc::new(t),
         Err(e) => {
             tracing::warn!("could not change the style: {e}");
-            tl
+            raw.clone()
+        }
+    }
+}
+
+impl Playback {
+    /// Plan the loaded timelines (or only `only`) again.
+    fn restyle(&mut self, only: Option<&TrackKey>, style: &PlannerConfig, link: &EngineLink) {
+        for (key, raw) in &self.raw {
+            if only.is_some_and(|o| o != key) {
+                continue;
+            }
+            let taps = link.taps.as_ref();
+            let taps = taps.and_then(|t| t.saved.get(&key.to_string()));
+            let cover = self.covers.get(key).map(Vec::as_slice);
+            let tl = styled(raw, style, taps, cover);
+            self.timelines.insert(key.clone(), tl);
         }
     }
 }
@@ -339,6 +487,10 @@ fn next_of<T: Copy + PartialEq>(all: &[T], current: T) -> T {
 fn new_playback() -> Playback {
     Playback {
         clock: PlaybackClock::new(ClockConfig::default()),
+        raw: HashMap::new(),
+        covers: HashMap::new(),
+        cover_asked: None,
+        next_shown: None,
         timelines: HashMap::new(),
         inserted: VecDeque::new(),
         states: HashMap::new(),
@@ -450,6 +602,10 @@ fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) 
     .init_resource::<Stages>()
     .init_resource::<Stats>()
     .init_resource::<Paper>()
+    .insert_resource(Awake {
+        screen: KeepAwake::start(),
+        held: false,
+    })
     .add_systems(
         Startup,
         move |mut fonts: ResMut<Assets<Font>>,
@@ -459,11 +615,17 @@ fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) 
                 .clone()
                 .map(|b| fonts.add(Font::from_bytes(b)))
                 .unwrap_or_default();
+            let mut add =
+                |bytes: &[u8]| FontSource::from(fonts.add(Font::from_bytes(bytes.to_vec())));
+            commands.insert_resource(Faces([
+                FontSource::from(handle.clone()),
+                add(SERIF_FONT),
+                add(TYPEWRITER_FONT),
+                add(HAND_FONT),
+                add(NEON_FONT),
+            ]));
             commands.insert_resource(FontHandle(handle));
             commands.insert_resource(PaperTexture(images.add(paper_image())));
-            commands.insert_resource(SerifHandle(
-                fonts.add(Font::from_bytes(SERIF_FONT.to_vec())),
-            ));
             if let Some(layer) = visual.take() {
                 let image = images.add(visual_image(2, 2, vec![0; 16]));
                 commands.insert_resource(Visual {
@@ -482,6 +644,7 @@ fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) 
             handle_monitor_changes,
             ingest,
             input,
+            sleep_and_wake,
             draw,
             update_visual,
             update_paper,
@@ -494,7 +657,7 @@ fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) 
     // measured text and lands before rendering.
     app.add_systems(
         PostUpdate,
-        apply_measured
+        (apply_measured, fit_overlay_back)
             .after(bevy::sprite::update_text2d_layout)
             .after(bevy::transform::TransformSystems::Propagate),
     );
@@ -583,45 +746,55 @@ fn spawn_overlay(commands: &mut Commands, layer: usize, font: &Handle<Font>) -> 
             Text2d::new(""),
             TextFont::from(font.clone()).with_font_size(FontSize::Px(18.0)),
             TextColor(Color::WHITE),
-            // Readable on light backgrounds too (paper, vivid palettes).
-            TextBackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.7)),
             Anchor::TOP_LEFT,
             RenderLayers::layer(layer),
             Transform::from_xyz(0.0, 0.0, 900.0),
             Visibility::Hidden,
+            // Readable on light backgrounds too (paper, vivid palettes). A
+            // TextBackgroundColor has the depth of its text and can cover it.
+            children![(
+                OverlayBack,
+                Sprite::from_color(Color::srgba(0.0, 0.0, 0.0, 0.7), Vec2::ZERO),
+                Anchor::TOP_LEFT,
+                RenderLayers::layer(layer),
+                Transform::from_xyz(-8.0, 6.0, -1.0),
+            )],
         ))
         .id()
 }
 
-/// Topology from real monitors (logical = physical / scale) for the stages.
+/// Fit the dark plate behind the overlay to its text.
+fn fit_overlay_back(
+    texts: Query<(&TextLayoutInfo, &Children), With<OverlayText>>,
+    mut plates: Query<&mut Sprite, With<OverlayBack>>,
+) {
+    for (layout, children) in &texts {
+        for child in children {
+            if let Ok(mut plate) = plates.get_mut(*child) {
+                let size = layout.size / layout.scale_factor.max(0.1);
+                plate.custom_size = Some(size + Vec2::new(16.0, 12.0));
+            }
+        }
+    }
+}
+
+/// Topology of the stages' monitors as arranged by the user, else as detected.
 fn topology_from_monitors(
     monitors: &[(Entity, Monitor)],
     stages: &[Stage],
-    gap: f32,
+    cfg: &RenderConfig,
 ) -> Option<DisplayTopology> {
+    let plain: Vec<Monitor> = monitors.iter().map(|(_, m)| m.clone()).collect();
+    let arranged = screens::arrange(&plain, &cfg.screens);
     let specs: Vec<DisplaySpec> = stages
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            let m = s
+            let at = s
                 .monitor
-                .and_then(|e| monitors.iter().find(|(me, _)| *me == e))
-                .map(|(_, m)| m);
-            match m {
-                Some(m) => {
-                    let sf = m.scale_factor.max(0.1) as f32;
-                    DisplaySpec {
-                        id: format!("{i}:{}", m.name.clone().unwrap_or_default()),
-                        bounds: GlobalRect {
-                            x: m.physical_position.x as f32 / sf,
-                            y: m.physical_position.y as f32 / sf,
-                            w: m.physical_width as f32 / sf,
-                            h: m.physical_height as f32 / sf,
-                        },
-                        scale: sf,
-                        rotation: Rotation::Normal,
-                    }
-                }
+                .and_then(|e| monitors.iter().position(|(me, _)| *me == e));
+            match at {
+                Some(m) => screens::spec(i, &arranged[m]),
                 // Unknown monitor: stack vertically as a documented fallback.
                 None => DisplaySpec {
                     id: format!("{i}"),
@@ -637,13 +810,50 @@ fn topology_from_monitors(
             }
         })
         .collect();
-    match DisplayTopology::new(specs, gap) {
+    match DisplayTopology::new(specs, cfg.bezel_gap) {
         Ok(t) => Some(t),
         Err(e) => {
             tracing::warn!("invalid monitor topology ({e}); falling back to one display");
             None
         }
     }
+}
+
+/// Monitors (by index) the stages go to, and their profiles.
+fn stage_plan(cfg: &RenderConfig, monitors: &[Monitor]) -> Vec<(DisplayProfile, Option<usize>)> {
+    let on: Vec<usize> = screens::arrange(monitors, &cfg.screens)
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.setup.on)
+        .map(|(i, _)| i)
+        .collect();
+    let single = cfg.layout == LayoutMode::Single;
+    let wanted = match () {
+        _ if single => 1,
+        _ if cfg.all_monitors && cfg.fullscreen => on.len().max(1),
+        _ => cfg.displays.len().max(1),
+    };
+    let available = on.len().max(1);
+    let n = if cfg.fullscreen && wanted > available {
+        tracing::warn!(
+            "{wanted} displays requested but {available} monitor(s) found; using {available}"
+        );
+        available
+    } else {
+        wanted
+    };
+    (0..n)
+        .map(|i| {
+            let profile = cfg.displays.get(i).cloned().unwrap_or(DisplayProfile {
+                palette_shift: i as u8,
+                ..default()
+            });
+            let wish = profile
+                .monitor
+                .filter(|m| !cfg.all_monitors && *m < monitors.len());
+            (profile, wish.or_else(|| on.get(i).copied()))
+        })
+        .collect()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -672,27 +882,15 @@ fn build_stages(
     }
     mons.sort_by_key(|(e, _)| *e);
     let cfg = &cfg.0;
-    let wanted = if cfg.layout == LayoutMode::Single {
-        1
-    } else {
-        cfg.displays.len().max(1)
-    };
-    let available = if mons.is_empty() { 1 } else { mons.len() };
-    let n = if cfg.fullscreen && wanted > available {
-        tracing::warn!(
-            "{wanted} displays requested but {available} monitor(s) found; using {available}"
-        );
-        available
-    } else {
-        wanted
-    };
+    let plain: Vec<Monitor> = mons.iter().map(|(_, m)| m.clone()).collect();
+    let plan = stage_plan(cfg, &plain);
+    let n = plan.len();
     let shared = cfg.layout == LayoutMode::SharedCanvas && n > 1;
     if shared {
         st.pools.push(spawn_pool(&mut commands, 0, &font.0));
     }
-    for i in 0..n {
-        let profile = cfg.displays.get(i).cloned().unwrap_or_default();
-        let mon_idx = profile.monitor.unwrap_or(i);
+    for (i, (profile, on)) in plan.into_iter().enumerate() {
+        let mon_idx = on.unwrap_or(i);
         let monitor = mons.get(mon_idx).map(|(e, _)| *e);
         let window = if i == 0 {
             // Wayland reports no primary monitor, so `MonitorSelection::Primary`
@@ -781,7 +979,7 @@ fn build_stages(
             Some(specs) => DisplayTopology::new(specs.clone(), cfg.bezel_gap)
                 .map_err(|e| tracing::warn!("invalid topology override: {e}"))
                 .ok(),
-            None => topology_from_monitors(&mons, &st.stages, cfg.bezel_gap),
+            None => topology_from_monitors(&mons, &st.stages, cfg),
         };
         if let Some(t) = &st.topology {
             for (i, d) in t.displays().iter().enumerate() {
@@ -814,7 +1012,7 @@ fn handle_monitor_changes(
     }
     if st.topology.is_some() && cfg.0.topology_override.is_none() {
         let mons: Vec<(Entity, Monitor)> = monitors.iter().map(|(e, m)| (e, m.clone())).collect();
-        let topo = topology_from_monitors(&mons, &st.stages, cfg.0.bezel_gap);
+        let topo = topology_from_monitors(&mons, &st.stages, &cfg.0);
         st.topology = topo;
     }
 }
@@ -830,6 +1028,7 @@ fn ingest(
     let Ok(mut link) = link.0.try_lock() else {
         return;
     };
+    let link = &mut *link;
     let lyrics_matches = cfg.0.lyrics_matches;
     let now = Instant::now();
     while let Ok(ev) = link.events.try_recv() {
@@ -858,6 +1057,16 @@ fn ingest(
                 let before = pb.clock.track_key().cloned();
                 pb.clock.observe(&snap, now);
                 let after = pb.clock.track_key().cloned();
+                if before != after {
+                    settings.song_offset_ms = after
+                        .as_ref()
+                        .and_then(|k| link.songs.as_ref()?.saved.get(&k.to_string()))
+                        .copied()
+                        .unwrap_or(0);
+                    if let Some(t) = settings.tap.take() {
+                        save_taps(t, &mut pb, &mut settings, link);
+                    }
+                }
                 if before != after && after.as_ref().is_some_and(|k| pb.timelines.contains_key(k)) {
                     pb.handoffs += 1; // cached handoff: timeline already present
                 }
@@ -868,8 +1077,15 @@ fn ingest(
                 if pb.clock.track_key() == Some(&key) {
                     pb.announced = None; // new lyrics for the current track
                 }
-                let timeline = in_style(timeline, &settings.style);
-                if pb.timelines.insert(key.clone(), timeline).is_none() {
+                // Tapping goes by line and word numbers: stop on other lyrics.
+                let old = pb.raw.insert(key.clone(), timeline.clone());
+                if settings.tap.as_ref().is_some_and(|t| t.track == key)
+                    && old.is_some_and(|o| o.source_fingerprint != timeline.source_fingerprint)
+                {
+                    settings.tap = None;
+                }
+                pb.restyle(Some(&key), &settings.style, link);
+                if !pb.inserted.contains(&key) {
                     pb.inserted.push_back(key);
                 }
                 // Bounded: evict oldest that is neither current nor queued next.
@@ -886,6 +1102,8 @@ fn ingest(
                     };
                     if let Some(k) = pb.inserted.remove(i) {
                         pb.timelines.remove(&k);
+                        pb.raw.remove(&k);
+                        pb.covers.remove(&k);
                     }
                 }
             }
@@ -895,6 +1113,10 @@ fn ingest(
                     let current = pb.clock.track_key().cloned();
                     pb.states.retain(|k, _| Some(k) == current.as_ref());
                 }
+            }
+            EngineEvent::Cover(key, palettes) => {
+                pb.covers.insert(key.clone(), palettes);
+                pb.restyle(Some(&key), &settings.style, link);
             }
             EngineEvent::Status(s) => pb.status = Some(s),
             EngineEvent::Notice(s) => flash(&mut settings, s, Duration::from_secs(3)),
@@ -909,9 +1131,40 @@ fn ingest(
         && current != pb.announced
         && let Some(tl) = current.as_ref().and_then(|k| pb.timelines.get(k))
     {
-        let msg = lyrics_badge(tl, lyrics_matches);
+        let mut msg = lyrics_badge(tl, lyrics_matches);
+        if settings.song_offset_ms != 0 {
+            msg += &format!(" · this song {:+} ms", settings.song_offset_ms);
+        }
+        if pb.announced.is_none() {
+            msg += " · H: all keys";
+        }
         flash(&mut settings, msg, Duration::from_secs(4));
-        pb.announced = current;
+        pb.announced = current.clone();
+    }
+    // Colours of the cover, only when that theme is on.
+    if settings.style.theme == Theme::Album
+        && current != pb.cover_asked
+        && let Some(track) = pb.clock.track().filter(|t| t.art.is_some())
+        && let Some(tx) = &link.covers
+    {
+        let _ = tx.send(track.clone());
+        pb.cover_asked = current.clone();
+    }
+    // What comes next, during the closing card.
+    let closing = current
+        .as_ref()
+        .and_then(|k| pb.timelines.get(k))
+        .and_then(|tl| {
+            let i = tl.scene_at(pb.clock.lyric_position_ms(now, 0)?)?;
+            Some(tl.scenes[i].effect == Effect::Outro)
+        });
+    if closing == Some(true)
+        && pb.next_shown != current
+        && let Some(next) = pb.queue.tracks.first()
+    {
+        let msg = format!("Next: {} — {}", next.title, next.artist_line());
+        flash(&mut settings, msg, Duration::from_secs(5));
+        pb.next_shown = current;
     }
     let generation = pb.clock.generation();
     let playing = pb.clock.is_playing();
@@ -925,6 +1178,153 @@ fn ingest(
         }
     }
     pb.last_generation = generation;
+    let at = pb.clock.lyric_position_ms(now, settings.total_offset());
+    if let (Some(t), Some(at)) = (&mut settings.tap, at)
+        && t.generation != generation
+        && let Some(raw) = pb.raw.get(&t.track)
+    {
+        t.tapper.restart(&raw.lines, at);
+        t.generation = generation;
+    }
+}
+
+/// Keep the tapped times and show the song with them.
+fn save_taps(t: Tapping, pb: &mut Playback, settings: &mut Settings, link: &mut EngineLink) {
+    let Some(store) = &mut link.taps else { return };
+    let n = t.tapper.taps.lines.len();
+    store.set(t.track.to_string(), t.tapper.taps);
+    pb.restyle(Some(&t.track), &settings.style, link);
+    let msg = format!("Your timing of {n} lines is saved for this song");
+    flash(settings, msg, Duration::from_secs(4));
+}
+
+/// Keys while tapping along; the other keys rest.
+fn tap_input(
+    keys: &ButtonInput<KeyCode>,
+    pb: &mut Playback,
+    settings: &mut Settings,
+    link: &mut EngineLink,
+) {
+    let Some(mut t) = settings.tap.take() else {
+        return;
+    };
+    let Some(raw) = pb.raw.get(&t.track).cloned() else {
+        return;
+    };
+    let offset = settings.total_offset();
+    let at = pb.clock.lyric_position_ms(Instant::now(), offset);
+    if keys.just_pressed(KeyCode::Escape) {
+        flash(settings, "Tap to sync: nothing saved".into(), FLASH);
+        return;
+    }
+    if keys.just_pressed(KeyCode::KeyW) {
+        save_taps(t, pb, settings, link);
+        return;
+    }
+    if keys.just_pressed(KeyCode::Delete) {
+        t.tapper.taps.lines.clear();
+        flash(
+            settings,
+            "All taps of this song forgotten. W: save".into(),
+            FLASH,
+        );
+    }
+    if keys.just_pressed(KeyCode::Backspace) {
+        // The line being tapped, or the one just finished.
+        let i = t.tapper.line - usize::from(t.tapper.word == 0 && t.tapper.line > 0);
+        if let (Some(line), Some(at)) = (raw.lines.get(i), at) {
+            let back = line.start_ms as i64 - 2_500 - at as i64;
+            if let Some(tx) = &link.commands {
+                let _ = tx.send(PlayerCommand::SeekBy(back.min(0)));
+            }
+            t.tapper.restart(&raw.lines, line.start_ms);
+        }
+    }
+    if keys.just_pressed(KeyCode::Space)
+        && let Some(at) = at
+    {
+        t.tapper.tap(&raw.lines, at);
+    }
+    settings.tap = Some(t);
+}
+
+fn start_tapping(pb: &Playback, settings: &mut Settings, link: &EngineLink) {
+    let raw = pb.clock.track_key().and_then(|k| pb.raw.get(k));
+    let at = pb
+        .clock
+        .lyric_position_ms(Instant::now(), settings.total_offset());
+    let (Some(raw), Some(at), Some(store)) =
+        (raw.filter(|r| r.lyrics_available), at, link.taps.as_ref())
+    else {
+        flash(
+            settings,
+            "Tap to sync needs a song with synced lines".into(),
+            FLASH,
+        );
+        return;
+    };
+    let earlier = store.saved.get(&raw.track_key.to_string()).cloned();
+    let taps = earlier
+        .filter(|t| t.source == raw.source_fingerprint)
+        .unwrap_or(Taps {
+            source: raw.source_fingerprint.clone(),
+            ..default()
+        });
+    settings.help = false;
+    settings.tap = Some(Tapping {
+        track: raw.track_key.clone(),
+        tapper: Tapper::new(&raw.lines, at, taps),
+        generation: pb.clock.generation(),
+    });
+}
+
+#[derive(Resource)]
+struct Awake {
+    screen: KeepAwake,
+    held: bool,
+}
+
+/// Run the sleep timer, and hold the screen on only while music plays.
+fn sleep_and_wake(
+    mut awake: ResMut<Awake>,
+    mut settings: ResMut<Settings>,
+    pb: Res<Playback>,
+    cfg: Res<Cfg>,
+    shell: Res<Shell>,
+    link: Res<Link>,
+    keys: Res<ButtonInput<KeyCode>>,
+) {
+    let playing = shell.running && pb.clock.is_playing();
+    let now = Instant::now();
+    if let Some(ends) = settings.timer.ends.filter(|_| shell.running) {
+        if now >= ends {
+            settings.timer = SleepTimer {
+                done: true,
+                ..default()
+            };
+            if playing
+                && let Ok(l) = link.0.lock()
+                && let Some(tx) = &l.commands
+            {
+                let _ = tx.send(PlayerCommand::Pause);
+            }
+            let msg = "Sleep timer: paused. The screen may turn off now.";
+            flash(&mut settings, msg.into(), Duration::from_secs(10));
+        } else if now + SleepTimer::WARNING >= ends && !settings.timer.warned {
+            settings.timer.warned = true;
+            let msg = "Sleep timer: pausing in 1 minute. T: more time";
+            flash(&mut settings, msg.into(), Duration::from_secs(10));
+        }
+    }
+    // Someone is there again.
+    if settings.timer.done && (!playing || keys.get_just_pressed().next().is_some()) {
+        settings.timer.done = false;
+    }
+    let hold = playing && cfg.0.keep_awake && !settings.timer.done;
+    if hold != awake.held {
+        awake.held = hold;
+        awake.screen.set(hold);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -942,6 +1342,18 @@ fn input(
 ) {
     if !shell.running {
         return; // home screen: keys belong to the UI
+    }
+    if settings.tap.is_some() {
+        if let Ok(mut l) = link.0.lock() {
+            tap_input(&keys, &mut pb, &mut settings, &mut l);
+        }
+        return;
+    }
+    if keys.any_just_pressed([KeyCode::KeyH, KeyCode::Slash]) {
+        settings.help = !settings.help;
+    } else if settings.help && keys.just_pressed(KeyCode::Escape) {
+        settings.help = false;
+        return;
     }
     if shell.has_home && keys.just_pressed(KeyCode::Escape) {
         commands.queue(home::end_session);
@@ -984,38 +1396,51 @@ fn input(
     if keys.just_pressed(KeyCode::Tab) {
         settings.overlay = !settings.overlay;
     }
-    let mut offset_changed = false;
-    if keys.just_pressed(KeyCode::ArrowRight) {
-        settings.offset_ms = (settings.offset_ms + step).min(10_000);
-        offset_changed = true;
-    }
-    if keys.just_pressed(KeyCode::ArrowLeft) {
-        settings.offset_ms = (settings.offset_ms - step).max(-10_000);
-        offset_changed = true;
-    }
-    if offset_changed {
-        let o = settings.offset_ms;
-        let label = if o > 0 {
-            "earlier"
-        } else if o < 0 {
-            "later"
+    let change = i64::from(keys.just_pressed(KeyCode::ArrowRight))
+        - i64::from(keys.just_pressed(KeyCode::ArrowLeft));
+    if change != 0
+        && let Ok(mut l) = link.0.lock()
+    {
+        let song_only = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
+        let old = if song_only {
+            settings.song_offset_ms
         } else {
-            "neutral"
+            settings.offset_ms
+        };
+        let o = (old + change * step).clamp(-10_000, 10_000);
+        let label = match o {
+            1.. => "earlier",
+            0 => "neutral",
+            _ => "later",
         };
         let mut saved = "";
-        if let Some(dev) = settings.device.clone()
-            && let Ok(mut l) = link.0.try_lock()
-            && let Some(d) = l.devices.as_mut()
-        {
-            d.saved.insert(dev.clone(), o);
-            let _ = d.save.send((dev, o));
-            saved = " · saved for this device";
-        }
-        flash(
-            &mut settings,
-            format!("Lyrics offset {o:+} ms ({label}){saved}"),
-            FLASH,
-        );
+        let what = if song_only {
+            settings.song_offset_ms = o;
+            if let (Some(key), Some(songs)) = (pb.clock.track_key(), &mut l.songs) {
+                songs.set(key.to_string(), o);
+                saved = " · saved for this song";
+            }
+            "This song"
+        } else {
+            settings.offset_ms = o;
+            if let (Some(dev), Some(devices)) = (settings.device.clone(), &mut l.devices) {
+                devices.set(dev, o);
+                saved = " · saved for this device";
+            }
+            "Lyrics offset"
+        };
+        let msg = format!("{what} {o:+} ms ({label}){saved}");
+        flash(&mut settings, msg, FLASH);
+    }
+    if keys.just_pressed(KeyCode::KeyT) {
+        settings.timer = settings.timer.next(Instant::now());
+        let msg = settings.timer.label();
+        flash(&mut settings, msg, Duration::from_secs(3));
+    }
+    if keys.just_pressed(KeyCode::KeyW)
+        && let Ok(l) = link.0.lock()
+    {
+        start_tapping(&pb, &mut settings, &l);
     }
     if keys.just_pressed(KeyCode::KeyR) {
         settings.reduced_motion = !settings.reduced_motion;
@@ -1033,8 +1458,8 @@ fn input(
         if c {
             settings.style.theme = next_of(&Theme::ALL, settings.style.theme);
         }
-        for tl in pb.timelines.values_mut() {
-            *tl = in_style(tl.clone(), &settings.style);
+        if let Ok(l) = link.0.lock() {
+            pb.restyle(None, &settings.style, &l);
         }
         if let Some(mut h) = home {
             h.save_style(&settings.style);
@@ -1129,7 +1554,7 @@ type CamQ<'w, 's> = Query<
 fn apply(
     frame: &Frame,
     pool: &Pool,
-    (display, serif): (&FontSource, &FontSource),
+    faces: &Faces,
     texts: &mut TextQ,
     spans: &mut SpanQ,
     rects: &mut RectQ,
@@ -1150,7 +1575,17 @@ fn apply(
         // Integer font sizes limit glyph-atlas churn; motion uses transform scale.
         // Bound glyph-atlas memory: very large text is rasterized at
         // MAX_RASTER_PX and scaled up by the transform.
-        let raster = item.size_px.round().clamp(8.0, MAX_RASTER_PX);
+        // East Asian text has thousands of different glyphs: few sizes for it.
+        let wide = item.spans.iter().any(|s| s.text.contains(compose::is_wide));
+        let raster = if wide {
+            let steps = [48.0, 96.0, WIDE_RASTER_PX];
+            steps
+                .into_iter()
+                .find(|s| item.size_px <= *s)
+                .unwrap_or(WIDE_RASTER_PX)
+        } else {
+            item.size_px.round().clamp(8.0, MAX_RASTER_PX)
+        };
         let size = FontSize::Px(raster);
         let extra_scale = item.size_px.max(8.0) / raster;
         if text.0 != item.spans[0].text {
@@ -1160,9 +1595,14 @@ fn apply(
         if font.font_size != size {
             font.font_size = size;
         }
-        let face = if item.serif { serif } else { display };
+        let face = &faces.0[item.face as usize];
+        let weight = match item.face {
+            Face::Hand => FontWeight::BOLD,
+            _ => FontWeight::NORMAL,
+        };
         if font.font != *face {
             font.font = face.clone();
+            font.weight = weight;
         }
         tcolor.0 = color(item.spans[0].color);
         *tf = Transform::from_xyz(
@@ -1195,6 +1635,7 @@ fn apply(
                 }
                 if sfont.font != *face {
                     sfont.font = face.clone();
+                    sfont.weight = weight;
                 }
                 scolor.0 = color(src.color);
             }
@@ -1239,15 +1680,10 @@ fn draw(
     time: Res<Time>,
     mut stats: ResMut<Stats>,
     visual: Option<Res<Visual>>,
-    (display, serif): (Res<FontHandle>, Res<SerifHandle>),
+    faces: Res<Faces>,
     mut paper: ResMut<Paper>,
 ) {
     paper.0 = 0.0;
-    let (display, serif) = (
-        FontSource::from(display.0.clone()),
-        FontSource::from(serif.0.clone()),
-    );
-    let faces = (&display, &serif);
     let dt_ms = time.delta_secs() * 1000.0;
     stats.frames += 1;
     if dt_ms > 20.0 {
@@ -1285,24 +1721,28 @@ fn draw(
         audio,
     };
     let stale = pb.clock.is_stale(now);
+    let tapping = settings
+        .tap
+        .as_ref()
+        .and_then(|t| Some((&t.tapper, pb.raw.get(&t.track)?)));
+    let still = |vp: Viewport| match tapping {
+        Some((t, raw)) => compose::tap_frame(&raw.lines, t.line, t.word, vp),
+        None => compose::idle_frame(title.as_deref(), &waiting, vp),
+    };
 
     // Shared canvas: compose once in world space.
     if let Some(topo) = &st.topology {
-        let pos = pb.clock.lyric_position_ms(now, settings.offset_ms);
+        let pos = pb.clock.lyric_position_ms(now, settings.total_offset());
         let frame = match (&timeline, pos) {
-            (Some(tl), Some(p)) if !stale => {
+            (Some(tl), Some(p)) if !stale && tapping.is_none() => {
                 compose::compose_canvas(tl, p, topo, base_opts(&DisplayProfile::default()))
             }
             _ => {
                 let b = topo.displays()[topo.primary()].bounds;
-                let mut f = compose::idle_frame(
-                    title.as_deref(),
-                    &waiting,
-                    Viewport {
-                        width: b.w,
-                        height: b.h,
-                    },
-                );
+                let mut f = still(Viewport {
+                    width: b.w,
+                    height: b.h,
+                });
                 let (cx, cy) = topo.world_center(topo.primary());
                 f.texts.iter_mut().for_each(|t| {
                     t.x += cx;
@@ -1315,7 +1755,7 @@ fn draw(
         apply(
             &frame,
             &st.pools[0],
-            faces,
+            &faces,
             &mut texts,
             &mut spans,
             &mut rects,
@@ -1351,17 +1791,19 @@ fn draw(
         };
         let pos = pb
             .clock
-            .lyric_position_ms(now, settings.offset_ms + s.profile.offset_ms);
+            .lyric_position_ms(now, settings.total_offset() + s.profile.offset_ms);
         let frame = match (&timeline, pos) {
-            (Some(tl), Some(p)) if !stale => compose::compose(tl, p, vp, base_opts(&s.profile)),
-            _ => compose::idle_frame(title.as_deref(), &waiting, vp),
+            (Some(tl), Some(p)) if !stale && tapping.is_none() => {
+                compose::compose(tl, p, vp, base_opts(&s.profile))
+            }
+            _ => still(vp),
         };
         tracing::trace!(pos = ?pos, effect = ?frame.effect, texts = frame.texts.len(), "draw");
         paper.0 = paper.0.max(frame.paper);
         apply(
             &frame,
             &st.pools[s.pool],
-            faces,
+            &faces,
             &mut texts,
             &mut spans,
             &mut rects,
@@ -1390,11 +1832,18 @@ fn apply_measured(
             // Side padding like a marker stroke that overshoots the word.
             sprite.custom_size = Some(size + Vec2::new(size.y * 0.4, size.y * 0.06));
         }
-        // Section 0 is the root text, section 1 the first child span.
+        // Section 0 is the root text, section 1 the first child span. A span
+        // has several runs when its characters come from different scripts.
+        let span = info
+            .run_geometry
+            .iter()
+            .filter(|r| r.section_index == 1)
+            .map(|r| r.bounds)
+            .reduce(|a, b| a.union(b));
         if m.pivot
-            && let Some(run) = info.run_geometry.iter().find(|r| r.section_index == 1)
+            && let Some(span) = span
         {
-            let off = size / 2.0 - run.bounds.center(); // layout y points down
+            let off = size / 2.0 - span.center(); // layout y points down
             let mut t = *tf; // pool texts have no parent: global = local
             t.translation += tf.rotation * (Vec3::new(off.x, -off.y, 0.0) * tf.scale);
             *gt = GlobalTransform::from(t);
@@ -1557,7 +2006,13 @@ fn overlay(
         settings.flash = None;
     }
     let now = Instant::now();
-    let text = if settings.overlay {
+    let text = if settings.help {
+        // Keep answering the keys that are tried while reading.
+        Some(match &settings.flash {
+            Some((m, _)) => format!("{HELP}\n\n{m}"),
+            None => HELP.to_string(),
+        })
+    } else if settings.overlay {
         let p50 = stats.percentile(0.5);
         let p95 = stats.percentile(0.95);
         let fps = if p50 > 0.0 { 1000.0 / p50 } else { 0.0 };
@@ -1608,8 +2063,16 @@ fn overlay(
                 pb.handoffs
             ),
             format!(
-                "offset {:+} ms · reduced motion {}",
+                "offset {:+} ms, this song {:+} ms · {} · reduced motion {}",
                 settings.offset_ms,
+                settings.song_offset_ms,
+                settings
+                    .timer
+                    .ends
+                    .map_or("no sleep timer".into(), |e| format!(
+                        "pause in {} min",
+                        e.saturating_duration_since(now).as_secs().div_ceil(60)
+                    )),
                 if settings.reduced_motion { "on" } else { "off" }
             ),
             format!(
@@ -1652,7 +2115,7 @@ fn overlay(
         if let Some(s) = &pb.status {
             lines.push(format!("status: {s}"));
         }
-        lines.push("Tab overlay · ←/→ offset · R reduced motion · V style · C colours · F11 fullscreen · Space pause · N/P skip · [ ] seek · O/S reorder · L lyrics match · Q quit".into());
+        lines.push("H: all keys".into());
         Some(lines.join("\n"))
     } else {
         settings.flash.as_ref().map(|(m, _)| m.clone())
@@ -1675,7 +2138,7 @@ fn overlay(
             Projection::Orthographic(o) => o.scale,
             _ => 1.0,
         };
-        let label = if settings.overlay {
+        let label = if settings.overlay && !settings.help {
             format!("[display {}]\n{body}", i + 1)
         } else {
             body.clone()
@@ -1744,7 +2207,7 @@ mod tests {
 
     #[test]
     fn style_keys_cycle_and_replan() {
-        assert_eq!(next_of(&Theme::ALL, Theme::Mono), Theme::Vivid);
+        assert_eq!(next_of(&Theme::ALL, Theme::Album), Theme::Vivid);
         assert_eq!(next_of(&Preset::ALL, Preset::Adaptive), Preset::Calm);
         let demo = &spotvisual_engine::demo::demo_tracks(Duration::from_secs(20))[0];
         let from = PlannerConfig::default();
@@ -1752,58 +2215,323 @@ mod tests {
         let tl =
             spotvisual_core::planner::TimelinePlanner::plan(&planner, &demo.track, None, &from);
         let tl = Arc::new(tl.unwrap());
-        assert!(Arc::ptr_eq(&in_style(tl.clone(), &from), &tl), "unchanged");
+        assert!(
+            Arc::ptr_eq(&styled(&tl, &from, None, None), &tl),
+            "unchanged"
+        );
         let dark = PlannerConfig {
             theme: Theme::Dark,
             ..from
         };
-        assert_eq!(in_style(tl, &dark).config_hash, dark.hash());
+        assert_eq!(styled(&tl, &dark, None, None).config_hash, dark.hash());
+    }
+
+    /// The real input, ingest and timer systems without a window.
+    #[allow(clippy::type_complexity)]
+    struct Session {
+        app: App,
+        events: Sender<EngineEvent>,
+        commands: Receiver<PlayerCommand>,
+        saved: (Receiver<(String, i64)>, Receiver<(String, Taps)>),
+        covers: Receiver<Track>,
+        position_ms: u64,
+        generation: u64,
+        track: Track,
+    }
+
+    impl Session {
+        fn new(timer: u32) -> Self {
+            let demo = &spotvisual_engine::demo::demo_tracks(Duration::from_secs(20))[0];
+            let mut track = demo.track.clone();
+            track.art = Some("/cover.png".into());
+            let src = "[00:02.00]one two three\n[00:05.00]four five\n[00:08.00]six\n";
+            let lyrics = spotvisual_core::lyrics::parse_lrc(src, Some(20_000))
+                .unwrap()
+                .0;
+            let tl = spotvisual_core::planner::TimelinePlanner::plan(
+                &spotvisual_core::planner::ProceduralPlanner,
+                &track,
+                Some(&lyrics),
+                &PlannerConfig::default(),
+            )
+            .unwrap();
+            let (events, rx) = std::sync::mpsc::channel();
+            let (tx, commands) = std::sync::mpsc::channel();
+            let (songs_tx, songs) = std::sync::mpsc::channel();
+            let (taps_tx, taps) = std::sync::mpsc::channel();
+            let (covers_tx, covers) = std::sync::mpsc::channel();
+            let link = EngineLink {
+                events: rx,
+                commands: Some(tx),
+                songs: Some(Saved {
+                    saved: HashMap::new(),
+                    save: songs_tx,
+                }),
+                taps: Some(Saved {
+                    saved: HashMap::new(),
+                    save: taps_tx,
+                }),
+                covers: Some(covers_tx),
+                ..idle_link()
+            };
+            let cfg = test_config(timer);
+            let mut app = App::new();
+            app.add_message::<AppExit>()
+                .insert_resource(new_playback())
+                .insert_resource(Link(Mutex::new(link)))
+                .insert_resource(Stages::default())
+                .insert_resource(Time::<()>::default())
+                .insert_resource(ButtonInput::<KeyCode>::default())
+                .insert_resource(settings_from(&cfg))
+                .insert_resource(Cfg(cfg))
+                .insert_resource(Awake {
+                    screen: KeepAwake::disconnected(),
+                    held: false,
+                })
+                .insert_resource(Shell {
+                    running: true,
+                    has_home: false,
+                })
+                .add_systems(Update, (ingest, input, sleep_and_wake).chain());
+            events
+                .send(EngineEvent::Prepared(SchedulerEvent::Ready {
+                    key: track.key.clone(),
+                    timeline: Arc::new(tl),
+                    source: spotvisual_engine::scheduler::ReadySource::Planned,
+                    elapsed: Duration::ZERO,
+                }))
+                .unwrap();
+            let mut s = Self {
+                app,
+                events,
+                commands,
+                saved: (songs, taps),
+                covers,
+                position_ms: 0,
+                generation: 0,
+                track,
+            };
+            s.play(0, true);
+            s
+        }
+
+        /// Report a jump to `position_ms`.
+        fn play(&mut self, position_ms: u64, playing: bool) {
+            self.generation += 1;
+            self.position_ms = position_ms;
+            let snap = spotvisual_core::PlaybackSnapshot {
+                track: Some(self.track.clone()),
+                status: if playing {
+                    spotvisual_core::PlaybackStatus::Playing
+                } else {
+                    spotvisual_core::PlaybackStatus::Paused
+                },
+                position_ms,
+                rate: 1.0,
+                sampled_at: Instant::now(),
+                uncertainty_ms: 0,
+                source_id: "local".into(),
+                generation: self.generation,
+                sequence: self.generation,
+            };
+            self.events.send(EngineEvent::Playback(snap)).unwrap();
+            self.app.update();
+        }
+
+        fn press(&mut self, keys: &[KeyCode]) {
+            let mut input = self.app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            input.reset_all();
+            keys.iter().for_each(|k| input.press(*k));
+            self.app.update();
+            let mut input = self.app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            input.reset_all();
+        }
+
+        fn settings(&self) -> &Settings {
+            self.app.world().resource()
+        }
+
+        fn timeline(&self) -> Arc<Timeline> {
+            self.app.world().resource::<Playback>().timelines[&self.track.key].clone()
+        }
+
+        fn held(&self) -> bool {
+            self.app.world().resource::<Awake>().held
+        }
+    }
+
+    fn test_config(sleep_timer_min: u32) -> RenderConfig {
+        RenderConfig {
+            fullscreen: true,
+            layout: LayoutMode::Single,
+            displays: vec![DisplayProfile::default()],
+            topology_override: None,
+            screens: Vec::new(),
+            all_monitors: true,
+            bezel_gap: 0.0,
+            global_offset_ms: 0,
+            reduced_motion: false,
+            font: None,
+            background_fps: 30,
+            provider_label: "test".into(),
+            notice: None,
+            screenshot_dir: None,
+            screenshot_every: None,
+            exit_after: None,
+            lyrics_matches: false,
+            style: PlannerConfig::default(),
+            keep_awake: true,
+            sleep_timer_min,
+        }
+    }
+
+    #[test]
+    fn the_screen_stays_on_only_while_music_plays() {
+        let mut s = Session::new(30);
+        assert!(s.held());
+        s.play(1_000, false);
+        assert!(!s.held(), "paused");
+        s.play(1_000, true);
+        assert!(s.held());
+        // The last minute is announced, then the song is paused.
+        let set = |s: &mut Session, left: i64| {
+            let mut settings = s.app.world_mut().resource_mut::<Settings>();
+            let now = Instant::now();
+            settings.timer.ends = Some(now + Duration::from_secs(left.max(0) as u64));
+            s.app.update();
+        };
+        set(&mut s, 50);
+        assert!(s.settings().flash.as_ref().unwrap().0.contains("1 minute"));
+        assert!(s.held() && s.commands.try_recv().is_err());
+        set(&mut s, 0);
+        assert_eq!(s.commands.try_recv(), Ok(PlayerCommand::Pause));
+        // Even if the player ignores it, the screen is released.
+        s.app.update();
+        assert!(!s.held() && s.commands.try_recv().is_err());
+        s.press(&[KeyCode::KeyH]);
+        assert!(s.held(), "someone is there");
+        // T goes through the times and back to off.
+        s.press(&[KeyCode::KeyT]);
+        assert_eq!(s.settings().timer.minutes, 15);
+        for _ in 1..SleepTimer::STEPS.len() {
+            s.press(&[KeyCode::KeyT]);
+        }
+        assert!(s.settings().timer.ends.is_none());
+    }
+
+    #[test]
+    fn tapped_words_are_saved_and_shown() {
+        let mut s = Session::new(0);
+        s.press(&[KeyCode::KeyW]);
+        for at in [2_100, 2_600, 3_400] {
+            // Reported as a small step, not as a jump.
+            let mut pb = s.app.world_mut().resource_mut::<Playback>();
+            let mut snap = spotvisual_core::PlaybackSnapshot {
+                track: Some(s.track.clone()),
+                status: spotvisual_core::PlaybackStatus::Playing,
+                position_ms: at,
+                rate: 1.0,
+                sampled_at: Instant::now(),
+                uncertainty_ms: 0,
+                source_id: "local".into(),
+                generation: s.generation,
+                sequence: s.generation + 1,
+            };
+            snap.sequence += at;
+            pb.clock = PlaybackClock::new(ClockConfig::default());
+            pb.clock.observe(&snap, Instant::now());
+            let g = pb.clock.generation();
+            let mut settings = s.app.world_mut().resource_mut::<Settings>();
+            settings.tap.as_mut().unwrap().generation = g;
+            s.press(&[KeyCode::Space]);
+        }
+        assert!(
+            s.commands.try_recv().is_err(),
+            "Space taps, it does not pause"
+        );
+        s.press(&[KeyCode::KeyW]);
+        let (key, taps) = s.saved.1.try_recv().unwrap();
+        assert_eq!(key, s.track.key.to_string());
+        let starts = &taps.lines[&0];
+        for (got, want) in starts.iter().zip([2_100, 2_600, 3_400]) {
+            assert!(got.abs_diff(want) < 100, "{starts:?}");
+        }
+        let tl = s.timeline();
+        assert_eq!(tl.lines[0].words[2].start_ms, starts[2]);
+        // A style change keeps the tapped times.
+        s.press(&[KeyCode::KeyV]);
+        assert_eq!(s.timeline().lines, tl.lines);
+    }
+
+    #[test]
+    fn song_offset_is_separate_and_cover_colours_arrive() {
+        let mut s = Session::new(0);
+        s.press(&[KeyCode::ControlLeft, KeyCode::ArrowRight]);
+        s.press(&[KeyCode::ArrowLeft]);
+        assert_eq!(s.settings().song_offset_ms, 20);
+        assert_eq!(s.settings().offset_ms, -20);
+        assert_eq!(s.settings().total_offset(), 0);
+        let saved = s.saved.0.try_recv().unwrap();
+        assert_eq!(saved, (s.track.key.to_string(), 20));
+
+        assert!(s.covers.try_recv().is_err(), "not asked in other themes");
+        for _ in 0..3 {
+            s.press(&[KeyCode::KeyC]);
+        }
+        s.app.update();
+        assert_eq!(s.settings().style.theme, Theme::Album);
+        assert_eq!(s.covers.try_recv().unwrap().key, s.track.key);
+        let cover = spotvisual_core::cover::palettes(&[[10, 200, 90]; 50]).unwrap();
+        let event = EngineEvent::Cover(s.track.key.clone(), cover.clone());
+        s.events.send(event).unwrap();
+        s.app.update();
+        assert!(cover.contains(&s.timeline().scenes[0].palette));
+        assert!(s.covers.try_recv().is_err(), "asked once");
+    }
+
+    #[test]
+    fn stages_go_to_the_monitors_that_are_on() {
+        let mons = [
+            screens::monitor("a", (1920, 1080), (0, 0), 1.0),
+            screens::monitor("b", (1920, 1080), (1920, 0), 1.0),
+            screens::monitor("c", (1920, 1080), (3840, 0), 1.0),
+        ];
+        let mut cfg = test_config(0);
+        let to = |cfg: &RenderConfig| -> Vec<Option<usize>> {
+            stage_plan(cfg, &mons).into_iter().map(|s| s.1).collect()
+        };
+        assert_eq!(to(&cfg), [Some(0)]);
+        cfg.layout = LayoutMode::SharedCanvas;
+        assert_eq!(to(&cfg), [Some(0), Some(1), Some(2)]);
+        cfg.screens = vec![ScreenSetup {
+            name: "a".into(),
+            on: false,
+            x: 0.0,
+            y: 0.0,
+            scale: 1.0,
+        }];
+        assert_eq!(to(&cfg), [Some(1), Some(2)]);
+        cfg.layout = LayoutMode::Single;
+        assert_eq!(to(&cfg), [Some(1)]);
+        // Monitors named in the config file stay as they are.
+        cfg.all_monitors = false;
+        cfg.displays[0].monitor = Some(2);
+        assert_eq!(to(&cfg), [Some(2)]);
+        assert_eq!(stage_plan(&cfg, &[]).len(), 1, "no monitor information");
     }
 
     #[test]
     fn v_and_c_keys_restyle_the_loaded_timelines() {
-        let demo = &spotvisual_engine::demo::demo_tracks(Duration::from_secs(20))[0];
-        let style = PlannerConfig::default();
-        let planner = spotvisual_core::planner::ProceduralPlanner;
-        let tl =
-            spotvisual_core::planner::TimelinePlanner::plan(&planner, &demo.track, None, &style);
-        let mut pb = new_playback();
-        pb.timelines
-            .insert(demo.track.key.clone(), Arc::new(tl.unwrap()));
-        let mut app = App::new();
-        app.add_message::<AppExit>()
-            .insert_resource(pb)
-            .insert_resource(Link(Mutex::new(idle_link())))
-            .insert_resource(Stages::default())
-            .insert_resource(Shell {
-                running: true,
-                has_home: false,
-            })
-            .insert_resource(Settings {
-                offset_ms: 0,
-                reduced_motion: false,
-                overlay: false,
-                flash: None,
-                fullscreen: false,
-                device: None,
-                style,
-            })
-            .add_systems(Update, input);
-        let mut keys = ButtonInput::<KeyCode>::default();
-        keys.press(KeyCode::KeyV);
-        keys.press(KeyCode::KeyC);
-        app.insert_resource(keys);
-        app.update();
+        let mut s = Session::new(0);
+        s.press(&[KeyCode::KeyV, KeyCode::KeyC]);
         let want = PlannerConfig {
             preset: Preset::Calm,
             theme: Theme::Dark,
             ..Default::default()
         };
-        let world = app.world();
-        let flash = &world.resource::<Settings>().flash;
+        let flash = &s.settings().flash;
         assert_eq!(flash.as_ref().unwrap().0, "Style: Calm · Colours: Dark");
-        let tl = &world.resource::<Playback>().timelines[&demo.track.key];
-        assert_eq!(tl.config_hash, want.hash());
+        assert_eq!(s.timeline().config_hash, want.hash());
     }
 
     #[test]

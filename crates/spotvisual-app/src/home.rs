@@ -8,9 +8,10 @@ use crate::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use spotvisual_core::planner::{EffectMix, Preset, Theme};
+use spotvisual_core::topology::ScreenSetup;
 use spotvisual_engine::demo::demo_tracks;
 use spotvisual_engine::local::load_playlist;
-use spotvisual_engine::spotify;
+use spotvisual_engine::{spotify, updates};
 use spotvisual_render::{
     Backend, Choices, HomeStatus, LayoutMode, Session, Source, SpotifyStatus, StartRequest,
     VisualChoice,
@@ -35,6 +36,10 @@ pub struct Prefs {
     effects: Option<EffectMix>,
     /// Spotify-only lyric offset; overrides spotify.offset_ms in config.toml.
     spotify_offset_ms: Option<i64>,
+    sleep_timer_min: Option<u32>,
+    check_updates: Option<bool>,
+    /// Monitors as arranged on the home screen.
+    pub screens: Vec<ScreenSetup>,
 }
 
 pub fn load_prefs(path: &std::path::Path) -> Prefs {
@@ -51,6 +56,7 @@ struct State {
     spotify: SpotifyStatus,
     notice: Option<String>,
     engine: Option<Engine>,
+    update: Option<String>,
 }
 
 struct AppBackend {
@@ -84,12 +90,16 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
             spotify,
             notice: None,
             engine: None,
+            update: None,
         })),
         prefs_path,
         rt: crate::runtime()?,
         projectm: cfg!(feature = "projectm") && spotvisual_projectm::detect().library.is_some(),
     };
     let state = backend.state.clone();
+    if backend.status().choices.check_updates {
+        backend.check_updates();
+    }
     spotvisual_render::run_home(base, Arc::new(backend));
     // Window closed during a session: stop the engine too.
     let engine = state.lock().ok().and_then(|mut s| s.engine.take());
@@ -117,6 +127,16 @@ fn valid_client_id(id: &str) -> bool {
 impl AppBackend {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn check_updates(&self) {
+        let state = self.state.clone();
+        self.rt.spawn(async move {
+            match updates::newer_than(env!("CARGO_PKG_VERSION"), updates::DEFAULT_BASE).await {
+                Ok(v) => state.lock().unwrap_or_else(|e| e.into_inner()).update = v,
+                Err(e) => tracing::debug!("update check failed: {e}"),
+            }
+        });
     }
 
     fn save_prefs(&self, prefs: &Prefs) {
@@ -159,7 +179,17 @@ impl Backend for AppBackend {
                 preset: p.preset.unwrap_or(s.cfg.visualizer.preset),
                 theme: p.theme.unwrap_or(s.cfg.visualizer.theme),
                 mix: p.effects.unwrap_or(s.cfg.visualizer.effects),
+                sleep_timer_min: p
+                    .sleep_timer_min
+                    .unwrap_or(s.cfg.visualizer.sleep_timer_min),
+                check_updates: p.check_updates.unwrap_or(s.cfg.updates.check),
             },
+            screens: p.screens.clone(),
+            update: s
+                .update
+                .clone()
+                .filter(|_| p.check_updates != Some(false))
+                .map(|v| (v, updates::RELEASES_URL)),
             notice: s.notice.clone(),
         }
     }
@@ -302,6 +332,7 @@ impl Backend for AppBackend {
         cfg.visualizer.preset = c.preset;
         cfg.visualizer.theme = c.theme;
         cfg.visualizer.effects = c.mix;
+        cfg.visualizer.sleep_timer_min = c.sleep_timer_min;
         let started = match request.source {
             Source::Demo => start_local(&cfg, &view, demo_tracks(Duration::from_secs(36)), "demo"),
             Source::Players => start_mpris(&cfg, &view),
@@ -347,6 +378,20 @@ impl Backend for AppBackend {
             s.prefs.preset = Some(c.preset);
             s.prefs.theme = Some(c.theme);
             s.prefs.effects = Some(c.mix);
+            s.prefs.sleep_timer_min = Some(c.sleep_timer_min);
+            if c.check_updates && s.prefs.check_updates == Some(false) {
+                self.check_updates();
+            }
+            s.prefs.check_updates = Some(c.check_updates);
+            s.prefs.clone()
+        };
+        self.save_prefs(&prefs);
+    }
+
+    fn save_screens(&self, screens: &[ScreenSetup]) {
+        let prefs = {
+            let mut s = self.lock();
+            s.prefs.screens = screens.to_vec();
             s.prefs.clone()
         };
         self.save_prefs(&prefs);
@@ -381,6 +426,15 @@ mod tests {
             preset: Some(Preset::MatchCut),
             theme: Some(Theme::Dark),
             effects: Some(mix),
+            sleep_timer_min: Some(45),
+            check_updates: Some(false),
+            screens: vec![ScreenSetup {
+                name: "DP-1".into(),
+                on: true,
+                x: -100.0,
+                y: 0.0,
+                scale: 1.25,
+            }],
         };
         let back: Prefs = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
         assert_eq!(back.mode, Some(Mode::Hybrid));
@@ -390,5 +444,10 @@ mod tests {
         assert_eq!(back.preset, Some(Preset::MatchCut));
         assert_eq!(back.theme, Some(Theme::Dark));
         assert_eq!(back.effects, Some(mix));
+        assert_eq!(back.sleep_timer_min, Some(45));
+        assert_eq!(back.check_updates, Some(false));
+        assert_eq!(back.screens, p.screens);
+        // Files from before these settings still load.
+        assert!(toml::from_str::<Prefs>("fullscreen = true").is_ok());
     }
 }

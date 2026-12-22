@@ -2,16 +2,20 @@
 //! Shown when the app is launched without a subcommand. "Start" asks the
 //! [`Backend`] for a session and switches to the visualizer; Esc comes back.
 
-use crate::{Cfg, EngineLink, LayoutMode, Link, RenderConfig, Shell};
+use crate::screens::{self, MAX_SCALE, MIN_SCALE, MapView, Screen};
+use crate::{Cfg, EngineLink, LayoutMode, Link, RenderConfig, Shell, SleepTimer};
 use bevy::input::mouse::{MouseScrollUnit, MouseWheel};
 use bevy::input_focus::tab_navigation::{TabGroup, TabIndex};
 use bevy::input_focus::{AutoFocus, InputFocus};
+use bevy::picking::events::{PointerDrag, PointerDragEnd, PointerPress};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
 use bevy::text::EditableText;
 use bevy::ui::{InteractionDisabled, Pressed};
 use bevy::ui_widgets::{Activate, Button as UiButton, TextInput};
+use bevy::window::Monitor;
 use spotvisual_core::planner::{Amount, EffectKind, EffectMix, PlannerConfig, Preset, Theme};
+use spotvisual_core::topology::ScreenSetup;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -33,6 +37,8 @@ pub trait Backend: Send + Sync + 'static {
     fn stop(&self);
     /// Persist the display choices.
     fn save_choices(&self, choices: &Choices);
+    /// Persist the arrangement of the monitors.
+    fn save_screens(&self, screens: &[ScreenSetup]);
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,6 +62,10 @@ pub struct HomeStatus {
     pub choices: Choices,
     /// Result of the last background action (e.g. file chooser), if any.
     pub notice: Option<String>,
+    /// Saved arrangement of the monitors.
+    pub screens: Vec<ScreenSetup>,
+    /// Newer version of the app, when one is out, and its web page.
+    pub update: Option<(String, &'static str)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -88,6 +98,10 @@ pub struct Choices {
     pub theme: Theme,
     /// Effect groups used more, or not at all, by the mixed styles.
     pub mix: EffectMix,
+    /// Pause after this many minutes (0 = never).
+    pub sleep_timer_min: u32,
+    /// Ask GitHub at start whether a newer version is out.
+    pub check_updates: bool,
 }
 
 pub struct StartRequest {
@@ -107,9 +121,32 @@ pub(crate) struct Home {
     root: Option<Entity>,
     camera: Option<Entity>,
     message: Option<String>,
+    /// Arrangement as saved, unplugged monitors included.
+    saved_screens: Vec<ScreenSetup>,
+    /// Attached monitors as arranged.
+    screens: Vec<Screen>,
+    selected: usize,
+    /// Kept while dragging, so that the map does not move under the pointer.
+    view: MapView,
+    dragging: bool,
 }
 
 impl Home {
+    /// Remember the arrangement on screen.
+    fn save_screens(&mut self) {
+        for s in &self.screens {
+            match self
+                .saved_screens
+                .iter_mut()
+                .find(|o| o.name == s.setup.name)
+            {
+                Some(old) => *old = s.setup.clone(),
+                None => self.saved_screens.push(s.setup.clone()),
+            }
+        }
+        self.backend.save_screens(&self.saved_screens);
+    }
+
     /// Keep a style picked during a session as the home-screen choice.
     pub(crate) fn save_style(&mut self, style: &PlannerConfig) {
         self.choices.preset = style.preset;
@@ -118,10 +155,15 @@ impl Home {
     }
 
     pub(crate) fn new(backend: Arc<dyn Backend>) -> Self {
-        let choices = backend.status().choices;
+        let status = backend.status();
         Self {
             backend,
-            choices,
+            choices: status.choices,
+            saved_screens: status.screens,
+            screens: Vec::new(),
+            selected: 0,
+            view: MapView::default(),
+            dragging: false,
             root: None,
             camera: None,
             message: None,
@@ -148,7 +190,28 @@ enum Action {
     Colours(Theme),
     /// Cycle an effect group: normal, more, off.
     Mix(EffectKind),
+    SleepTimer(u32),
+    CheckUpdates,
+    OpenUpdate,
+    /// Use the selected monitor or leave it free.
+    ScreenOn,
+    /// Change its scale by percent points.
+    ScreenScale(i32),
+    /// Move it by canvas pixels.
+    ScreenMove(i32, i32),
+    /// Forget the arrangement and use the detected one.
+    ScreenReset,
 }
+
+/// The box with the monitors, and one monitor in it.
+#[derive(Component)]
+struct ScreenMap;
+#[derive(Component)]
+struct ScreenBox(usize);
+#[derive(Component)]
+struct ScreenText;
+#[derive(Component)]
+struct UpdateRow;
 
 #[derive(Component)]
 struct ClientIdInput;
@@ -182,8 +245,11 @@ pub(crate) fn plugin(app: &mut App) {
         .resource_mut::<Assets<Font>>()
         .insert(AssetId::default(), Font::from_bytes(UI_FONT.to_vec()));
     app.add_systems(PostStartup, spawn_home)
-        .add_systems(Update, (refresh_home, scroll_home))
-        .add_observer(on_activate);
+        .add_systems(Update, (refresh_home, scroll_home, refresh_screens))
+        .add_observer(on_activate)
+        .add_observer(on_screen_press)
+        .add_observer(on_screen_drag)
+        .add_observer(on_screen_drop);
 }
 
 fn label(text: impl Into<String>, size: f32, color: Color) -> impl Bundle {
@@ -289,11 +355,15 @@ fn spawn_home(
             .with_children(|col| {
                 col.spawn(title);
                 col.spawn(label(
-                    "See the sound. Pick a source, then press Start. Esc returns here.",
+                    "See the sound. Pick a source to start. Esc returns here, H shows all keys.",
                     16.0,
                     MUTED,
                 ));
                 col.spawn((MessageText, label("", 15.0, ACCENT)));
+                col.spawn((UpdateRow, row())).with_children(|r| {
+                    r.spawn(label("A new version of SpotVisual is out.", 15.0, ACCENT));
+                    r.spawn(button(Action::OpenUpdate, "Open download page"));
+                });
 
                 // Spotify
                 col.spawn(card("SPOTIFY")).with_children(|c| {
@@ -373,6 +443,17 @@ fn spawn_home(
                         MUTED,
                     ));
                     c.spawn((PlaylistText, label("", 14.0, MUTED)));
+                    c.spawn(row()).with_children(|r| {
+                        r.spawn(label("Sleep timer", 16.0, TEXT));
+                        for m in SleepTimer::STEPS {
+                            let caption = match m {
+                                0 => "Off".into(),
+                                m => format!("{m} min"),
+                            };
+                            r.spawn(button(Action::SleepTimer(m), &caption));
+                        }
+                        r.spawn(label("Pauses the song, then the screen may turn off.", 13.0, MUTED));
+                    });
                 });
 
                 // Visuals
@@ -413,6 +494,41 @@ fn spawn_home(
                         });
                         r.spawn(button(Action::Fullscreen, "Fullscreen"));
                         r.spawn(button(Action::ReducedMotion, "Reduced motion"));
+                        r.spawn(button(Action::CheckUpdates, "Check for updates"));
+                    });
+                });
+
+                // Screens
+                col.spawn(card("SCREENS")).with_children(|c| {
+                    c.spawn(label(
+                        "Drag the screens to where they stand on your desk. Across screens and Each \
+                         screen use all that are on; One screen uses the first.",
+                        13.0,
+                        MUTED,
+                    ));
+                    c.spawn((
+                        ScreenMap,
+                        Node {
+                            width: percent(100),
+                            height: px(MAP_HEIGHT),
+                            overflow: Overflow::clip(),
+                            border_radius: BorderRadius::all(px(8)),
+                            ..default()
+                        },
+                        BackgroundColor(BG),
+                    ));
+                    c.spawn((ScreenText, label("", 15.0, TEXT)));
+                    c.spawn(row()).with_children(|r| {
+                        r.spawn(button(Action::ScreenOn, "On"));
+                        r.spawn(label("Scale", 16.0, TEXT));
+                        r.spawn(button(Action::ScreenScale(-5), "−5 %"));
+                        r.spawn(button(Action::ScreenScale(5), "+5 %"));
+                        r.spawn(label("Move", 16.0, TEXT));
+                        r.spawn(button(Action::ScreenMove(-10, 0), "Left"));
+                        r.spawn(button(Action::ScreenMove(10, 0), "Right"));
+                        r.spawn(button(Action::ScreenMove(0, -10), "Up"));
+                        r.spawn(button(Action::ScreenMove(0, 10), "Down"));
+                        r.spawn(button(Action::ScreenReset, "Use detected layout"));
                     });
                 });
 
@@ -421,6 +537,181 @@ fn spawn_home(
         .id();
     home.root = Some(root);
     home.camera = Some(camera);
+}
+
+const MAP_HEIGHT: f32 = 210.0;
+
+/// Keep the map in line with the attached monitors and their arrangement.
+#[allow(clippy::type_complexity)]
+fn refresh_screens(
+    mut home: ResMut<Home>,
+    shell: Res<Shell>,
+    monitors: Query<(Entity, &Monitor)>,
+    map: Single<(Entity, &ComputedNode), With<ScreenMap>>,
+    mut boxes: Query<
+        (
+            Entity,
+            &ScreenBox,
+            &mut Node,
+            &mut BackgroundColor,
+            &mut BorderColor,
+            &mut ZIndex,
+        ),
+        Without<ScreenMap>,
+    >,
+    mut text: Single<&mut Text, With<ScreenText>>,
+    mut commands: Commands,
+) {
+    if shell.running {
+        return;
+    }
+    let mut mons: Vec<(Entity, Monitor)> = monitors.iter().map(|(e, m)| (e, m.clone())).collect();
+    mons.sort_by_key(|(e, _)| *e);
+    let mons: Vec<Monitor> = mons.into_iter().map(|(_, m)| m).collect();
+    let (map, computed) = *map;
+    if !home.dragging {
+        let screens = screens::arrange(&mons, &home.saved_screens);
+        if home.screens != screens {
+            home.screens = screens;
+        }
+        let view = MapView::fit(
+            &home.screens,
+            computed.size() * computed.inverse_scale_factor(),
+        );
+        if home.view != view && view.k.is_finite() {
+            home.view = view;
+        }
+    }
+    home.selected = home.selected.min(home.screens.len().saturating_sub(1));
+    if boxes.iter().len() != home.screens.len() {
+        for (e, ..) in &boxes {
+            commands.entity(e).despawn();
+        }
+        commands.entity(map).with_children(|m| {
+            for (i, s) in home.screens.iter().enumerate() {
+                m.spawn((
+                    ScreenBox(i),
+                    Node {
+                        position_type: PositionType::Absolute,
+                        border: UiRect::all(px(2)),
+                        border_radius: BorderRadius::all(px(4)),
+                        justify_content: JustifyContent::Center,
+                        align_items: AlignItems::Center,
+                        overflow: Overflow::clip(),
+                        ..default()
+                    },
+                    BackgroundColor(BUTTON),
+                    BorderColor::all(MUTED),
+                    ZIndex(0),
+                ))
+                .with_child((label(&s.setup.name, 14.0, TEXT), Pickable::IGNORE));
+            }
+        });
+        return;
+    }
+    for (_, b, mut node, mut bg, mut border, mut z) in &mut boxes {
+        // The one being dragged passes over the others.
+        z.set_if_neq(ZIndex(i32::from(b.0 == home.selected)));
+        let Some(s) = home.screens.get(b.0) else {
+            continue;
+        };
+        let (at, size) = home.view.rect(s.bounds());
+        let want = (px(at.x), px(at.y), px(size.x), px(size.y));
+        if (node.left, node.top, node.width, node.height) != want {
+            (node.left, node.top, node.width, node.height) = want;
+        }
+        let color = if s.setup.on { BUTTON_HOVER } else { DISABLED };
+        if bg.0 != color {
+            bg.0 = color;
+        }
+        let edge = BorderColor::all(if b.0 == home.selected { ACCENT } else { MUTED });
+        if *border != edge {
+            *border = edge;
+        }
+    }
+    let line = home.screens.get(home.selected).map_or_else(
+        || "No screens found yet.".into(),
+        |s| {
+            format!(
+                "{}: {}×{} pixels, scale {:.0} %, position {:.0}, {:.0}{}",
+                s.setup.name,
+                s.size.0,
+                s.size.1,
+                s.setup.scale * 100.0,
+                s.setup.x,
+                s.setup.y,
+                if s.setup.on { "" } else { ", off" }
+            )
+        },
+    );
+    if text.0 != line {
+        text.0 = line;
+    }
+}
+
+fn on_screen_press(ev: On<PointerPress>, boxes: Query<&ScreenBox>, mut home: ResMut<Home>) {
+    if let Ok(b) = boxes.get(ev.entity) {
+        home.selected = b.0;
+    }
+}
+
+fn on_screen_drag(ev: On<PointerDrag>, boxes: Query<&ScreenBox>, mut home: ResMut<Home>) {
+    let Ok(b) = boxes.get(ev.entity) else { return };
+    let step = ev.delta / home.view.k;
+    if let Some(s) = home.screens.get_mut(b.0)
+        && step.is_finite()
+    {
+        s.setup.x += step.x;
+        s.setup.y += step.y;
+        home.dragging = true;
+    }
+}
+
+fn on_screen_drop(ev: On<PointerDragEnd>, boxes: Query<&ScreenBox>, mut home: ResMut<Home>) {
+    let Ok(b) = boxes.get(ev.entity) else { return };
+    if home.dragging && b.0 < home.screens.len() {
+        screens::settle(&mut home.screens, b.0, true);
+        home.save_screens();
+    }
+    home.dragging = false;
+}
+
+/// A button of the SCREENS card.
+fn change_screen(home: &mut Home, action: Action) {
+    let i = home.selected;
+    if action == Action::ScreenReset {
+        let attached: Vec<&str> = home.screens.iter().map(|s| s.setup.name.as_str()).collect();
+        home.saved_screens
+            .retain(|s| !attached.contains(&s.name.as_str()));
+        home.backend.save_screens(&home.saved_screens);
+        return;
+    }
+    let others_on = home
+        .screens
+        .iter()
+        .enumerate()
+        .any(|(k, s)| k != i && s.setup.on);
+    let Some(s) = home.screens.get_mut(i) else {
+        return;
+    };
+    match action {
+        Action::ScreenOn if s.setup.on && !others_on => {
+            home.message = Some("At least one screen has to stay on.".into());
+            return;
+        }
+        Action::ScreenOn => s.setup.on = !s.setup.on,
+        Action::ScreenScale(d) => {
+            let percent = (s.setup.scale * 100.0).round() + d as f32;
+            s.setup.scale = (percent / 100.0).clamp(MIN_SCALE, MAX_SCALE);
+        }
+        Action::ScreenMove(dx, dy) => {
+            s.setup.x += dx as f32;
+            s.setup.y += dy as f32;
+        }
+        _ => return,
+    }
+    screens::settle(&mut home.screens, i, false);
+    home.save_screens();
 }
 
 /// Mouse wheel, for windows too small for the whole page.
@@ -446,7 +737,7 @@ fn scroll_home(
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn refresh_home(
     home: Res<Home>,
     shell: Res<Shell>,
@@ -458,7 +749,8 @@ fn refresh_home(
         Query<&mut Text, With<SpotifyOffsetText>>,
         Query<&mut Text>, // button captions
     )>,
-    mut id_row: Query<&mut Node, With<ClientIdRow>>,
+    mut id_row: Query<&mut Node, (With<ClientIdRow>, Without<UpdateRow>)>,
+    mut update_row: Query<&mut Node, With<UpdateRow>>,
     mut buttons: Query<(
         Entity,
         &Action,
@@ -522,6 +814,15 @@ fn refresh_home(
             n.display = display;
         }
     }
+    if let Ok(mut n) = update_row.single_mut() {
+        let display = match status.update {
+            Some(_) => Display::Flex,
+            None => Display::None,
+        };
+        if n.display != display {
+            n.display = display;
+        }
+    }
     let connected = status.spotify == SpotifyStatus::Connected;
     for (e, action, mut bg, hovered, pressed, disabled, kids) in &mut buttons {
         let c = home.choices;
@@ -547,6 +848,13 @@ fn refresh_home(
             Action::Style(p) => (true, c.preset == p),
             Action::Colours(t) => (true, c.theme == t),
             Action::Mix(k) => (c.preset.is_mixed(), c.mix.get(k) == Amount::More),
+            Action::SleepTimer(m) => (true, c.sleep_timer_min == m),
+            Action::CheckUpdates => (true, c.check_updates),
+            Action::ScreenOn => {
+                let s = home.screens.get(home.selected);
+                (s.is_some(), s.is_some_and(|s| s.setup.on))
+            }
+            Action::ScreenScale(_) | Action::ScreenMove(..) => (!home.screens.is_empty(), false),
             _ => (true, false),
         };
         if enabled == disabled {
@@ -556,8 +864,12 @@ fn refresh_home(
                 commands.entity(e).insert(InteractionDisabled);
             }
         }
-        if let Action::Mix(k) = *action {
-            let caption = mix_label(k, c.mix.get(k));
+        let caption = match *action {
+            Action::Mix(k) => Some(mix_label(k, c.mix.get(k))),
+            Action::OpenUpdate => status.update.as_ref().map(|u| format!("Get {}", u.0)),
+            _ => None,
+        };
+        if let Some(caption) = caption {
             for kid in kids {
                 if let Ok(mut t) = texts.p4().get_mut(*kid)
                     && t.0 != caption
@@ -616,6 +928,17 @@ fn on_activate(
             }
             focus.clear();
         }
+        Action::SleepTimer(m) => home.choices.sleep_timer_min = m,
+        Action::CheckUpdates => home.choices.check_updates = !home.choices.check_updates,
+        Action::OpenUpdate => {
+            if let Some((_, page)) = backend.status().update {
+                open_url(page);
+            }
+        }
+        a @ (Action::ScreenOn
+        | Action::ScreenScale(_)
+        | Action::ScreenMove(..)
+        | Action::ScreenReset) => change_screen(&mut home, a),
         Action::OpenDashboard => open_url("https://developer.spotify.com/dashboard"),
         Action::Connect => backend.connect_spotify(),
         Action::Disconnect => backend.disconnect_spotify(),
@@ -658,6 +981,8 @@ fn on_activate(
             | Action::Style(_)
             | Action::Colours(_)
             | Action::Mix(_)
+            | Action::SleepTimer(_)
+            | Action::CheckUpdates
     ) {
         backend.save_choices(&home.choices);
     }
