@@ -1,7 +1,7 @@
 //! Immutable, versioned animation timeline produced by a planner and consumed by
 //! the renderer. Compact typed instructions only, never executable code or frames.
 
-use crate::lyrics::{MAX_LINES, MAX_WORDS_PER_LINE, TimedLine};
+use crate::lyrics::{MAX_LINES, MAX_WORDS_PER_LINE, TimedLine, join_words};
 use crate::model::TrackKey;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::sync::OnceLock;
@@ -95,14 +95,24 @@ pub enum Effect {
     /// Book-page text match cut: sung word highlighted in the centre of a
     /// page of the song's lines; each word cuts to a new page.
     MatchCut,
+    /// A typed page: letters appear in time with the singing.
+    Typewriter,
+    /// Neon tubes that light up word by word.
+    Neon,
+    /// The song's lines roll up like the end credits of a film.
+    Credits,
+    /// Written by hand on notebook paper or a blackboard.
+    Handwritten,
     /// Track title card (intro, missing lyrics).
     Title,
+    /// Closing card after the last line; the track fades to dark.
+    Outro,
     /// Instrumental gaps / no lyrics: calm procedural background.
     Ambient,
 }
 
 impl Effect {
-    pub const LYRIC_EFFECTS: [Effect; 15] = [
+    pub const LYRIC_EFFECTS: [Effect; 19] = [
         Effect::PunchZoom,
         Effect::WordFocus,
         Effect::EditorialHighlight,
@@ -118,7 +128,32 @@ impl Effect {
         Effect::CrossScreenBounce,
         Effect::Karaoke,
         Effect::MatchCut,
+        Effect::Typewriter,
+        Effect::Neon,
+        Effect::Credits,
+        Effect::Handwritten,
     ];
+
+    /// Effects with their own surface and colours: the way in and out is a
+    /// dissolve, and the background stays steady.
+    pub fn is_set_piece(self) -> bool {
+        matches!(
+            self,
+            Effect::MatchCut
+                | Effect::Typewriter
+                | Effect::Neon
+                | Effect::Credits
+                | Effect::Handwritten
+        )
+    }
+
+    /// Printed or written on paper (or a blackboard).
+    pub fn is_on_paper(self) -> bool {
+        matches!(
+            self,
+            Effect::MatchCut | Effect::Typewriter | Effect::Handwritten
+        )
+    }
 
     /// Spatial effects resolved against the display topology at render time
     /// (graceful in-screen variant on a single display).
@@ -169,7 +204,11 @@ pub struct Timeline {
     pub estimated_words: bool,
     pub instrumental: bool,
     pub lyrics_available: bool,
-    /// Normalized lines: `text` is exactly the words joined by single spaces.
+    /// The track length was not known; `duration_ms` is a guess.
+    #[serde(default)]
+    pub open_ended: bool,
+    /// Normalized lines: `text` is exactly the words joined by single spaces
+    /// (none before a glued word). Without lyrics: the title and artists.
     pub lines: Vec<TimedLine>,
     pub scenes: Vec<Scene>,
     /// Built on first use by [`Timeline::page`]; never stored.
@@ -274,8 +313,7 @@ impl Timeline {
             if line.words.is_empty() || line.words.len() > MAX_WORDS_PER_LINE {
                 return Err(bad("line word count out of range"));
             }
-            let joined: Vec<&str> = line.words.iter().map(|w| w.text.as_str()).collect();
-            if line.text != joined.join(" ") {
+            if line.text != join_words(&line.words) {
                 return Err(bad("line text not normalized"));
             }
             let mut wp = line.start_ms;
@@ -313,7 +351,7 @@ impl Timeline {
                     }
                 }
                 None => {
-                    if !matches!(s.effect, Effect::Title | Effect::Ambient) {
+                    if !matches!(s.effect, Effect::Title | Effect::Ambient | Effect::Outro) {
                         return Err(bad("lyric effect without line"));
                     }
                 }
@@ -368,6 +406,7 @@ mod tests {
             words: words
                 .iter()
                 .map(|(t, s, e)| TimedWord {
+                    glued: false,
                     start_ms: *s,
                     end_ms: *e,
                     text: (*t).into(),
@@ -408,6 +447,7 @@ mod tests {
             estimated_words: false,
             instrumental: false,
             lyrics_available: true,
+            open_ended: false,
             lines: vec![
                 line(1000, 4000, &[("City", 1000, 1800), ("lights", 1800, 4000)]),
                 line(4000, 7000, &[("We", 4000, 5000), ("move", 5000, 7000)]),

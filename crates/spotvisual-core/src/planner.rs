@@ -1,7 +1,9 @@
 //! Deterministic procedural composition planner.
 
 use crate::hash::{Rng, fingerprint, fnv1a64};
-use crate::lyrics::{TimedLine, TimedLyrics};
+use crate::lyrics::{
+    MAX_LINES, MAX_WORDS_PER_LINE, TimedLine, TimedLyrics, estimate_words, join_words,
+};
 use crate::model::Track;
 use crate::timeline::{
     Effect, MAX_DURATION_MS, MAX_SCENES, Palette, Rgb, SCHEMA_VERSION, Scene, Timeline,
@@ -11,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
 
-pub const PLANNER_VERSION: &str = "procedural-v5";
+pub const PLANNER_VERSION: &str = "procedural-v6";
 
 /// Lines with more words are split into chunks of `CHUNK_WORDS`.
 const SPLIT_ABOVE_WORDS: usize = 8;
@@ -23,6 +25,10 @@ const AMBIENT_GAP_MS: u64 = 2_500;
 const MIN_BACKGROUND_HOLD_MS: u64 = 700;
 const UNKNOWN_DURATION_TAIL_MS: u64 = 4_000;
 const NO_LYRICS_DURATION_MS: u64 = 180_000;
+/// Longest time for the title card at the start and the closing card.
+const CARD_MS: u64 = 8_000;
+/// A shorter rest after the last line gets no closing card.
+const MIN_OUTRO_MS: u64 = 1_500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,15 +45,27 @@ pub enum Preset {
     /// Text match cut: a page of the song's lines, sung word highlighted in
     /// the centre, a new page on every word.
     MatchCut,
+    /// A typed page.
+    Typewriter,
+    /// Neon tubes that light up word by word.
+    Neon,
+    /// Rolling film credits.
+    Credits,
+    /// Written by hand.
+    Handwritten,
 }
 
 impl Preset {
-    pub const ALL: [Preset; 5] = [
+    pub const ALL: [Preset; 9] = [
         Preset::Adaptive,
         Preset::Calm,
         Preset::Energetic,
         Preset::Karaoke,
         Preset::MatchCut,
+        Preset::Typewriter,
+        Preset::Neon,
+        Preset::Credits,
+        Preset::Handwritten,
     ];
 
     pub fn label(self) -> &'static str {
@@ -57,12 +75,29 @@ impl Preset {
             Preset::Energetic => "Club",
             Preset::Karaoke => "Karaoke",
             Preset::MatchCut => "Match cut",
+            Preset::Typewriter => "Typewriter",
+            Preset::Neon => "Neon",
+            Preset::Credits => "Film credits",
+            Preset::Handwritten => "Handwritten",
         }
+    }
+
+    /// The effect of a style that uses only one.
+    fn only(self) -> Option<Effect> {
+        Some(match self {
+            Preset::Karaoke => Effect::Karaoke,
+            Preset::MatchCut => Effect::MatchCut,
+            Preset::Typewriter => Effect::Typewriter,
+            Preset::Neon => Effect::Neon,
+            Preset::Credits => Effect::Credits,
+            Preset::Handwritten => Effect::Handwritten,
+            Preset::Adaptive | Preset::Calm | Preset::Energetic => return None,
+        })
     }
 
     /// Whether the style mixes effects, so that the effect mix applies.
     pub fn is_mixed(self) -> bool {
-        !matches!(self, Preset::Karaoke | Preset::MatchCut)
+        self.only().is_none()
     }
 }
 
@@ -77,22 +112,25 @@ pub enum Theme {
     Dark,
     /// Black, white and grey.
     Mono,
+    /// Colours of the album cover; vivid when there is none.
+    Album,
 }
 
 impl Theme {
-    pub const ALL: [Theme; 3] = [Theme::Vivid, Theme::Dark, Theme::Mono];
+    pub const ALL: [Theme; 4] = [Theme::Vivid, Theme::Dark, Theme::Mono, Theme::Album];
 
     pub fn label(self) -> &'static str {
         match self {
             Theme::Vivid => "Vivid",
             Theme::Dark => "Dark",
             Theme::Mono => "Mono",
+            Theme::Album => "Album cover",
         }
     }
 
     pub fn palettes(self) -> &'static [Palette] {
         match self {
-            Theme::Vivid => &PALETTES,
+            Theme::Vivid | Theme::Album => &PALETTES,
             Theme::Dark => &DARK_PALETTES,
             Theme::Mono => &MONO_PALETTES,
         }
@@ -102,7 +140,7 @@ impl Theme {
 /// Printed pages for the match cut (ink, paper, highlighter).
 fn print_palettes(theme: Theme) -> &'static [Palette] {
     match theme {
-        Theme::Vivid => {
+        Theme::Vivid | Theme::Album => {
             const {
                 &[
                     p(0x0B0B0B, 0xF6F6F4, 0xF2FF45), // white stock, lime marker
@@ -130,6 +168,67 @@ fn print_palettes(theme: Theme) -> &'static [Palette] {
     }
 }
 
+/// Colours of the effects with a surface of their own.
+fn own_palettes(effect: Effect, theme: Theme) -> Option<&'static [Palette]> {
+    let mono = theme == Theme::Mono;
+    let dark = theme == Theme::Dark;
+    Some(match effect {
+        Effect::MatchCut => print_palettes(theme),
+        Effect::Typewriter if mono => const { &[p(0x111111, 0xF4F4F4, 0x565656)] },
+        Effect::Typewriter if dark => const { &[p(0xE9E4D6, 0x1A1814, 0xFF7A5C)] },
+        Effect::Typewriter => const { &[p(0x1A1A1A, 0xF3EFE4, 0xB3261E)] },
+        Effect::Neon if mono => const { &[p(0xFFFFFF, 0x0C0C0C, 0xBFBFBF)] },
+        Effect::Neon => {
+            const {
+                &[
+                    p(0xFFE3F3, 0x140B1E, 0xFF3DAE), // pink tube
+                    p(0xE0FBFF, 0x08131C, 0x19D3FF), // blue tube
+                    p(0xFFF3D6, 0x1A0D0A, 0xFF7A1A), // orange tube
+                ]
+            }
+        }
+        Effect::Credits if mono => const { &[p(0xEEEEEE, 0x080808, 0xAAAAAA)] },
+        Effect::Credits => const { &[p(0xF2EAD8, 0x090909, 0xE3B65B)] },
+        Effect::Handwritten if mono => const { &[p(0x151515, 0xFAFAFA, 0x6A6A6A)] },
+        Effect::Handwritten if dark => const { &[p(0xF2F5EE, 0x1F3B33, 0xFFE27A)] },
+        Effect::Handwritten => const { &[p(0x1E3A8A, 0xFBFAF3, 0xD9364F)] },
+        _ => return None,
+    })
+}
+
+/// Palettes to plan with, with the album cover worked in for that theme.
+struct Colours<'a> {
+    theme: Theme,
+    cover: Option<&'a [Palette]>,
+}
+
+impl Colours<'_> {
+    /// Palettes for ordinary scenes, or for one effect with its own surface.
+    fn of(&self, effect: Option<Effect>) -> Vec<Palette> {
+        let cover = self
+            .cover
+            .filter(|c| self.theme == Theme::Album && c.len() > 1);
+        let own = effect.and_then(|e| own_palettes(e, self.theme));
+        match (own, cover) {
+            (None, Some(c)) => c.to_vec(),
+            (None, None) => self.theme.palettes().to_vec(),
+            (Some(own), None) => own.to_vec(),
+            // Keep the surface, take the accent from the cover if it shows up.
+            (Some(own), Some(c)) => {
+                let accents = c.iter().flat_map(|c| [c.accent, c.background]);
+                let tinted = |p: &Palette| Palette {
+                    accent: accents
+                        .clone()
+                        .find(|a| a.contrast(p.background) >= 3.0)
+                        .unwrap_or(p.accent),
+                    ..*p
+                };
+                own.iter().map(tinted).collect()
+            }
+        }
+    }
+}
+
 /// Groups of effects the user can turn off or ask for more often.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -143,10 +242,14 @@ pub enum EffectKind {
     Travel,
     Karaoke,
     MatchCut,
+    Typewriter,
+    Neon,
+    Credits,
+    Handwritten,
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 9] = [
+    pub const ALL: [EffectKind; 13] = [
         EffectKind::BigWords,
         EffectKind::Lines,
         EffectKind::WordWall,
@@ -156,6 +259,10 @@ impl EffectKind {
         EffectKind::Travel,
         EffectKind::Karaoke,
         EffectKind::MatchCut,
+        EffectKind::Typewriter,
+        EffectKind::Neon,
+        EffectKind::Credits,
+        EffectKind::Handwritten,
     ];
 
     pub fn label(self) -> &'static str {
@@ -169,6 +276,10 @@ impl EffectKind {
             EffectKind::Travel => "Moving words",
             EffectKind::Karaoke => "Karaoke",
             EffectKind::MatchCut => "Match cut",
+            EffectKind::Typewriter => "Typewriter",
+            EffectKind::Neon => "Neon",
+            EffectKind::Credits => "Film credits",
+            EffectKind::Handwritten => "Handwritten",
         }
     }
 
@@ -187,7 +298,11 @@ impl EffectKind {
             | Effect::SeamSpan => EffectKind::Travel,
             Effect::Karaoke => EffectKind::Karaoke,
             Effect::MatchCut => EffectKind::MatchCut,
-            Effect::Title | Effect::Ambient => return None,
+            Effect::Typewriter => EffectKind::Typewriter,
+            Effect::Neon => EffectKind::Neon,
+            Effect::Credits => EffectKind::Credits,
+            Effect::Handwritten => EffectKind::Handwritten,
+            Effect::Title | Effect::Ambient | Effect::Outro => return None,
         })
     }
 }
@@ -259,7 +374,7 @@ pub struct PlannerConfig {
     pub preset: Preset,
     #[serde(default)]
     pub theme: Theme,
-    /// Karaoke and match cut have one effect and ignore this.
+    /// Styles with a single effect ignore this.
     #[serde(default)]
     pub mix: EffectMix,
 }
@@ -338,22 +453,78 @@ pub struct ProceduralPlanner;
 
 /// Plan an existing timeline again in another style, from the lyrics it
 /// already carries. Gives the same result as planning the track from scratch.
-pub fn restyle(tl: &Timeline, config: &PlannerConfig) -> Result<Timeline, PlannerError> {
+/// `cover` holds the colours of the album cover for [`Theme::Album`].
+pub fn restyle(
+    tl: &Timeline,
+    config: &PlannerConfig,
+    cover: Option<&[Palette]>,
+) -> Result<Timeline, PlannerError> {
     let track = Track {
         key: tl.track_key.clone(),
         title: tl.title.clone(),
         artists: vec![tl.artists.clone()],
         album: None,
-        duration_ms: Some(tl.duration_ms),
+        duration_ms: (!tl.open_ended).then_some(tl.duration_ms),
         art: None,
     };
     let lyrics = TimedLyrics {
-        lines: tl.lines.clone(),
+        lines: if tl.lyrics_available {
+            tl.lines.clone()
+        } else {
+            Vec::new()
+        },
         instrumental: tl.instrumental,
         fingerprint: tl.source_fingerprint.clone(),
         format: String::new(),
     };
-    ProceduralPlanner.plan(&track, Some(&lyrics), config)
+    plan(&track, Some(&lyrics), config, cover)
+}
+
+/// A show for tracks without lyrics: the title and the artists as lines at a
+/// steady pace, in blocks with calm pauses between them.
+fn show_lines(track: &Track, duration: u64) -> Vec<TimedLine> {
+    const LINES_PER_BLOCK: usize = 4;
+    let texts: Vec<String> = [track.title.clone(), track.artist_line()]
+        .iter()
+        .map(|t| {
+            t.split_whitespace()
+                .take(MAX_WORDS_PER_LINE)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .filter(|t| !t.is_empty())
+        .collect();
+    if texts.is_empty() {
+        return Vec::new();
+    }
+    // Longer beats for very long tracks keep the timeline small.
+    let line_ms = (duration / (MAX_LINES as u64 / 4)).max(4_000);
+    let mut out = Vec::new();
+    let mut at = CARD_MS;
+    while at + 2 * line_ms <= duration {
+        for i in 0..LINES_PER_BLOCK {
+            let end = at + line_ms;
+            if end > duration {
+                break;
+            }
+            let text = &texts[i % texts.len()];
+            // The words come at a readable pace, then the last one stays.
+            let n = text.split_whitespace().count() as u64;
+            let mut words = estimate_words(text, at, at + (n * 600).min(line_ms * 3 / 4));
+            if let Some(w) = words.last_mut() {
+                w.end_ms = end;
+            }
+            out.push(TimedLine {
+                start_ms: at,
+                end_ms: end,
+                text: text.clone(),
+                words,
+            });
+            at = end;
+        }
+        at += 2 * line_ms;
+    }
+    out
 }
 
 /// Words of a line without case and punctuation, to recognise repeats.
@@ -413,7 +584,14 @@ impl Section {
         use Effect::*;
         let calm = matches!(
             e,
-            EditorialHighlight | WordFocus | GeometryTunnel | Karaoke | LetterFocus
+            EditorialHighlight
+                | WordFocus
+                | GeometryTunnel
+                | Karaoke
+                | LetterFocus
+                | Typewriter
+                | Credits
+                | Handwritten
         );
         match (self, calm) {
             (Section::Unknown, _) => 1,
@@ -464,11 +642,8 @@ fn normalize_lines(lyrics: &TimedLyrics, duration: u64) -> Vec<TimedLine> {
                 words[i].end_ms = words[i].end_ms.max(words[i].start_ms);
             }
         }
-        let text = words
-            .iter()
-            .map(|w| w.text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
+        words[0].glued = false;
+        let text = join_words(&words);
         out.push(TimedLine {
             start_ms: start,
             end_ms: end,
@@ -527,10 +702,8 @@ fn candidates(
     preset: Preset,
 ) -> Vec<(Effect, u32)> {
     use Effect::*;
-    match preset {
-        Preset::Karaoke => return vec![(Karaoke, 1)],
-        Preset::MatchCut => return vec![(MatchCut, 1)],
-        _ => {}
+    if let Some(e) = preset.only() {
+        return vec![(e, 1)];
     }
     if preset == Preset::Calm {
         return vec![(EditorialHighlight, 5), (WordFocus, 4), (GeometryTunnel, 2)];
@@ -580,6 +753,10 @@ fn candidates(
         }
         if n >= 3 {
             c.push((Karaoke, 5));
+        }
+        // Whole scenes of their own: long enough to arrive and to read.
+        if n >= 2 && dur >= 1_800 {
+            c.extend([(Neon, 4), (Handwritten, 3), (Typewriter, 3), (Credits, 2)]);
         }
     }
     if repeated {
@@ -656,250 +833,282 @@ impl TimelinePlanner for ProceduralPlanner {
         lyrics: Option<&TimedLyrics>,
         config: &PlannerConfig,
     ) -> Result<Timeline, PlannerError> {
-        let lyric_end = lyrics.and_then(|l| l.lines.last()).map(|l| l.end_ms);
-        let duration = track
-            .duration_ms
-            .filter(|d| *d > 0)
-            .or(lyric_end.map(|e| e + UNKNOWN_DURATION_TAIL_MS))
-            .unwrap_or(NO_LYRICS_DURATION_MS);
-        if duration > MAX_DURATION_MS {
-            return Err(PlannerError::Duration);
-        }
-        let fp = lyrics.map_or("none", |l| l.fingerprint.as_str());
-        let config_hash = config.hash();
-        let key = track.key.to_string();
-        let seed = fnv1a64(&[
-            key.as_bytes(),
-            fp.as_bytes(),
-            PLANNER_VERSION.as_bytes(),
-            config_hash.as_bytes(),
-        ]);
-        let mut rng = Rng::new(seed);
+        plan(track, lyrics, config, None)
+    }
+}
 
-        let lines = lyrics
-            .map(|l| normalize_lines(l, duration))
-            .unwrap_or_default();
-        let match_cut = config.preset == Preset::MatchCut;
-        let palettes = if match_cut {
-            print_palettes(config.theme)
-        } else {
-            config.theme.palettes()
-        };
-        // Highlighter colours are not readable as text on paper, so title and
-        // ambient scenes of a printed page use ink only.
-        let plain = |p: Palette| Palette {
-            accent: if match_cut { p.foreground } else { p.accent },
-            ..p
-        };
-        let mut palette_idx = rng.below(palettes.len());
-        let mut scenes: Vec<Scene> = Vec::new();
-        let preset_scale = match config.preset {
-            Preset::Calm | Preset::Karaoke => 0.45,
-            Preset::Adaptive => 0.8,
-            Preset::Energetic | Preset::MatchCut => 1.0,
-        };
-        let push = |scenes: &mut Vec<Scene>, s: Scene| {
-            if scenes.len() < MAX_SCENES && s.end_ms > s.start_ms {
-                scenes.push(s);
-            }
-        };
-        let ambient = |start, end, palette, variant| Scene {
-            start_ms: start,
-            end_ms: end,
+fn plan(
+    track: &Track,
+    lyrics: Option<&TimedLyrics>,
+    config: &PlannerConfig,
+    cover: Option<&[Palette]>,
+) -> Result<Timeline, PlannerError> {
+    let lyric_end = lyrics.and_then(|l| l.lines.last()).map(|l| l.end_ms);
+    let known = track.duration_ms.filter(|d| *d > 0);
+    let duration = known
+        .or(lyric_end.map(|e| e + UNKNOWN_DURATION_TAIL_MS))
+        .unwrap_or(NO_LYRICS_DURATION_MS);
+    if duration > MAX_DURATION_MS {
+        return Err(PlannerError::Duration);
+    }
+    let fp = lyrics.map_or("none", |l| l.fingerprint.as_str());
+    let config_hash = config.hash();
+    let key = track.key.to_string();
+    let seed = fnv1a64(&[
+        key.as_bytes(),
+        fp.as_bytes(),
+        PLANNER_VERSION.as_bytes(),
+        config_hash.as_bytes(),
+    ]);
+    let mut rng = Rng::new(seed);
+
+    let mut lines = lyrics
+        .map(|l| normalize_lines(l, duration))
+        .unwrap_or_default();
+    let lyrics_available = !lines.is_empty();
+    if !lyrics_available {
+        lines = show_lines(track, duration);
+    }
+    let only = config.preset.only();
+    let match_cut = config.preset == Preset::MatchCut;
+    let colours = Colours {
+        theme: config.theme,
+        cover,
+    };
+    let palettes = colours.of(only);
+    // Highlighter colours are not readable as text on paper, so title and
+    // ambient scenes of a printed page use ink only.
+    let plain = |p: Palette| Palette {
+        accent: if match_cut { p.foreground } else { p.accent },
+        ..p
+    };
+    let mut palette_idx = rng.below(palettes.len());
+    let mut scenes: Vec<Scene> = Vec::new();
+    let preset_scale = match config.preset {
+        Preset::Adaptive => 0.8,
+        Preset::Energetic | Preset::MatchCut | Preset::Neon => 1.0,
+        _ => 0.45,
+    };
+    let push = |scenes: &mut Vec<Scene>, s: Scene| {
+        if scenes.len() < MAX_SCENES && s.end_ms > s.start_ms {
+            scenes.push(s);
+        }
+    };
+    let ambient = |start, end, palette, variant| Scene {
+        start_ms: start,
+        end_ms: end,
+        line: None,
+        first_word: 0,
+        end_word: 0,
+        effect: Effect::Ambient,
+        palette,
+        intensity: 0.4 * preset_scale,
+        transition_ms: 600,
+        variant,
+    };
+
+    let chunks = chunks(&lines);
+    let first_start = chunks.first().map_or(duration, |c| c.start_ms);
+    // Closing card, only when the end of the track is known.
+    let last_end = chunks.last().map_or(CARD_MS, |c| c.end_ms);
+    let outro = known.filter(|d| last_end + MIN_OUTRO_MS <= *d);
+    let content_end = outro.map_or(duration, |d| last_end.max(d.saturating_sub(CARD_MS)));
+    // Intro: title card, then a calm wait for the first line.
+    let title_end = first_start.min(content_end).min(CARD_MS);
+    // A sliver of waiting is not worth a scene.
+    let title_end = if first_start.min(content_end) - title_end < AMBIENT_GAP_MS {
+        first_start.min(content_end)
+    } else {
+        title_end
+    };
+    push(
+        &mut scenes,
+        Scene {
+            start_ms: 0,
+            end_ms: title_end,
             line: None,
             first_word: 0,
             end_word: 0,
-            effect: Effect::Ambient,
-            palette,
-            intensity: 0.4 * preset_scale,
-            transition_ms: 600,
-            variant,
-        };
+            effect: Effect::Title,
+            palette: plain(palettes[palette_idx]),
+            intensity: 0.5 * preset_scale,
+            transition_ms: 400,
+            variant: rng.below(4) as u32,
+        },
+    );
 
-        let chunks = chunks(&lines);
-        let first_start = chunks.first().map_or(duration, |c| c.start_ms);
-        // Intro: title card (whole track if there are no lyrics).
-        let title_end = if chunks.is_empty() {
-            duration.min(8_000)
+    if title_end < first_start.min(content_end) {
+        let until = first_start.min(content_end);
+        push(
+            &mut scenes,
+            ambient(title_end, until, plain(palettes[palette_idx]), 0),
+        );
+    }
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut recent: Vec<Effect> = Vec::new();
+    let mut last_bg_change = 0u64;
+    let mut was_set = false;
+    let texts: Vec<String> = lines.iter().map(plain_text).collect();
+    let chorus = match config.preset {
+        Preset::Adaptive if lyrics_available => chorus_lines(&texts),
+        _ => vec![false; lines.len()],
+    };
+    let has_chorus = chorus.contains(&true);
+    // A chorus line looks the same every time it returns.
+    let mut looks: HashMap<(&str, usize), (Effect, Palette, usize, u32)> = HashMap::new();
+    for (i, c) in chunks.iter().enumerate() {
+        let line = &lines[c.line];
+        let words: Vec<&str> = line.words[c.first..c.end]
+            .iter()
+            .map(|w| w.text.as_str())
+            .collect();
+        let next_start = chunks.get(i + 1).map_or(content_end, |n| n.start_ms);
+        // Absorb short gaps so the screen never goes blank between lines.
+        let gap = next_start.saturating_sub(c.end_ms);
+        let end_ms = if gap < AMBIENT_GAP_MS {
+            next_start
         } else {
-            first_start
+            c.end_ms
         };
+        let dur = end_ms - c.start_ms;
+        // A word wall suits a line that repeats (known ahead for a chorus).
+        let repeated = c.first == 0 && (!seen.insert(line.text.as_str()) || chorus[c.line]);
+        let emphasis = line.text.ends_with('!')
+            || words.iter().any(|w| {
+                w.chars().count() > 2
+                    && w.chars().all(|ch| !ch.is_lowercase())
+                    && w.chars().any(char::is_uppercase)
+            });
+        let held = c.start_ms.saturating_sub(last_bg_change) >= MIN_BACKGROUND_HOLD_MS;
+        let mut cands = candidates(&words, dur, repeated, emphasis, config.preset);
+        let section = match (has_chorus, chorus[c.line]) {
+            (false, _) => Section::Unknown,
+            (_, false) => Section::Verse,
+            (_, true) => Section::Chorus,
+        };
+        if config.preset.is_mixed() {
+            for (e, w) in &mut cands {
+                *w *= config.mix.weight(*e) * section.weight(*e);
+                if e.is_set_piece() && !held {
+                    *w = 0; // going there changes the background
+                }
+            }
+            cands.retain(|(_, w)| *w > 0);
+            if cands.is_empty() {
+                cands.push((Effect::WordFocus, 1));
+            }
+        }
+        // The same line sung twice in a row still changes effect.
+        let echo = i > 0 && texts[chunks[i - 1].line] == texts[c.line];
+        let look_key = (texts[c.line].as_str(), c.first);
+        let look = (section == Section::Chorus)
+            .then(|| looks.get(&look_key).copied())
+            .flatten()
+            .filter(|(e, ..)| {
+                cands.iter().any(|(c, _)| c == e) && (!echo || recent.last() != Some(e))
+            });
+        let effect = look.map_or_else(|| pick(&mut rng, &cands, &recent), |l| l.0);
+        recent.push(effect);
+        if recent.len() > 2 {
+            recent.remove(0);
+        }
+        // A single style keeps one palette for the whole song: a steady screen
+        // to read. Only the match cut takes a new sheet of paper.
+        // Leaving a set piece always changes it (it was held long enough).
+        if (only.is_none() || match_cut)
+            && palettes.len() > 1
+            && held
+            && (dur >= MIN_BACKGROUND_HOLD_MS || was_set)
+        {
+            palette_idx = match look {
+                Some(l) => l.2,
+                None => (palette_idx + 1 + rng.below(palettes.len() - 1)) % palettes.len(),
+            };
+            last_bg_change = c.start_ms;
+        }
+        was_set = effect.is_set_piece() && only.is_none();
+        let palette = if let (Some(l), true) = (look, was_set) {
+            l.1
+        } else if was_set {
+            let own = colours.of(Some(effect));
+            own[rng.below(own.len())]
+        } else {
+            palettes[palette_idx]
+        };
+        let lift = match section {
+            Section::Unknown => 0.0,
+            Section::Verse => -0.15,
+            Section::Chorus => 0.25,
+        };
+        let intensity = ((0.55 + 0.45 * rng.unit() + lift + if emphasis { 0.15 } else { 0.0 })
+            * preset_scale)
+            .clamp(0.0, 1.0);
+        let variant = look.map_or_else(|| rng.below(8) as u32, |l| l.3);
+        looks
+            .entry(look_key)
+            .or_insert((effect, palette, palette_idx, variant));
         push(
             &mut scenes,
             Scene {
-                start_ms: 0,
-                end_ms: title_end,
-                line: None,
-                first_word: 0,
-                end_word: 0,
-                effect: Effect::Title,
-                palette: plain(palettes[palette_idx]),
-                intensity: 0.5 * preset_scale,
-                transition_ms: 400,
-                variant: rng.below(4) as u32,
+                start_ms: c.start_ms,
+                end_ms,
+                line: Some(c.line as u32),
+                first_word: c.first as u32,
+                end_word: c.end as u32,
+                effect,
+                palette,
+                intensity,
+                transition_ms: (dur / 4).clamp(120, 400) as u32,
+                variant,
             },
         );
-
-        let mut seen: HashSet<&str> = HashSet::new();
-        let mut recent: Vec<Effect> = Vec::new();
-        let mut last_bg_change = 0u64;
-        let mut was_print = false;
-        let texts: Vec<String> = lines.iter().map(plain_text).collect();
-        let chorus = match config.preset {
-            Preset::Adaptive => chorus_lines(&texts),
-            _ => vec![false; lines.len()],
-        };
-        let has_chorus = chorus.contains(&true);
-        // A chorus line looks the same every time it returns.
-        let mut looks: HashMap<(&str, usize), (Effect, Palette, usize, u32)> = HashMap::new();
-        for (i, c) in chunks.iter().enumerate() {
-            let line = &lines[c.line];
-            let words: Vec<&str> = line.words[c.first..c.end]
-                .iter()
-                .map(|w| w.text.as_str())
-                .collect();
-            let next_start = chunks.get(i + 1).map_or(duration, |n| n.start_ms);
-            // Absorb short gaps so the screen never goes blank between lines.
-            let gap = next_start.saturating_sub(c.end_ms);
-            let end_ms = if gap < AMBIENT_GAP_MS {
-                next_start
-            } else {
-                c.end_ms
-            };
-            let dur = end_ms - c.start_ms;
-            // A word wall suits a line that repeats (known ahead for a chorus).
-            let repeated = c.first == 0 && (!seen.insert(line.text.as_str()) || chorus[c.line]);
-            let emphasis = line.text.ends_with('!')
-                || words.iter().any(|w| {
-                    w.chars().count() > 2
-                        && w.chars().all(|ch| !ch.is_lowercase())
-                        && w.chars().any(char::is_uppercase)
-                });
-            let held = c.start_ms.saturating_sub(last_bg_change) >= MIN_BACKGROUND_HOLD_MS;
-            let mut cands = candidates(&words, dur, repeated, emphasis, config.preset);
-            let section = match (has_chorus, chorus[c.line]) {
-                (false, _) => Section::Unknown,
-                (_, false) => Section::Verse,
-                (_, true) => Section::Chorus,
-            };
-            if config.preset.is_mixed() {
-                for (e, w) in &mut cands {
-                    *w *= config.mix.weight(*e) * section.weight(*e);
-                    if *e == Effect::MatchCut && !held {
-                        *w = 0; // going to paper changes the background
-                    }
-                }
-                cands.retain(|(_, w)| *w > 0);
-                if cands.is_empty() {
-                    cands.push((Effect::WordFocus, 1));
-                }
-            }
-            // The same line sung twice in a row still changes effect.
-            let echo = i > 0 && texts[chunks[i - 1].line] == texts[c.line];
-            let look_key = (texts[c.line].as_str(), c.first);
-            let look = (section == Section::Chorus)
-                .then(|| looks.get(&look_key).copied())
-                .flatten()
-                .filter(|(e, ..)| {
-                    cands.iter().any(|(c, _)| c == e) && (!echo || recent.last() != Some(e))
-                });
-            let effect = look.map_or_else(|| pick(&mut rng, &cands, &recent), |l| l.0);
-            recent.push(effect);
-            if recent.len() > 2 {
-                recent.remove(0);
-            }
-            // Karaoke keeps one palette for the whole song: a steady screen to read.
-            // Leaving a printed page always changes it (the page was held long enough).
-            if config.preset != Preset::Karaoke
-                && held
-                && (dur >= MIN_BACKGROUND_HOLD_MS || was_print)
-            {
-                palette_idx = match look {
-                    Some(l) => l.2,
-                    None => (palette_idx + 1 + rng.below(palettes.len() - 1)) % palettes.len(),
-                };
-                last_bg_change = c.start_ms;
-            }
-            was_print = effect == Effect::MatchCut && !match_cut;
-            let palette = if let (Some(l), true) = (look, was_print) {
-                l.1
-            } else if was_print {
-                let print = print_palettes(config.theme);
-                print[rng.below(print.len())]
-            } else {
-                palettes[palette_idx]
-            };
-            let lift = match section {
-                Section::Unknown => 0.0,
-                Section::Verse => -0.15,
-                Section::Chorus => 0.25,
-            };
-            let intensity = ((0.55 + 0.45 * rng.unit() + lift + if emphasis { 0.15 } else { 0.0 })
-                * preset_scale)
-                .clamp(0.0, 1.0);
-            let variant = look.map_or_else(|| rng.below(8) as u32, |l| l.3);
-            looks
-                .entry(look_key)
-                .or_insert((effect, palette, palette_idx, variant));
-            push(
-                &mut scenes,
-                Scene {
-                    start_ms: c.start_ms,
-                    end_ms,
-                    line: Some(c.line as u32),
-                    first_word: c.first as u32,
-                    end_word: c.end as u32,
-                    effect,
-                    palette,
-                    intensity,
-                    transition_ms: (dur / 4).clamp(120, 400) as u32,
-                    variant,
-                },
-            );
-            if end_ms < next_start {
-                push(
-                    &mut scenes,
-                    ambient(
-                        end_ms,
-                        next_start,
-                        plain(palettes[palette_idx]),
-                        rng.below(4) as u32,
-                    ),
-                );
-            }
-        }
-        if chunks.is_empty() && title_end < duration {
+        if end_ms < next_start {
             push(
                 &mut scenes,
                 ambient(
-                    title_end,
-                    duration,
-                    plain(palettes[(palette_idx + 3) % palettes.len()]),
-                    0,
+                    end_ms,
+                    next_start,
+                    plain(palettes[palette_idx]),
+                    rng.below(4) as u32,
                 ),
             );
         }
-
-        let timeline = Timeline {
-            schema_version: SCHEMA_VERSION,
-            planner_version: PLANNER_VERSION.into(),
-            track_key: track.key.clone(),
-            title: track.title.clone(),
-            artists: track.artist_line(),
-            duration_ms: duration,
-            source_fingerprint: fp.to_string(),
-            config_hash,
-            seed,
-            estimated_words: lyrics.is_some_and(TimedLyrics::has_estimated_words),
-            instrumental: lyrics.is_some_and(|l| l.instrumental),
-            lyrics_available: !lines.is_empty(),
-            lines,
-            scenes,
-            page: Default::default(),
-        };
-        timeline.validate()?;
-        Ok(timeline)
     }
+    if content_end < duration {
+        let last = scenes.last().map_or(palettes[palette_idx], |s| s.palette);
+        push(
+            &mut scenes,
+            Scene {
+                start_ms: content_end,
+                end_ms: duration,
+                effect: Effect::Outro,
+                transition_ms: 800,
+                ..ambient(0, 0, plain(last), 0)
+            },
+        );
+    }
+
+    let timeline = Timeline {
+        schema_version: SCHEMA_VERSION,
+        planner_version: PLANNER_VERSION.into(),
+        track_key: track.key.clone(),
+        title: track.title.clone(),
+        artists: track.artist_line(),
+        duration_ms: duration,
+        source_fingerprint: fp.to_string(),
+        config_hash,
+        seed,
+        estimated_words: lyrics.is_some_and(TimedLyrics::has_estimated_words),
+        instrumental: lyrics.is_some_and(|l| l.instrumental),
+        lyrics_available,
+        open_ended: known.is_none(),
+        lines,
+        scenes,
+        page: Default::default(),
+    };
+    timeline.validate()?;
+    Ok(timeline)
 }
 
 #[cfg(test)]
@@ -1013,11 +1222,22 @@ mod tests {
         let t = ProceduralPlanner
             .plan(&track(Some(60_000)), None, &PlannerConfig::default())
             .unwrap();
-        assert_eq!(
-            t.scenes.iter().map(|s| s.effect).collect::<Vec<_>>(),
-            vec![Effect::Title, Effect::Ambient]
-        );
-        assert!(!t.lyrics_available && t.lines.is_empty());
+        // Title card, a show with the title and artist, calm pauses, closing card.
+        assert!(!t.lyrics_available);
+        assert!(t.lines.iter().all(|l| l.text == "T" || l.text == "A"));
+        assert_eq!(t.scenes[0].effect, Effect::Title);
+        assert_eq!(t.scenes.last().unwrap().effect, Effect::Outro);
+        assert!(t.scenes.iter().any(|s| s.effect == Effect::Ambient));
+        assert!(t.scenes.iter().filter(|s| s.line.is_some()).count() >= 8);
+        assert!(t.scenes.windows(2).all(|w| w[0].end_ms == w[1].start_ms));
+        let day = ProceduralPlanner
+            .plan(
+                &track(Some(MAX_DURATION_MS)),
+                None,
+                &PlannerConfig::default(),
+            )
+            .unwrap();
+        assert!(day.lines.len() < MAX_LINES);
         let inst = TimedLyrics::instrumental("i".into());
         let t = ProceduralPlanner
             .plan(&track(None), Some(&inst), &PlannerConfig::default())
@@ -1081,6 +1301,56 @@ mod tests {
     }
 
     #[test]
+    fn intro_and_outro_frame_the_song() {
+        let (lyrics, _) = parse_lrc("[00:30.00]first line here\n", Some(60_000)).unwrap();
+        let cfg = PlannerConfig::default();
+        let plan = |d| {
+            ProceduralPlanner
+                .plan(&track(d), Some(&lyrics), &cfg)
+                .unwrap()
+        };
+        let known = plan(Some(60_000));
+        let shape: Vec<_> = known.scenes.iter().map(|s| (s.effect, s.end_ms)).collect();
+        assert_eq!(shape[0], (Effect::Title, CARD_MS));
+        assert_eq!(shape[1], (Effect::Ambient, 30_000));
+        assert_eq!(shape[shape.len() - 1], (Effect::Outro, 60_000));
+        // An unknown length must not fade out while the song goes on.
+        let open = plan(None);
+        assert!(open.open_ended && open.scenes.iter().all(|s| s.effect != Effect::Outro));
+    }
+
+    #[test]
+    fn album_colours_reach_every_kind_of_scene() {
+        let (lyrics, _) = parse_lrc(LRC, Some(30_000)).unwrap();
+        let cover =
+            crate::cover::palettes(&[vec![[16, 48, 192]; 70], vec![[240, 128, 32]; 30]].concat())
+                .unwrap();
+        for preset in Preset::ALL {
+            let cfg = PlannerConfig {
+                preset,
+                theme: Theme::Album,
+                ..Default::default()
+            };
+            let plain = ProceduralPlanner
+                .plan(&track(Some(30_000)), Some(&lyrics), &cfg)
+                .unwrap();
+            let t = restyle(&plain, &cfg, Some(&cover)).unwrap();
+            for s in &t.scenes {
+                let p = s.palette;
+                assert!(p.foreground.contrast(p.background) >= 4.5, "{p:?}");
+                let own = own_palettes(s.effect, Theme::Album).or(own_palettes(
+                    preset.only().unwrap_or(s.effect),
+                    Theme::Album,
+                ));
+                match own {
+                    Some(own) => assert!(own.iter().any(|o| o.background == p.background)),
+                    None => assert!(cover.contains(&p) || preset.is_mixed(), "{p:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
     fn karaoke_uses_one_effect_and_one_palette() {
         let (lyrics, _) = parse_lrc(LRC, Some(30_000)).unwrap();
         let cfg = PlannerConfig {
@@ -1123,12 +1393,16 @@ mod tests {
             let (karaoke, cuts) = (count(Effect::Karaoke), count(Effect::MatchCut));
             assert!(karaoke >= 5 && cuts >= 5, "{karaoke} karaoke, {cuts} cuts");
             assert!(karaoke + cuts < lyric.len() / 2, "a mix, not a takeover");
+            for e in [
+                Effect::Typewriter,
+                Effect::Neon,
+                Effect::Credits,
+                Effect::Handwritten,
+            ] {
+                assert!(count(e) >= 1, "{e:?}");
+            }
             for s in &lyric {
-                let set = if s.effect == Effect::MatchCut {
-                    print_palettes(theme)
-                } else {
-                    theme.palettes()
-                };
+                let set = own_palettes(s.effect, theme).unwrap_or(theme.palettes());
                 assert!(set.contains(&s.palette), "{s:?}");
             }
             let mut last = None;
@@ -1271,7 +1545,7 @@ mod tests {
                     ..Default::default()
                 };
                 let from = plan(&PlannerConfig::default());
-                assert_eq!(restyle(&from, &to).unwrap(), plan(&to));
+                assert_eq!(restyle(&from, &to, None).unwrap(), plan(&to));
             }
         }
     }

@@ -14,8 +14,70 @@ const MAX_TRAILS: usize = 5;
 const WALL_ROWS: usize = 6;
 const WALL_COLS: usize = 6;
 const TUNNEL_RINGS: usize = 8;
-/// Average advance of the bundled display face, in ems (used for fitting).
-const GLYPH_ADVANCE_EM: f32 = 0.64;
+/// Background of the idle screen; tracks fade in from it and out to it.
+const INK: Rgba = Rgba {
+    r: 0.05,
+    g: 0.05,
+    b: 0.06,
+    a: 1.0,
+};
+const FADE_IN_MS: f32 = 500.0;
+const FADE_OUT_MS: f32 = 1_200.0;
+
+/// Typeface of a text item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum Face {
+    #[default]
+    Display,
+    /// Print, for magazine pages and film credits.
+    Serif,
+    Typewriter,
+    Hand,
+    Neon,
+}
+
+impl Face {
+    pub const ALL: [Face; 5] = [
+        Face::Display,
+        Face::Serif,
+        Face::Typewriter,
+        Face::Hand,
+        Face::Neon,
+    ];
+
+    /// Average advance in ems, for fitting. Exact for the typewriter.
+    fn advance_em(self) -> f32 {
+        match self {
+            Face::Display => 0.64,
+            Face::Serif => 0.5,
+            Face::Typewriter => 0.6,
+            Face::Hand => 0.42,
+            Face::Neon => 0.56,
+        }
+    }
+}
+
+/// Chinese, Japanese and Korean characters fill a whole em.
+pub fn is_wide(c: char) -> bool {
+    matches!(u32::from(c),
+        0x1100..=0x115F | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x20000..=0x3FFFD)
+}
+
+/// Estimated width of `text` in ems.
+fn width_em(text: &str, face: Face) -> f32 {
+    text.graphemes(true)
+        .map(|g| {
+            if g.starts_with(|c| matches!(c, '\u{AC00}'..='\u{D7A3}')) {
+                0.92 // Korean fonts set their syllables a little tighter.
+            } else if g.starts_with(is_wide) {
+                1.0
+            } else {
+                face.advance_em()
+            }
+        })
+        .sum()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rgba {
@@ -108,8 +170,7 @@ pub struct TextItem<'a> {
     /// The renderer shifts the block so the centre of span 1, not of the
     /// whole block, sits on (`x`, `y`).
     pub pivot: bool,
-    /// Use the print face instead of the display face.
-    pub serif: bool,
+    pub face: Face,
 }
 
 impl<'a> TextItem<'a> {
@@ -125,7 +186,7 @@ impl<'a> TextItem<'a> {
             layer: 2,
             marked: None,
             pivot: false,
-            serif: false,
+            face: Face::Display,
         }
     }
 }
@@ -180,8 +241,12 @@ fn ease_out_cubic(t: f32) -> f32 {
 
 /// Largest font size (≤ max) whose estimated width fits `max_w`.
 pub fn fit_size(text: &str, max_w: f32, max_size: f32) -> f32 {
-    let n = text.graphemes(true).count().max(1) as f32;
-    (max_w / (n * GLYPH_ADVANCE_EM)).min(max_size).max(8.0)
+    fit_face(text, Face::Display, max_w, max_size)
+}
+
+fn fit_face(text: &str, face: Face, max_w: f32, max_size: f32) -> f32 {
+    let w = width_em(text, face).max(face.advance_em());
+    (max_w / w).min(max_size).max(8.0)
 }
 
 fn shifted(p: Palette, shift: u8) -> Palette {
@@ -309,10 +374,12 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// Byte range of word `i` within a normalized line (words joined by single spaces).
+/// Byte range of word `i` within a normalized line.
 fn word_byte_range(tl: &Timeline, line: usize, i: usize) -> (usize, usize) {
     let words = &tl.lines[line].words;
-    let start: usize = words[..i].iter().map(|w| w.text.len() + 1).sum();
+    let start: usize = words[..i].iter().map(|w| w.text.len()).sum();
+    let spaces = words[..=i].iter().skip(1).filter(|w| !w.glued).count();
+    let start = start + spaces;
     (start, start + words[i].text.len())
 }
 
@@ -408,7 +475,7 @@ fn editorial(c: &mut Ctx) {
         layer: 2,
         marked: None,
         pivot: false,
-        serif: false,
+        face: Face::Display,
     };
     c.text(item);
     // Underline rule that grows with scene progress.
@@ -462,7 +529,7 @@ fn karaoke(c: &mut Ctx) {
         layer: 2,
         marked: None,
         pivot: false,
-        serif: false,
+        face: Face::Display,
     };
     c.text(item);
     // Progress through the chunk by time, so the rule moves with the singing.
@@ -504,8 +571,6 @@ struct Sheet {
 
 /// Leading of the print face in ems (the renderer uses the same).
 pub const LINE_HEIGHT_EM: f32 = 1.1;
-/// Rough average advance of the print face, in ems.
-const PRINT_ADVANCE_EM: f32 = 0.5;
 
 impl Sheet {
     /// Print `text` with its centre (or its span 1) at `at`, turned by `turn`.
@@ -540,7 +605,7 @@ impl Sheet {
                 layer: 1,
                 marked: None,
                 pivot,
-                serif: true,
+                face: Face::Serif,
             });
         }
     }
@@ -619,10 +684,11 @@ fn match_cut<'a>(c: &mut Ctx<'a>) {
         0.0,
         true,
     );
-    let on = |chars: usize| chars as f32 * PRINT_ADVANCE_EM * size;
-    let chars = |t: &str| t.chars().count();
-    let left = on(chars(text[from..a].rsplit('\n').next().unwrap_or(""))) + on(chars(word)) / 2.0;
-    let longest = text[from..to].lines().map(chars).max().unwrap_or(0);
+    let ems = |t: &str| width_em(t, Face::Serif);
+    let on = |ems: f32| ems * size;
+    let left = on(ems(text[from..a].rsplit('\n').next().unwrap_or(""))) + on(ems(word)) / 2.0;
+    let widest = |t: &str| t.lines().map(ems).fold(0.0, f32::max);
+    let longest = widest(&text[from..to]);
     let right = on(longest) - left;
 
     // Headline and byline up the side that the paragraph leaves free.
@@ -632,7 +698,7 @@ fn match_cut<'a>(c: &mut Ctx<'a>) {
         (1.0, right)
     };
     let turn = std::f32::consts::FRAC_PI_2;
-    let mut edge = extent.max(on(chars(word)) / 2.0) + size * 0.6;
+    let mut edge = extent.max(on(ems(word)) / 2.0) + size * 0.6;
     for (t, len, max) in [(&page.headline, 1.0, 0.27), (&page.byline, 0.8, 0.12)] {
         let room = w / 2.0 / main.zoom - edge;
         // Capitals are wider than the average `fit_size` assumes.
@@ -668,7 +734,7 @@ fn match_cut<'a>(c: &mut Ctx<'a>) {
         let y = dir * (start + n as f32 * LINE_HEIGHT_EM * small / 2.0);
         let x = (right - left) / 2.0 * 0.6 + (rng.unit() - 0.5) * w * 0.1;
         // Clear of the headline.
-        let half = t.lines().map(chars).max().unwrap_or(0) as f32 * PRINT_ADVANCE_EM * small / 2.0;
+        let half = widest(t) * small / 2.0;
         let x = if side < 0.0 {
             x.max(half - left)
         } else {
@@ -703,7 +769,7 @@ fn match_cut<'a>(c: &mut Ctx<'a>) {
         rotation: main.tilt,
         layer: 3,
         marked: Some(Rgba::from_rgb(marker, 1.0)),
-        serif: true,
+        face: Face::Serif,
         ..TextItem::single(word, Rgba::from_rgb(ink, 1.0), 0.0, 0.0, size)
     });
 }
@@ -750,8 +816,7 @@ fn repetition_wall(c: &mut Ctx) {
     let w = c.active();
     let row_h = vp.height / WALL_ROWS as f32;
     let size = (row_h * 0.78).min(fit_size(w, vp.width * 0.45, row_h));
-    let tile_w =
-        (w.graphemes(true).count().max(1) as f32 * GLYPH_ADVANCE_EM * size + size * 0.6).max(size);
+    let tile_w = (width_em(w, Face::Display) * size + size * 0.6).max(size);
     let cols = ((vp.width / tile_w).ceil() as usize + 2).min(WALL_COLS);
     let speed = if c.opts.reduced_motion {
         0.0
@@ -885,30 +950,507 @@ fn gradient_invert(c: &mut Ctx) {
     c.text(item);
 }
 
+/// The track title in up to three rows that rise one after the other, a rule
+/// that draws itself and the artists below. Leaves again before the song starts.
 fn title_card<'a>(c: &mut Ctx<'a>) {
     let vp = c.vp;
     let title: &'a str = &c.tl.title;
     let artists: &'a str = &c.tl.artists;
-    let size = fit_size(title, vp.width * 0.84, vp.height * 0.2);
-    let drift = if c.opts.reduced_motion {
+    let still = c.opts.reduced_motion;
+    let t = c.pos.saturating_sub(c.scene.start_ms) as f32;
+    let left = (c.scene.end_ms - c.pos.min(c.scene.end_ms)) as f32;
+    // Too short a card just stays.
+    let leave = if c.scene.end_ms - c.scene.start_ms > 2_500 {
+        smoothstep(left / 450.0)
+    } else {
+        1.0
+    };
+    let (rows, size) = balanced_rows(
+        title,
+        Face::Display,
+        vp.width * 0.84,
+        vp.height * 0.46,
+        vp.height * 0.24,
+    );
+    let lead = size * LINE_HEIGHT_EM;
+    let top = vp.height * 0.07 + (rows.len() as f32 - 1.0) * lead / 2.0;
+    let out_y = if still {
         0.0
     } else {
-        (c.scene_p - 0.5) * vp.width * 0.02
+        (1.0 - leave) * size * 0.4
     };
-    let fade = smoothstep(c.pos.saturating_sub(c.scene.start_ms) as f32 / 400.0);
-    let mut t = TextItem::single(title, c.fg(fade), drift, size * 0.25, size);
-    t.scale = 1.0;
-    c.text(t);
-    if !artists.is_empty() {
-        let item = TextItem::single(
-            artists,
-            c.accent(fade),
-            drift * 0.5,
-            -size * 0.55,
-            size * 0.32,
-        );
+    for (i, row) in rows.iter().enumerate() {
+        let k = ease_out_cubic((t - 150.0 - 140.0 * i as f32) / 600.0);
+        let rise = if still { 0.0 } else { (1.0 - k) * size * 0.7 };
+        let y = top - i as f32 * lead - rise + out_y;
+        let mut item = TextItem::single(row, c.fg(k * leave), 0.0, y, size);
+        if !still {
+            item.scale = 1.0 + 0.02 * c.scene_p;
+        }
         c.text(item);
     }
+    let below = top - (rows.len() as f32 - 1.0) * lead - size * 0.78;
+    let col = c.accent(0.9 * leave);
+    c.rect(RectItem {
+        x: 0.0,
+        y: below,
+        w: vp.width * 0.3 * ease_out_cubic((t - 500.0) / 900.0) * leave,
+        h: (vp.height * 0.006).max(2.0),
+        color: col,
+    });
+    if !artists.is_empty() {
+        let small = fit_size(artists, vp.width * 0.7, vp.height * 0.06);
+        let a = smoothstep((t - 750.0) / 600.0) * leave;
+        let item = TextItem::single(artists, c.fg(0.85 * a), 0.0, below - small * 1.3, small);
+        c.text(item);
+    }
+}
+
+/// Closing card: the title once more, and a rule that shrinks to nothing as
+/// the track ends. [`bookends`] fades it to dark.
+fn outro<'a>(c: &mut Ctx<'a>) {
+    let vp = c.vp;
+    let title: &'a str = &c.tl.title;
+    let artists: &'a str = &c.tl.artists;
+    let a = smoothstep(c.pos.saturating_sub(c.scene.start_ms) as f32 / 900.0);
+    let size = fit_size(title, vp.width * 0.6, vp.height * 0.09);
+    let item = TextItem::single(title, c.fg(a), 0.0, size * 0.5, size);
+    c.text(item);
+    if !artists.is_empty() {
+        let small = fit_size(artists, vp.width * 0.5, size * 0.45);
+        let item = TextItem::single(artists, c.fg(0.7 * a), 0.0, -size * 0.95, small);
+        c.text(item);
+    }
+    let col = c.accent(0.9 * a);
+    c.rect(RectItem {
+        x: 0.0,
+        y: -size * 0.3,
+        w: vp.width * 0.3 * (1.0 - clamp01(c.scene_p)),
+        h: (vp.height * 0.004).max(2.0),
+        color: col,
+    });
+}
+
+/// `text` broken at spaces into one to three rows of similar length, whichever
+/// allows the largest size within the bounds.
+fn balanced_rows(
+    text: &str,
+    face: Face,
+    max_w: f32,
+    max_h: f32,
+    max_size: f32,
+) -> (Vec<&str>, f32) {
+    let mut best: (Vec<&str>, f32) = (vec![text], 0.0);
+    let breaks = crate::lyrics::row_breaks(text);
+    for n in 1..=3 {
+        let mut rows: Vec<&str> = Vec::new();
+        let mut rest = text;
+        for left in (1..=n).rev() {
+            let target = width_em(rest, face) / left as f32;
+            // Break at the word nearest to the ideal width.
+            let done = text.len() - rest.len();
+            let cut = breaks
+                .iter()
+                .filter(|i| left > 1 && **i > done)
+                .map(|i| i - done)
+                .min_by(|a, b| {
+                    let off = |i: usize| (width_em(rest[..i].trim_end(), face) - target).abs();
+                    off(*a).total_cmp(&off(*b))
+                })
+                .unwrap_or(rest.len());
+            rows.push(rest[..cut].trim_end());
+            rest = &rest[cut..];
+            if rest.is_empty() {
+                break;
+            }
+        }
+        let widest = rows.iter().map(|r| width_em(r, face)).fold(0.1, f32::max);
+        let size = (max_w / widest)
+            .min(max_h / (rows.len() as f32 * LINE_HEIGHT_EM))
+            .min(max_size)
+            .max(8.0);
+        if size > best.1 * 1.05 {
+            best = (rows, size);
+        }
+    }
+    best
+}
+
+/// A row of the scene's lyrics as bytes of the line, for effects that colour
+/// text by how far it has been sung.
+struct Rows<'a> {
+    line: &'a str,
+    rows: Vec<(usize, usize)>,
+    size: f32,
+}
+
+impl<'a> Rows<'a> {
+    fn new(c: &Ctx<'a>, face: Face, max_w: f32, max_h: f32, max_size: f32) -> Self {
+        let line: &'a str = &c.tl.lines[c.scene.line.unwrap_or(0) as usize].text;
+        let (chunk, base) = chunk_text(c.tl, c.scene);
+        let (rows, size) = balanced_rows(chunk, face, max_w, max_h, max_size);
+        let offset = |r: &str| base + (r.as_ptr() as usize - chunk.as_ptr() as usize);
+        Self {
+            line,
+            rows: rows
+                .iter()
+                .map(|r| (offset(r), offset(r) + r.len()))
+                .collect(),
+            size,
+        }
+    }
+
+    /// Row `i` split into the parts before `from`, up to `to`, and after it.
+    fn split(&self, i: usize, from: usize, to: usize) -> [&'a str; 3] {
+        let (a, b) = self.rows[i];
+        let (from, to) = (from.clamp(a, b), to.clamp(a, b));
+        [&self.line[a..from], &self.line[from..to], &self.line[to..b]]
+    }
+
+    fn y(&self, i: usize) -> f32 {
+        ((self.rows.len() as f32 - 1.0) / 2.0 - i as f32) * self.size * LINE_HEIGHT_EM
+    }
+}
+
+/// How far the active word has been written: byte positions in the line of the
+/// letter being written now, and how complete it is (0..1).
+fn writing(c: &Ctx, share: f32) -> (usize, usize, f32) {
+    let line = c.scene.line.unwrap_or(0) as usize;
+    let (a, _) = word_byte_range(c.tl, line, c.word);
+    let word = &c.tl.lines[line].words[c.word];
+    let n = word.text.graphemes(true).count().max(1) as f32;
+    // Hurry enough to finish the word in time, but never dawdle.
+    let ms = ((word.end_ms - word.start_ms) as f32 * share).clamp(60.0, n * 110.0);
+    let p = c.word_t / ms * n;
+    word.text
+        .grapheme_indices(true)
+        .enumerate()
+        .find(|(k, _)| p < (*k + 1) as f32)
+        .map_or(
+            (a + word.text.len(), a + word.text.len(), 1.0),
+            |(k, (i, g))| (a + i, a + i + g.len(), clamp01(p - k as f32)),
+        )
+}
+
+/// A typed page. Letters land in time with the singing, the finished lines
+/// move up, and the word being typed is in red.
+fn typewriter<'a>(c: &mut Ctx<'a>) {
+    const COLUMNS: f32 = 30.0;
+    let vp = c.vp;
+    let em = Face::Typewriter.advance_em();
+    let size = (vp.height * 0.085).min(vp.width * 0.8 / (COLUMNS * em));
+    let lead = size * 1.45;
+    let left = -COLUMNS * em * size / 2.0;
+    let tl = c.tl;
+    let current = c.scene.line.unwrap_or(0) as usize;
+    let (from, to, _) = writing(c, 0.7);
+    let (word, _) = word_byte_range(tl, current, c.word);
+
+    // Break lines at the right margin like a typist: (line, start, end).
+    let mut rows: Vec<(usize, usize, usize)> = Vec::new();
+    for l in current.saturating_sub(4)..=current {
+        let text = tl.lines[l].text.as_str();
+        let mut start = 0;
+        for (i, _) in text.match_indices(' ').chain([(text.len(), "")]) {
+            let last_break = rows
+                .last()
+                .filter(|r| r.0 == l && r.1 == start)
+                .map(|r| r.2);
+            if width_em(&text[start..i], Face::Typewriter) > COLUMNS * em
+                && let Some(b) = last_break
+            {
+                start = b + 1;
+                rows.push((l, start, i));
+            } else if last_break.is_some() {
+                rows.last_mut().expect("just seen").2 = i;
+            } else {
+                rows.push((l, start, i));
+            }
+        }
+    }
+    let at = rows
+        .iter()
+        .rposition(|r| r.0 == current && r.1 <= from)
+        .unwrap_or(rows.len() - 1);
+    // Carriage return: the page moves up as a new row begins.
+    let (_, start, _) = rows[at];
+    let fresh = start == word || (start == 0 && c.word == 0);
+    let turn = if fresh && !c.opts.reduced_motion {
+        1.0 - ease_out_cubic(c.word_t / 160.0)
+    } else {
+        0.0
+    };
+    for (i, &(l, a, b)) in rows.iter().enumerate().take(at + 1) {
+        let up = (at - i) as f32 - turn;
+        let y = -vp.height * 0.08 + up * lead;
+        if y > vp.height * 0.45 {
+            continue;
+        }
+        let text = tl.lines[l].text.as_str();
+        let old = c.fg(0.75 / (1.0 + 0.35 * up.max(0.0)));
+        let clear = Rgba { a: 0.0, ..old };
+        let spans = if i == at {
+            let (typed, red) = (to.clamp(a, b), word.clamp(a, b));
+            [
+                Span {
+                    text: &text[a..red.min(typed)],
+                    color: c.fg(1.0),
+                },
+                Span {
+                    text: &text[red.min(typed)..typed],
+                    color: c.accent(1.0),
+                },
+                Span {
+                    text: &text[typed..b],
+                    color: clear,
+                },
+            ]
+        } else {
+            [&text[a..b], "", ""].map(|text| Span { text, color: old })
+        };
+        let width = |t: &str| width_em(t, Face::Typewriter) * size;
+        c.text(TextItem {
+            spans,
+            x: left + width(&text[a..b]) / 2.0,
+            y,
+            size_px: size,
+            scale: 1.0,
+            rotation: 0.0,
+            layer: 2,
+            marked: None,
+            pivot: false,
+            face: Face::Typewriter,
+        });
+        if i == at {
+            let x = left + width(&text[a..to.clamp(a, b)]) + size * 0.32;
+            let col = c.fg(0.8);
+            c.rect(RectItem {
+                x,
+                y: y - size * 0.42,
+                w: size * 0.52,
+                h: (size * 0.09).max(2.0),
+                color: col,
+            });
+        }
+    }
+}
+
+/// Neon tubes: dark until their word is sung, then they flicker on and glow.
+fn neon(c: &mut Ctx) {
+    let vp = c.vp;
+    let rows = Rows::new(
+        c,
+        Face::Neon,
+        vp.width * 0.78,
+        vp.height * 0.6,
+        vp.height * 0.26,
+    );
+    let line = c.scene.line.unwrap_or(0) as usize;
+    let (from, to) = word_byte_range(c.tl, line, c.word);
+    // Two short dips while the gas catches; one word only, so no flash.
+    let on = if c.opts.reduced_motion {
+        smoothstep(c.word_t / 200.0)
+    } else {
+        match c.word_t {
+            t if t < 45.0 => 0.7,
+            t if t < 85.0 => 0.3,
+            t if t < 130.0 => 0.9,
+            t if t < 155.0 => 0.5,
+            _ => 1.0,
+        }
+    };
+    let hum = 1.0 + 0.25 * c.opts.audio.onset;
+    // The frame of the sign.
+    let (w, h) = (
+        rows.rows
+            .iter()
+            .map(|(a, b)| width_em(&rows.line[*a..*b], Face::Neon) * rows.size)
+            .fold(0.0, f32::max)
+            + rows.size * 1.1,
+        rows.rows.len() as f32 * rows.size * LINE_HEIGHT_EM + rows.size * 0.7,
+    );
+    let tube = (rows.size * 0.035).max(2.0);
+    for (k, a) in [(7.0, 0.05), (4.0, 0.09), (2.2, 0.16), (1.0, 0.8)] {
+        let col = c.accent(a * hum);
+        c.outline(w, h, tube * k, col);
+    }
+    for i in 0..rows.rows.len() {
+        let parts = rows.split(i, from, to);
+        let item = |colors: [Rgba; 3], dx: f32, dy: f32, layer: u8| TextItem {
+            spans: std::array::from_fn(|k| Span {
+                text: parts[k],
+                color: colors[k],
+            }),
+            x: dx,
+            y: rows.y(i) + dy,
+            size_px: rows.size,
+            scale: 1.0,
+            rotation: 0.0,
+            layer,
+            marked: None,
+            pivot: false,
+            face: Face::Neon,
+        };
+        let lit = !parts[0].is_empty() || !parts[1].is_empty();
+        if lit {
+            // Halo: faint copies in rings around the letters.
+            const STEPS: usize = 8;
+            for (radius, a) in [(0.035, 0.11), (0.08, 0.055)] {
+                for k in 0..STEPS {
+                    let (sin, cos) = (k as f32 / STEPS as f32 * std::f32::consts::TAU).sin_cos();
+                    let r = radius * rows.size;
+                    let glow = [
+                        c.accent(a * 0.7 * hum),
+                        c.accent(a * 1.6 * on * hum),
+                        c.accent(0.0),
+                    ];
+                    let t = item(glow, cos * r, sin * r, 1);
+                    c.text(t);
+                }
+            }
+        }
+        let off = c.accent(0.2);
+        let core = [
+            c.fg(0.85).lerp(c.accent(0.85), 0.35),
+            off.lerp(c.fg(1.0), on),
+            off,
+        ];
+        let t = item(core, 0.0, 0.0, 2);
+        c.text(t);
+    }
+}
+
+/// Film credits: every line of the song on one roll that moves steadily, with
+/// the line being sung in the middle.
+fn credits(c: &mut Ctx) {
+    let vp = c.vp;
+    let lead = vp.height * 0.115;
+    let lines = &c.tl.lines;
+    let current = c.scene.line.unwrap_or(0) as usize;
+    let start = lines[current].start_ms;
+    let next = lines
+        .get(current + 1)
+        .map_or(lines[current].end_ms, |l| l.start_ms);
+    let p = if c.opts.reduced_motion {
+        0.5
+    } else {
+        clamp01((c.pos.saturating_sub(start)) as f32 / next.saturating_sub(start).max(1) as f32)
+    };
+    let (from, to) = word_byte_range(c.tl, current, c.word);
+    let near = lines.iter().enumerate().take(current + 6);
+    for (i, line) in near.skip(current.saturating_sub(4)) {
+        let y = (current as f32 - i as f32 + p - 0.5) * lead;
+        let edge = 1.0 - (y.abs() / (vp.height * 0.48)).powi(2);
+        if edge <= 0.0 {
+            continue;
+        }
+        let text = line.text.as_str();
+        let size = fit_face(text, Face::Serif, vp.width * 0.8, vp.height * 0.07);
+        let dim = c.fg(0.38 * edge);
+        let spans = if i == current {
+            [
+                Span {
+                    text: &text[..from],
+                    color: c.fg(1.0),
+                },
+                Span {
+                    text: &text[from..to],
+                    color: c.accent(1.0),
+                },
+                Span {
+                    text: &text[to..],
+                    color: c.fg(0.6),
+                },
+            ]
+        } else {
+            [text, "", ""].map(|text| Span { text, color: dim })
+        };
+        c.text(TextItem {
+            spans,
+            x: 0.0,
+            y,
+            size_px: size,
+            scale: 1.0,
+            rotation: 0.0,
+            layer: 2,
+            marked: None,
+            pivot: false,
+            face: Face::Serif,
+        });
+    }
+}
+
+/// Handwriting on ruled paper (or a blackboard), letter by letter.
+fn handwritten(c: &mut Ctx) {
+    let vp = c.vp;
+    let rows = Rows::new(
+        c,
+        Face::Hand,
+        vp.width * 0.76,
+        vp.height * 0.66,
+        vp.height * 0.3,
+    );
+    let lead = rows.size * LINE_HEIGHT_EM;
+    // Notebook rules under every row of the page, on light paper only.
+    if c.pal.background.luminance() > 0.5 {
+        let thick = (vp.height * 0.002).max(1.0);
+        let base = rows.y(0) - rows.size * 0.36;
+        let above = ((vp.height / 2.0 - base) / lead).floor() as i32;
+        for k in -above..=((vp.height / 2.0 + base) / lead) as i32 {
+            let col = c.fg(0.16);
+            c.rect(RectItem {
+                x: 0.0,
+                y: base - k as f32 * lead,
+                w: vp.width,
+                h: thick,
+                color: col,
+            });
+        }
+        let col = c.accent(0.4);
+        c.rect(RectItem {
+            x: -vp.width * 0.42,
+            y: 0.0,
+            w: thick * 1.5,
+            h: vp.height,
+            color: col,
+        });
+    }
+    let (from, to, ink) = writing(c, 0.8);
+    for i in 0..rows.rows.len() {
+        let parts = rows.split(i, from, to);
+        let colors = [c.fg(1.0), c.fg(ink), c.fg(0.0)];
+        c.text(TextItem {
+            spans: std::array::from_fn(|k| Span {
+                text: parts[k],
+                color: colors[k],
+            }),
+            x: 0.0,
+            y: rows.y(i),
+            size_px: rows.size,
+            scale: 1.0,
+            rotation: 0.0,
+            layer: 2,
+            marked: None,
+            pivot: false,
+            face: Face::Hand,
+        });
+    }
+    // A stroke under the last row once everything is written.
+    let words = &c.tl.lines[c.scene.line.unwrap_or(0) as usize].words;
+    let last = &words[c.scene.end_word as usize - 1];
+    let done = c.pos as f32 - (last.start_ms + (last.end_ms - last.start_ms) * 4 / 5) as f32;
+    let i = rows.rows.len() - 1;
+    let (a, b) = rows.rows[i];
+    let full = width_em(&rows.line[a..b], Face::Hand) * rows.size;
+    let w = full * ease_out_cubic(done / 350.0);
+    let col = c.accent(0.9);
+    c.rect(RectItem {
+        x: (w - full) / 2.0,
+        y: rows.y(i) - rows.size * 0.52,
+        w,
+        h: (rows.size * 0.045).max(2.0),
+        color: col,
+    });
 }
 
 fn ambient<'a>(c: &mut Ctx<'a>) {
@@ -1006,12 +1548,7 @@ fn seam_span(c: &mut Ctx) {
 
 /// Idle frame when no timeline is available yet (or nothing is playing).
 pub fn idle_frame<'a>(title: Option<&'a str>, subtitle: &'a str, vp: Viewport) -> Frame<'a> {
-    let bg = Rgba {
-        r: 0.05,
-        g: 0.05,
-        b: 0.06,
-        a: 1.0,
-    };
+    let bg = INK;
     let fg = Rgba {
         r: 0.95,
         g: 0.95,
@@ -1054,18 +1591,100 @@ pub fn compose<'a>(
     vp: Viewport,
     opts: ComposeOptions,
 ) -> Frame<'a> {
-    dissolve(tl, lyric_pos_ms, opts, |pos| {
+    let frame = dissolve(tl, lyric_pos_ms, opts, |pos| {
         compose_inner(tl, pos, vp, opts, None, Vec::new())
-    })
+    });
+    bookends(tl, lyric_pos_ms, frame)
 }
 
-/// Whether scene `i` starts by going onto or off a printed page.
-fn is_paper_edge(tl: &Timeline, i: usize) -> bool {
-    let print = |i: usize| tl.scenes[i].effect == Effect::MatchCut;
-    i > 0 && i < tl.scenes.len() && print(i) != print(i - 1)
+/// Fade in from dark at the start of a track and out to dark at its end, so
+/// that one song leads into the next. No fade-out for an unknown length.
+fn bookends<'a>(tl: &Timeline, lyric_pos_ms: u64, mut frame: Frame<'a>) -> Frame<'a> {
+    let closing = tl.scenes.last().is_some_and(|s| s.effect == Effect::Outro);
+    let left = if closing {
+        tl.duration_ms.saturating_sub(lyric_pos_ms) as f32 / FADE_OUT_MS
+    } else {
+        1.0
+    };
+    let k = smoothstep((lyric_pos_ms as f32 / FADE_IN_MS).min(left));
+    if k < 1.0 {
+        frame.fade(k);
+        frame.background = INK.lerp(frame.background, k);
+        frame.paper *= k;
+    }
+    frame
 }
 
-/// Dissolve between a printed page and the scene next to it: the old print
+/// Screen for tapping along: the line with the next word marked, the line
+/// after it, and the keys.
+pub fn tap_frame<'a>(
+    lines: &'a [crate::lyrics::TimedLine],
+    line: usize,
+    word: usize,
+    vp: Viewport,
+) -> Frame<'a> {
+    let mut f = idle_frame(None, "", vp);
+    f.texts.clear();
+    let fg = Rgba::from_rgb(Rgb::hex(0xF2F2EC), 1.0);
+    let accent = Rgba::from_rgb(Rgb::hex(0xFAC252), 1.0);
+    let mut put = |text: &'a str, color, y: f32, max: f32| {
+        let size = fit_size(text, vp.width * 0.88, vp.height * max);
+        f.texts
+            .push(TextItem::single(text, color, 0.0, vp.height * y, size));
+    };
+    let mut spans = None;
+    match lines.get(line) {
+        Some(l) => {
+            let words = &l.words;
+            let at = |i: usize| {
+                let text: usize = words[..i].iter().map(|w| w.text.len()).sum();
+                text + words[..=i].iter().skip(1).filter(|w| !w.glued).count()
+            };
+            let w = word.min(words.len() - 1);
+            let (a, b) = (at(w), at(w) + words[w].text.len());
+            put(&l.text, fg, 0.12, 0.11);
+            if let Some(next) = lines.get(line + 1) {
+                put(&next.text, fg.with_alpha(0.4), -0.06, 0.055);
+            }
+            spans = Some(
+                [
+                    (&l.text[..a], fg.with_alpha(0.5)),
+                    (&l.text[a..b], accent),
+                    (&l.text[b..], fg),
+                ]
+                .map(|(text, color)| Span { text, color }),
+            );
+        }
+        None => put("All lines done. Press W to save.", fg, 0.08, 0.07),
+    }
+    put(
+        "Space: tap when the marked word is sung  ·  Backspace: line again",
+        fg.with_alpha(0.7),
+        -0.3,
+        0.03,
+    );
+    put(
+        "W: save and leave  ·  Delete: forget all taps  ·  Esc: leave without saving",
+        fg.with_alpha(0.7),
+        -0.35,
+        0.03,
+    );
+    if let Some(spans) = spans {
+        f.texts[0].spans = spans;
+    }
+    f
+}
+
+/// Whether scene `i` starts by going onto or off an effect with its own surface.
+fn is_set_edge(tl: &Timeline, i: usize) -> bool {
+    if i == 0 || i >= tl.scenes.len() {
+        return false;
+    }
+    let (a, b) = (tl.scenes[i - 1].effect, tl.scenes[i].effect);
+    a != b && (a.is_set_piece() || b.is_set_piece())
+}
+
+/// Dissolve between a set piece (such as a printed page) and the scene next to it: the old print
 /// fades out while the background, the paper and the new print fade in. Starts
 /// a little early so the first new word is readable when it is sung. `at`
 /// composes a single scene; the one that is not playing is held still.
@@ -1082,7 +1701,7 @@ fn dissolve<'a>(
     };
     let total = if opts.reduced_motion { 900 } else { 450 };
     let lead = total / 3;
-    let edge = |i: usize| is_paper_edge(tl, i).then(|| tl.scenes[i].start_ms);
+    let edge = |i: usize| is_set_edge(tl, i).then(|| tl.scenes[i].start_ms);
     let (start, mut old, mut new, playing_new) = match (edge(si), edge(si + 1)) {
         (Some(s), _) if pos < s + total - lead => (s, at(s - 1), live, true),
         (_, Some(s)) if pos + lead >= s => (s, live, at(s), false),
@@ -1158,9 +1777,10 @@ pub fn compose_canvas<'a>(
     topo: &DisplayTopology,
     opts: ComposeOptions,
 ) -> Frame<'a> {
-    dissolve(tl, lyric_pos_ms, opts, |pos| {
+    let frame = dissolve(tl, lyric_pos_ms, opts, |pos| {
         canvas_scene(tl, pos, topo, opts)
-    })
+    });
+    bookends(tl, lyric_pos_ms, frame)
 }
 
 fn canvas_scene<'a>(
@@ -1275,7 +1895,7 @@ fn compose_inner<'a>(
     let scene = &tl.scenes[si];
     // Paper stays paper: swapping ink, paper and marker is unreadable.
     let palette = |s: &Scene| match s.effect {
-        Effect::MatchCut => s.palette,
+        e if e.is_set_piece() => s.palette,
         _ => shifted(s.palette, opts.palette_shift),
     };
     let pal = palette(scene);
@@ -1300,7 +1920,7 @@ fn compose_inner<'a>(
     };
     let since = (pos - scene.start_ms) as f32;
     // `dissolve` does the whole transition on and off paper.
-    let fade = if is_paper_edge(tl, si) {
+    let fade = if is_set_edge(tl, si) {
         1.0
     } else {
         smoothstep(since / fade_ms)
@@ -1324,7 +1944,7 @@ fn compose_inner<'a>(
     // (local playback) or on each sung word (no audio, e.g. Spotify). Small
     // amplitude, far from a flash, and off in reduced motion.
     // Karaoke and match cut keep a steady page to read.
-    let steady = matches!(scene.effect, Effect::Karaoke | Effect::MatchCut);
+    let steady = scene.effect == Effect::Karaoke || scene.effect.is_set_piece();
     let background = if opts.reduced_motion || scene.line.is_none() || steady {
         background
     } else {
@@ -1356,7 +1976,7 @@ fn compose_inner<'a>(
             effect: Some(scene.effect),
             line: scene.line.map(|l| l as usize),
             word: scene.line.map(|_| word),
-            paper: f32::from(u8::from(scene.effect == Effect::MatchCut)),
+            paper: f32::from(u8::from(scene.effect.is_on_paper())),
         },
     };
     match scene.effect {
@@ -1377,6 +1997,11 @@ fn compose_inner<'a>(
         Effect::SeamSpan => seam_span(&mut c),
         Effect::Karaoke => karaoke(&mut c),
         Effect::MatchCut => match_cut(&mut c),
+        Effect::Typewriter => typewriter(&mut c),
+        Effect::Neon => neon(&mut c),
+        Effect::Credits => credits(&mut c),
+        Effect::Handwritten => handwritten(&mut c),
+        Effect::Outro => outro(&mut c),
     }
     c.out.texts.sort_by_key(|t| t.layer);
     c.out
@@ -1637,12 +2262,12 @@ mod tests {
         let topo = DisplayTopology::stacked_example();
         let opts = ComposeOptions::default();
         // Strongest text of each face: print and display.
-        let ink = |f: &Frame, serif: bool| {
-            let of_face = f.texts.iter().filter(|t| t.serif == serif);
+        let ink = |f: &Frame, face: Face| {
+            let of_face = f.texts.iter().filter(|t| t.face == face);
             of_face.fold(0.0_f32, |a, t| a.max(t.spans[0].color.a))
         };
         let edges: Vec<usize> = (0..tl.scenes.len())
-            .filter(|i| is_paper_edge(&tl, *i))
+            .filter(|i| is_set_edge(&tl, *i))
             .collect();
         assert!(edges.len() >= 3);
         for e in edges {
@@ -1665,9 +2290,14 @@ mod tests {
                 // Both scenes are on screen at the edge, and the new one is
                 // readable soon after it.
                 let f = at(start);
-                assert!(ink(&f, true) > 0.0 && ink(&f, false) > 0.0);
+                assert!(ink(&f, Face::Serif) > 0.0 && ink(&f, Face::Display) > 0.0);
                 if tl.scenes[e].line.is_some() {
-                    assert!(ink(&at(start + 120), onto) > 0.7);
+                    assert!(
+                        ink(
+                            &at(start + 120),
+                            if onto { Face::Serif } else { Face::Display }
+                        ) > 0.7
+                    );
                 }
             }
         }
