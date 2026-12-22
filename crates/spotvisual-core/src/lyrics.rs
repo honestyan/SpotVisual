@@ -29,6 +29,21 @@ pub struct TimedWord {
     pub end_ms: u64,
     pub text: String,
     pub accuracy: TimingAccuracy,
+    /// No space before this word (scripts that do not separate words).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub glued: bool,
+}
+
+/// The words as running text.
+pub fn join_words(words: &[TimedWord]) -> String {
+    let mut out = String::new();
+    for w in words {
+        if !out.is_empty() && !w.glued {
+            out.push(' ');
+        }
+        out.push_str(&w.text);
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -131,13 +146,21 @@ struct RawEntry {
     time: i64,
     order: usize,
     text: String,
-    /// Enhanced LRC word tags: (time, word text).
-    words: Vec<(i64, String)>,
+    /// Enhanced LRC word tags.
+    words: Vec<Tag>,
+}
+
+/// Word text with the time of its tag (-1: the line start).
+#[derive(Clone)]
+struct Tag {
+    time: i64,
+    text: String,
+    glued: bool,
 }
 
 /// Split enhanced-LRC text like `<00:01.00>City <00:01.40>lights` into words.
 /// Returns plain text and (possibly empty) word tags.
-fn split_enhanced(text: &str) -> Option<(String, Vec<(i64, String)>)> {
+fn split_enhanced(text: &str) -> Option<(String, Vec<Tag>)> {
     if !text.contains('<') {
         return Some((text.trim().to_string(), Vec::new()));
     }
@@ -145,19 +168,27 @@ fn split_enhanced(text: &str) -> Option<(String, Vec<(i64, String)>)> {
     let mut plain = String::new();
     let mut rest = text;
     let mut current: Option<i64> = None;
+    let mut spaced = true;
     loop {
         let (before, after) = match rest.find('<') {
             Some(i) => (&rest[..i], Some(&rest[i + 1..])),
             None => (rest, None),
         };
+        spaced |= before.starts_with(char::is_whitespace);
         for w in before.split_whitespace() {
-            // Words before the first tag inherit the line start (marked by -1).
-            words.push((current.unwrap_or(-1), w.to_string()));
-            if !plain.is_empty() {
+            let glued = !spaced && joins(&plain, w);
+            words.push(Tag {
+                time: current.unwrap_or(-1),
+                text: w.to_string(),
+                glued,
+            });
+            if !plain.is_empty() && !glued {
                 plain.push(' ');
             }
             plain.push_str(w);
+            spaced = true;
         }
+        spaced = before.is_empty() && spaced || before.ends_with(char::is_whitespace);
         let Some(after) = after else { break };
         let close = after.find('>')?;
         current = Some(parse_timestamp(&after[..close])? as i64);
@@ -261,8 +292,8 @@ pub fn parse_lrc(
     for e in &mut entries {
         e.time = (e.time - offset_ms).max(0);
         for w in &mut e.words {
-            if w.0 >= 0 {
-                w.0 = (w.0 - offset_ms).max(0);
+            if w.time >= 0 {
+                w.time = (w.time - offset_ms).max(0);
             }
         }
     }
@@ -295,7 +326,14 @@ pub fn parse_lrc(
         let start = e.time as u64;
         let mut end = match merged.get(i + 1) {
             Some(next) => next.time as u64,
-            None => duration.unwrap_or(start + DEFAULT_LAST_LINE_MS),
+            // Not to the end of the track: that can be a long instrumental.
+            None => {
+                let sung = e
+                    .words
+                    .last()
+                    .map_or(start, |w| start.max(w.time.max(0) as u64));
+                (start + DEFAULT_LAST_LINE_MS).max(sung + 2_000)
+            }
         };
         if let Some(d) = duration {
             end = end.min(d);
@@ -330,38 +368,150 @@ pub fn parse_lrc(
     ))
 }
 
-fn exact_words(tags: &[(i64, String)], line_start: u64, line_end: u64) -> Vec<TimedWord> {
-    let mut out: Vec<TimedWord> = Vec::with_capacity(tags.len().min(MAX_WORDS_PER_LINE));
+fn exact_words(tags: &[Tag], line_start: u64, line_end: u64) -> Vec<TimedWord> {
+    let mut out: Vec<TimedWord> = Vec::with_capacity(tags.len().min(MAX_LINE_CHARS));
     let mut prev = line_start;
-    for (i, (t, text)) in tags.iter().take(MAX_WORDS_PER_LINE).enumerate() {
-        // Clamp tags into the line and keep boundaries monotonic.
-        let start = if *t < 0 {
-            line_start
+    let at = |t: i64, from: u64| {
+        if t < 0 {
+            from
         } else {
-            (*t as u64).clamp(prev, line_end)
-        };
-        let end = tags
-            .get(i + 1)
-            .map(|(n, _)| {
-                if *n < 0 {
-                    start
-                } else {
-                    (*n as u64).clamp(start, line_end)
-                }
-            })
-            .unwrap_or(line_end);
+            (t as u64).clamp(from, line_end)
+        }
+    };
+    for (i, tag) in tags.iter().take(MAX_LINE_CHARS).enumerate() {
+        // Clamp tags into the line and keep boundaries monotonic.
+        let start = at(tag.time, prev);
         out.push(TimedWord {
             start_ms: start,
-            end_ms: end,
-            text: text.clone(),
+            end_ms: tags.get(i + 1).map_or(line_end, |n| at(n.time, start)),
+            text: tag.text.clone(),
             accuracy: TimingAccuracy::Exact,
+            glued: tag.glued,
         });
         prev = start;
+    }
+    let mut out = regroup(out);
+    out.truncate(MAX_WORDS_PER_LINE);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Scripts written without spaces
+
+/// Chinese, Japanese, Thai, Lao, Khmer or Burmese: no spaces between words.
+pub fn is_spaceless(c: char) -> bool {
+    matches!(u32::from(c),
+        0x0E00..=0x0EFF | 0x1000..=0x109F | 0x1780..=0x17FF
+        | 0x3001..=0x30FF | 0x31F0..=0x31FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF
+        | 0xF900..=0xFAFF | 0xFF01..=0xFF9F | 0x20000..=0x3FFFD)
+}
+
+fn joins(before: &str, after: &str) -> bool {
+    before.chars().next_back().is_some_and(is_spaceless)
+        || !before.is_empty() && after.chars().next().is_some_and(is_spaceless)
+}
+
+/// Byte offsets where words start in `token`, which contains no whitespace.
+/// Punctuation stays with its word, and short Japanese particles with the
+/// word before them, because a lone particle is too short to show.
+fn word_starts(token: &str) -> Vec<usize> {
+    if !token.contains(is_spaceless) {
+        return vec![0];
+    }
+    let segmenter = icu_segmenter::WordSegmenter::new_dictionary(Default::default());
+    let breaks: Vec<usize> = segmenter.segment_str(token).collect();
+    let mut starts: Vec<usize> = Vec::new();
+    let mut open = false; // the piece so far is only an opening bracket
+    for w in breaks.windows(2) {
+        let piece = &token[w[0]..w[1]];
+        let sound = piece.contains(char::is_alphanumeric);
+        let previous = starts.last().map_or("", |s| &token[*s..w[0]]);
+        let particle = piece.chars().count() <= 2
+            && piece.chars().all(|c| matches!(c, '\u{3041}'..='\u{309F}'))
+            && previous.graphemes(true).count() <= 4
+            && previous.ends_with(is_spaceless);
+        let opening = piece
+            .chars()
+            .all(|c| matches!(c, '「' | '『' | '(' | '（' | '【' | '《' | '〈' | '“' | '"'));
+        if starts.is_empty() || !(open || particle || !sound && !opening) {
+            starts.push(w[0]);
+        }
+        open = opening;
+    }
+    if starts.is_empty() {
+        starts.push(0);
+    }
+    starts
+}
+
+/// Where a line may continue on a new row: the start of every word after the
+/// first, whether or not a space comes before it.
+pub(crate) fn row_breaks(text: &str) -> Vec<usize> {
+    text.split_whitespace()
+        .flat_map(|token| {
+            let at = token.as_ptr() as usize - text.as_ptr() as usize;
+            word_starts(token).into_iter().map(move |i| at + i)
+        })
+        .skip(1)
+        .collect()
+}
+
+/// Divide runs of glued fragments into dictionary words. A word that starts
+/// with a timed fragment keeps its exact time; the rest is interpolated.
+fn regroup(words: Vec<TimedWord>) -> Vec<TimedWord> {
+    let mut out: Vec<TimedWord> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        let mut end = i + 1;
+        while end < words.len() && words[end].glued {
+            end += 1;
+        }
+        let run = &words[i..end];
+        i = end;
+        let text: String = run.iter().map(|w| w.text.as_str()).collect();
+        if !text.contains(is_spaceless) {
+            out.extend_from_slice(run);
+            continue;
+        }
+        let starts = word_starts(&text);
+        let mut pieces: Vec<TimedWord> = Vec::with_capacity(starts.len());
+        for (k, &from) in starts.iter().enumerate() {
+            let mut at = 0;
+            let mut fragment = &run[0];
+            for w in run {
+                if at + w.text.len() > from {
+                    fragment = w;
+                    break;
+                }
+                at += w.text.len();
+            }
+            let part = (from - at) as u64;
+            let span = fragment.end_ms - fragment.start_ms;
+            pieces.push(TimedWord {
+                start_ms: fragment.start_ms + span * part / fragment.text.len().max(1) as u64,
+                end_ms: run[run.len() - 1].end_ms,
+                text: text[from..starts.get(k + 1).copied().unwrap_or(text.len())].to_string(),
+                accuracy: if part == 0 {
+                    fragment.accuracy
+                } else {
+                    TimingAccuracy::Estimated
+                },
+                glued: k > 0 || run[0].glued,
+            });
+        }
+        for k in 1..pieces.len() {
+            pieces[k - 1].end_ms = pieces[k].start_ms;
+        }
+        out.append(&mut pieces);
     }
     out
 }
 
 fn syllables(word: &str) -> usize {
+    if word.contains(is_spaceless) {
+        // One beat per kana or Chinese character; close enough for kanji.
+        return word.chars().filter(|c| c.is_alphanumeric()).count().max(1);
+    }
     const VOWELS: &str = "aeiouyàáâãäåèéêëìíîïòóôõöùúûüýÿæœ";
     let mut count = 0;
     let mut in_vowel = false;
@@ -391,14 +541,26 @@ fn syllables(word: &str) -> usize {
 /// Distribute a line's interval across its words with a syllable/character
 /// heuristic. Always monotonic, ends exactly at `end`, marked `Estimated`.
 pub fn estimate_words(text: &str, start: u64, end: u64) -> Vec<TimedWord> {
-    let tokens: Vec<&str> = text.split_whitespace().take(MAX_WORDS_PER_LINE).collect();
+    let tokens: Vec<(&str, bool)> = text
+        .split_whitespace()
+        .flat_map(|t| {
+            let starts = word_starts(t);
+            let ends: Vec<usize> = starts[1..].iter().copied().chain([t.len()]).collect();
+            starts
+                .into_iter()
+                .zip(ends)
+                .map(move |(a, b)| (&t[a..b], a > 0))
+        })
+        .take(MAX_WORDS_PER_LINE)
+        .collect();
     if tokens.is_empty() || end <= start {
         return Vec::new();
     }
     let weights: Vec<f64> = tokens
         .iter()
-        .map(|t| {
-            let pause = if t.ends_with([',', '.', '!', '?', ';', ':', '…']) {
+        .map(|(t, _)| {
+            let pause = if t.ends_with([',', '.', '!', '?', ';', ':', '…', '、', '。', '！', '？'])
+            {
                 0.5
             } else {
                 0.0
@@ -419,7 +581,7 @@ pub fn estimate_words(text: &str, start: u64, end: u64) -> Vec<TimedWord> {
     let mut out = Vec::with_capacity(tokens.len());
     let mut acc = 0.0;
     let mut cursor = start;
-    for (i, (tok, w)) in tokens.iter().zip(&weights).enumerate() {
+    for (i, ((tok, glued), w)) in tokens.iter().zip(&weights).enumerate() {
         acc += w;
         let word_end = if i + 1 == tokens.len() {
             end
@@ -432,6 +594,7 @@ pub fn estimate_words(text: &str, start: u64, end: u64) -> Vec<TimedWord> {
             end_ms: word_end,
             text: (*tok).to_string(),
             accuracy: TimingAccuracy::Estimated,
+            glued: *glued,
         });
         cursor = word_end;
     }
@@ -527,18 +690,31 @@ pub fn parse_word_json(src: &str, duration_ms: Option<u64>) -> Result<TimedLyric
             estimate_words(&text, start, end)
         } else {
             let mut prev = start;
+            // Where the next word is searched in the line's own text.
+            let mut rest = l.text.as_deref().unwrap_or("");
+            let mut before = "";
             l.words
                 .iter()
                 .take(MAX_WORDS_PER_LINE)
                 .map(|w| {
+                    let word = w.text.trim();
+                    let glued = match rest.find(word) {
+                        Some(i) if !word.is_empty() => {
+                            rest = &rest[i + word.len()..];
+                            i == 0 && joins(before, word)
+                        }
+                        _ => false,
+                    };
+                    before = word;
                     let s = shift(w.start_ms).clamp(prev, end);
                     let e = shift(w.end_ms).clamp(s, end);
                     prev = s;
                     TimedWord {
                         start_ms: s,
                         end_ms: e,
-                        text: w.text.trim().to_string(),
+                        text: word.to_string(),
                         accuracy: TimingAccuracy::Exact,
+                        glued,
                     }
                 })
                 .collect()
@@ -626,6 +802,8 @@ mod tests {
         assert_eq!(l.lines.len(), 3);
         assert_eq!((l.lines[0].start_ms, l.lines[0].end_ms), (1000, 4000));
         assert_eq!((l.lines[2].start_ms, l.lines[2].end_ms), (7000, 10_000));
+        let long = parse_lrc(CITY, Some(90_000)).unwrap().0;
+        assert_eq!(long.lines[2].end_ms, 12_000, "not to the end of the track");
         assert_eq!(l.lines[0].words.len(), 5);
         assert!(
             l.lines[0]
@@ -693,6 +871,42 @@ mod tests {
     }
 
     #[test]
+    fn lines_without_spaces_are_split_into_words() {
+        // Original phrases, not lyrics.
+        let texts = |src: &str| -> Vec<String> {
+            let (l, _) = parse_lrc(src, None).unwrap();
+            assert_monotonic(&l);
+            assert_eq!(join_words(&l.lines[0].words), l.lines[0].text);
+            l.lines[0].words.iter().map(|w| w.text.clone()).collect()
+        };
+        assert_eq!(
+            texts("[00:01.00]私の部屋は、東京にあります！ hello\n"),
+            ["私の", "部屋は、", "東京に", "あります！", "hello"]
+        );
+        assert_eq!(
+            texts("[00:01.00]我们在北京学习\n"),
+            ["我们", "在", "北京", "学习"]
+        );
+        assert_eq!(texts("[00:01.00]오늘 밤 하늘\n"), ["오늘", "밤", "하늘"]);
+        // Syllable tags: words start at the time of their first syllable.
+        let (l, _) = parse_lrc(
+            "[00:01.00]<00:01.00>と<00:01.20>う<00:01.40>きょう<00:01.80>タワー\n[00:03.00]x\n",
+            None,
+        )
+        .unwrap();
+        let w = &l.lines[0].words;
+        assert_eq!(join_words(w), "とうきょうタワー");
+        let tower = w.last().unwrap();
+        assert_eq!((tower.text.as_str(), tower.start_ms), ("タワー", 1_800));
+        assert_eq!(tower.accuracy, TimingAccuracy::Exact);
+        let json = r#"{"version":1,"lines":[{"start_ms":0,"end_ms":900,"text":"東京 夜空","words":[
+            {"text":"東京","start_ms":0,"end_ms":300},{"text":"夜","start_ms":300,"end_ms":600},
+            {"text":"空","start_ms":600,"end_ms":900}]}]}"#;
+        let l = parse_word_json(json, None).unwrap();
+        assert_eq!(join_words(&l.lines[0].words), "東京 夜空");
+    }
+
+    #[test]
     fn no_timestamps_is_unsupported_and_blank_only_is_instrumental() {
         assert!(matches!(
             parse_lrc("just words\nmore", None),
@@ -747,5 +961,13 @@ mod tests {
             .0
             .fingerprint;
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn rows_may_break_between_words_with_or_without_spaces() {
+        let text = "Paper boats 東京の夜空";
+        let parts: Vec<&str> = row_breaks(text).iter().map(|i| &text[*i..]).collect();
+        assert_eq!(parts, ["boats 東京の夜空", "東京の夜空", "夜空"]);
+        assert!(row_breaks("Slowly").is_empty());
     }
 }
