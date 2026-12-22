@@ -141,6 +141,7 @@ pub fn load_playlist(path: &Path) -> Result<Vec<PlayerTrack>, PlaylistError> {
                     artists: e.artists,
                     album: e.album,
                     duration_ms,
+                    link: None,
                     art: art
                         .and_then(|p| p.canonicalize().ok())
                         .map(|p| p.to_string_lossy().into_owned()),

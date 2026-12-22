@@ -311,6 +311,7 @@ mod tests {
             album: Some("Roads (Deluxe)".into()),
             duration_ms: Some(30_400),
             art: None,
+            link: None,
         }
     }
 

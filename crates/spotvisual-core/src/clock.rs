@@ -233,6 +233,7 @@ mod tests {
             album: None,
             duration_ms: Some(dur),
             art: None,
+            link: None,
         }
     }
 

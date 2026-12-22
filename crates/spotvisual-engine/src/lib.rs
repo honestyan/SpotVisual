@@ -12,6 +12,7 @@ pub mod lrclib;
 pub mod mpris;
 pub mod overrides;
 pub mod provider;
+pub mod remote;
 pub mod scheduler;
 pub mod spotify;
 pub mod updates;

@@ -28,6 +28,7 @@ use spotvisual_core::{DisplayProfile, PreparationState, QueueSnapshot, Track, Tr
 use spotvisual_engine::audio::{Analyzer, AudioFeatures};
 use spotvisual_engine::awake::KeepAwake;
 use spotvisual_engine::local::PlayerCommand;
+use spotvisual_engine::remote::Remote;
 use spotvisual_engine::scheduler::SchedulerEvent;
 use spotvisual_engine::watcher::EngineEvent;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -35,6 +36,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod extras;
 mod home;
 mod screens;
 
@@ -92,6 +94,8 @@ pub struct RenderConfig {
     pub keep_awake: bool,
     /// Pause the music after this many minutes (0 = never).
     pub sleep_timer_min: u32,
+    /// Bigger text, the next song and a QR code of this one.
+    pub party: bool,
 }
 
 pub struct EngineLink {
@@ -108,6 +112,8 @@ pub struct EngineLink {
     pub taps: Option<Saved<Taps>>,
     /// Requests for album covers; answered by `EngineEvent::Cover`.
     pub covers: Option<Sender<Track>>,
+    /// The phone remote, when it is turned on.
+    pub remote: Option<Remote>,
 }
 
 /// Remembered values by device or track. The renderer updates `saved` and
@@ -172,6 +178,7 @@ fn idle_link() -> EngineLink {
         songs: None,
         taps: None,
         covers: None,
+        remote: None,
     }
 }
 
@@ -229,6 +236,8 @@ struct Playback {
     handoffs: u64,
     /// Track whose lyrics timing was last announced on screen.
     announced: Option<TrackKey>,
+    /// Since when nothing plays.
+    paused: Option<Instant>,
 }
 
 #[derive(Resource)]
@@ -248,6 +257,9 @@ struct Settings {
     help: bool,
     timer: SleepTimer,
     tap: Option<Tapping>,
+    party: bool,
+    /// The QR code of the phone remote is on screen.
+    remote_code: bool,
 }
 
 impl Settings {
@@ -308,6 +320,8 @@ Esc   back        Q   quit
 
 V   next style        C   next colours        R   reduced motion
 T   sleep timer: pause the song later
+B   party mode: big text, next song, QR code
+M   phone remote: show its QR code
 W   tap to sync: time every word yourself
 
 \u{2190} / \u{2192}   lyrics later / earlier (Shift: bigger step)
@@ -368,6 +382,9 @@ struct Stage {
     profile: DisplayProfile,
     pool: usize,
     overlay: Entity,
+    /// Next song and QR code (party mode).
+    note: Entity,
+    code: Entity,
     paper: Entity,
     monitor: Option<Entity>,
 }
@@ -443,6 +460,8 @@ fn settings_from(cfg: &RenderConfig) -> Settings {
         help: false,
         timer: SleepTimer::new(cfg.sleep_timer_min, Instant::now()),
         tap: None,
+        party: cfg.party,
+        remote_code: false,
     }
 }
 
@@ -511,6 +530,7 @@ fn new_playback() -> Playback {
         audio: AudioFeatures::default(),
         handoffs: 0,
         announced: None,
+        paused: None,
     }
 }
 
@@ -542,7 +562,7 @@ fn teardown_stages(world: &mut World) {
         .next();
     let mut doomed: Vec<Entity> = Vec::new();
     for s in &st.stages {
-        doomed.extend([s.camera, s.overlay]);
+        doomed.extend([s.camera, s.overlay, s.note, s.code]);
         if Some(s.window) != primary {
             doomed.push(s.window);
         }
@@ -654,12 +674,14 @@ fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) 
             build_stages,
             handle_monitor_changes,
             ingest,
+            extras::remote_input,
             input,
             sleep_and_wake,
             draw,
             update_visual,
             update_paper,
             overlay,
+            extras::party_corners,
             diagnostics,
         )
             .chain(),
@@ -949,6 +971,10 @@ fn build_stages(
             i as isize,
         );
         let overlay = spawn_overlay(&mut commands, overlay_layer, &font.0);
+        let note = spawn_overlay(&mut commands, overlay_layer, &font.0);
+        let code = commands
+            .spawn((extras::qr_sprite(), RenderLayers::layer(overlay_layer)))
+            .id();
         let paper = commands
             .spawn((
                 PaperSprite,
@@ -983,6 +1009,8 @@ fn build_stages(
             profile,
             pool,
             overlay,
+            note,
+            code,
             paper,
             monitor,
         });
@@ -1184,6 +1212,7 @@ fn ingest(
             Some(tl.scenes[i].effect == Effect::Outro)
         });
     if closing == Some(true)
+        && !settings.party // it is on screen all the time
         && pb.next_shown != current
         && let Some(next) = pb.queue.tracks.first()
     {
@@ -1193,6 +1222,11 @@ fn ingest(
     }
     let generation = pb.clock.generation();
     let playing = pb.clock.is_playing();
+    pb.paused = if playing {
+        None
+    } else {
+        pb.paused.or(Some(now))
+    };
     if let Some(an) = link.analyzer.as_mut() {
         if generation != pb.last_generation || !playing {
             an.flush(); // stale audio after seek/skip/pause
@@ -1363,7 +1397,7 @@ fn input(
     shell: Res<Shell>,
     mut commands: Commands,
     mut pb: ResMut<Playback>,
-    home: Option<ResMut<home::Home>>,
+    mut home: Option<ResMut<home::Home>>,
 ) {
     if !shell.running {
         return; // home screen: keys belong to the UI
@@ -1376,9 +1410,18 @@ fn input(
     }
     if keys.any_just_pressed([KeyCode::KeyH, KeyCode::Slash]) {
         settings.help = !settings.help;
-    } else if settings.help && keys.just_pressed(KeyCode::Escape) {
+    } else if keys.just_pressed(KeyCode::Escape) && (settings.help || settings.remote_code) {
         settings.help = false;
+        settings.remote_code = false;
         return;
+    }
+    if keys.just_pressed(KeyCode::KeyM) {
+        let on = link.0.lock().is_ok_and(|l| l.remote.is_some());
+        settings.remote_code = on && !settings.remote_code;
+        if !on {
+            let msg = "The phone remote is off. Turn it on on the home screen or in config.toml";
+            flash(&mut settings, msg.into(), Duration::from_secs(4));
+        }
     }
     if shell.has_home && keys.just_pressed(KeyCode::Escape) {
         commands.queue(home::end_session);
@@ -1486,8 +1529,8 @@ fn input(
         if let Ok(l) = link.0.lock() {
             pb.restyle(None, &settings.style, &l);
         }
-        if let Some(mut h) = home {
-            h.save_style(&settings.style);
+        if let Some(h) = &mut home {
+            h.save_session(&settings.style, settings.party);
         }
         let msg = format!(
             "Style: {} · Colours: {}",
@@ -1495,6 +1538,14 @@ fn input(
             settings.style.theme.label()
         );
         flash(&mut settings, msg, FLASH);
+    }
+    if keys.just_pressed(KeyCode::KeyB) {
+        settings.party = !settings.party;
+        if let Some(h) = &mut home {
+            h.save_session(&settings.style, settings.party);
+        }
+        let m = if settings.party { "on" } else { "off" };
+        flash(&mut settings, format!("Party mode {m}"), FLASH);
     }
     if keys.just_pressed(KeyCode::KeyL) {
         send(PlayerCommand::NextLyricsMatch);
@@ -1707,6 +1758,23 @@ fn apply(
     }
 }
 
+/// How long a pause lasts before the clock comes, and half of its crossfade.
+const CLOCK_AFTER_S: f32 = 10.0;
+const CLOCK_FADE_S: f32 = 0.6;
+
+/// Hours and minutes in the time zone of this computer.
+fn local_time() -> String {
+    // SAFETY: `tm` is plain data that may be zero, and both pointers are to
+    // live local values.
+    let tm = unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&now, &mut tm);
+        tm
+    };
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw(
     pb: Res<Playback>,
@@ -1772,6 +1840,7 @@ fn draw(
     let image = shown.and_then(Option::as_ref).map(|c| &c.image);
     let base_opts = |p: &DisplayProfile| ComposeOptions {
         cover,
+        party: settings.party,
         reduced_motion: settings.reduced_motion || p.reduced_motion,
         palette_shift: p.palette_shift,
         audio,
@@ -1785,13 +1854,42 @@ fn draw(
         Some((t, raw)) => compose::tap_frame(&raw.lines, t.line, t.word, vp),
         None => compose::idle_frame(title.as_deref(), &waiting, vp),
     };
+    // A song paused for a while gives way to the time, through dark.
+    let away = pb
+        .paused
+        .filter(|_| tapping.is_none())
+        .map_or(0.0, |p| (now - p).as_secs_f32() - CLOCK_AFTER_S);
+    let clock_text = if away > 0.0 {
+        local_time()
+    } else {
+        String::new()
+    };
+    let artists = track.map(|t| t.artist_line()).unwrap_or_default();
+    let clock = |vp: Viewport| {
+        let name = title.as_deref().unwrap_or(&waiting);
+        let mut f = compose::clock_frame(&clock_text, name, &artists, cover, vp);
+        f.dim(((away - CLOCK_FADE_S) / CLOCK_FADE_S).min(1.0));
+        f
+    };
+    let still = |vp| {
+        if away > CLOCK_FADE_S {
+            clock(vp)
+        } else {
+            still(vp)
+        }
+    };
+    let leave = (1.0 - away / CLOCK_FADE_S).min(1.0);
+    let lyrics_on = !stale && tapping.is_none() && away <= CLOCK_FADE_S;
 
     // Shared canvas: compose once in world space.
     if let Some(topo) = &st.topology {
         let pos = pb.clock.lyric_position_ms(now, settings.total_offset());
         let frame = match (&timeline, pos) {
-            (Some(tl), Some(p)) if !stale && tapping.is_none() => {
-                compose::compose_canvas(tl, p, topo, base_opts(&DisplayProfile::default()))
+            (Some(tl), Some(p)) if lyrics_on => {
+                let opts = base_opts(&DisplayProfile::default());
+                let mut f = compose::compose_canvas(tl, p, topo, opts);
+                f.dim(leave);
+                f
             }
             _ => {
                 let b = topo.displays()[topo.primary()].bounds;
@@ -1803,6 +1901,10 @@ fn draw(
                 f.texts.iter_mut().for_each(|t| {
                     t.x += cx;
                     t.y += cy;
+                });
+                f.cover.iter_mut().for_each(|c| {
+                    c.x += cx;
+                    c.y += cy;
                 });
                 f
             }
@@ -1850,8 +1952,10 @@ fn draw(
             .clock
             .lyric_position_ms(now, settings.total_offset() + s.profile.offset_ms);
         let frame = match (&timeline, pos) {
-            (Some(tl), Some(p)) if !stale && tapping.is_none() => {
-                compose::compose(tl, p, vp, base_opts(&s.profile))
+            (Some(tl), Some(p)) if lyrics_on => {
+                let mut f = compose::compose(tl, p, vp, base_opts(&s.profile));
+                f.dim(leave);
+                f
             }
             _ => still(vp),
         };
@@ -2064,12 +2168,23 @@ fn overlay(
         settings.flash = None;
     }
     let now = Instant::now();
+    let remote = settings
+        .remote_code
+        .then(|| link.0.try_lock().ok())
+        .flatten()
+        .and_then(|l| extras::remote_url(&l).map(String::from));
     let text = if settings.help {
         // Keep answering the keys that are tried while reading.
         Some(match &settings.flash {
             Some((m, _)) => format!("{HELP}\n\n{m}"),
             None => HELP.to_string(),
         })
+    } else if let Some(url) = &remote {
+        Some(format!(
+            "PHONE REMOTE\n\nScan the code with your phone, or open\n{url}\n\n\
+             The phone has to be on the same network as this computer.\n\
+             Everyone with this address can use the remote.\n\nM   close"
+        ))
     } else if settings.overlay {
         let p50 = stats.percentile(0.5);
         let p95 = stats.percentile(0.95);
@@ -2196,7 +2311,14 @@ fn overlay(
             Projection::Orthographic(o) => o.scale,
             _ => 1.0,
         };
-        let label = if settings.overlay && !settings.help {
+        // Notes and the remote are read from the sofa.
+        let far = remote.is_some() || (settings.party && !settings.overlay);
+        let big = if far && !settings.help {
+            (w.height() / 700.0).max(1.0)
+        } else {
+            1.0
+        };
+        let label = if settings.overlay && !settings.help && remote.is_none() {
             format!("[display {}]\n{body}", i + 1)
         } else {
             body.clone()
@@ -2209,7 +2331,7 @@ fn overlay(
             cam_tf.translation.y + w.height() * scale / 2.0 - 24.0 * scale,
             900.0,
         );
-        tf.scale = Vec3::splat(scale);
+        tf.scale = Vec3::splat(scale * big);
         *vis = Visibility::Inherited;
     }
 }
@@ -2351,7 +2473,10 @@ mod tests {
                     running: true,
                     has_home: false,
                 })
-                .add_systems(Update, (ingest, input, sleep_and_wake).chain());
+                .add_systems(
+                    Update,
+                    (ingest, extras::remote_input, input, sleep_and_wake).chain(),
+                );
             events
                 .send(EngineEvent::Prepared(SchedulerEvent::Ready {
                     key: track.key.clone(),
@@ -2441,6 +2566,7 @@ mod tests {
             style: PlannerConfig::default(),
             keep_awake: true,
             sleep_timer_min,
+            party: false,
         }
     }
 
@@ -2610,5 +2736,56 @@ mod tests {
         let r = cover_rect(tex, Vec2::new(1920.0, 1200.0));
         assert_eq!((r.min.y, r.max.y), (0.0, 720.0));
         assert!((r.width() / r.height() - 1.6).abs() < 1e-3);
+    }
+
+    #[test]
+    fn phone_buttons_work_like_keys_and_the_phone_sees_the_song() {
+        let mut s = Session::new(0);
+        let (tx, commands) = std::sync::mpsc::channel();
+        let state = Arc::default();
+        {
+            let link = s.app.world().resource::<Link>();
+            link.0.lock().unwrap().remote = Some(Remote {
+                url: "http://192.168.1.2:8890/token/".into(),
+                commands,
+                state: Arc::clone(&state),
+            });
+        }
+        use spotvisual_engine::remote::RemoteCommand as C;
+        for c in [C::Next, C::PlayPause, C::Party, C::Style] {
+            tx.send(c).unwrap();
+        }
+        let before = s.settings().style.preset;
+        s.press(&[]);
+        let sent: Vec<_> = s.commands.try_iter().collect();
+        assert_eq!(sent, [PlayerCommand::TogglePause, PlayerCommand::Next]);
+        assert!(s.settings().party);
+        assert_ne!(s.settings().style.preset, before);
+        let told = state.lock().unwrap().clone();
+        assert_eq!(told.title, s.track.title);
+        assert!(told.playing);
+        // The same button again is a new press.
+        tx.send(C::Party).unwrap();
+        s.press(&[]);
+        assert!(!s.settings().party);
+        // Taps have the keys to themselves.
+        s.press(&[KeyCode::KeyW]);
+        tx.send(C::PlayPause).unwrap();
+        s.press(&[]);
+        assert!(s.commands.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_pause_is_timed_until_the_music_goes_on() {
+        let mut s = Session::new(0);
+        let paused = |s: &Session| s.app.world().resource::<Playback>().paused;
+        assert!(paused(&s).is_none());
+        s.play(1_000, false);
+        let since = paused(&s).unwrap();
+        s.play(1_000, false);
+        assert_eq!(paused(&s), Some(since));
+        s.play(1_000, true);
+        assert!(paused(&s).is_none());
+        assert_eq!(local_time().len(), 5);
     }
 }

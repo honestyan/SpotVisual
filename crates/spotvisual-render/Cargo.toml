@@ -12,6 +12,8 @@ spotvisual-core.workspace = true
 spotvisual-engine.workspace = true
 spotvisual-projectm.workspace = true
 tracing.workspace = true
+libc = "0.2" # local time; already in the tree
+qrcodegen = "1.8"
 bevy = { workspace = true, features = [
     "std",
     "default_app",

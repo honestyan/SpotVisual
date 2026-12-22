@@ -37,6 +37,8 @@ pub struct Track {
     /// `None` when the provider does not know the duration.
     pub duration_ms: Option<u64>,
     pub art: Option<String>,
+    /// Web page of the song, for the QR code in party mode.
+    pub link: Option<String>,
 }
 
 impl Track {

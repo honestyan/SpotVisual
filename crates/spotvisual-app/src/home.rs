@@ -38,6 +38,8 @@ pub struct Prefs {
     spotify_offset_ms: Option<i64>,
     sleep_timer_min: Option<u32>,
     check_updates: Option<bool>,
+    party: Option<bool>,
+    remote: Option<bool>,
     /// Monitors as arranged on the home screen.
     pub screens: Vec<ScreenSetup>,
 }
@@ -183,6 +185,8 @@ impl Backend for AppBackend {
                     .sleep_timer_min
                     .unwrap_or(s.cfg.visualizer.sleep_timer_min),
                 check_updates: p.check_updates.unwrap_or(s.cfg.updates.check),
+                party: p.party.unwrap_or(s.cfg.visualizer.party),
+                remote: p.remote.unwrap_or(s.cfg.remote.enabled),
             },
             screens: p.screens.clone(),
             update: s
@@ -333,6 +337,8 @@ impl Backend for AppBackend {
         cfg.visualizer.theme = c.theme;
         cfg.visualizer.effects = c.mix;
         cfg.visualizer.sleep_timer_min = c.sleep_timer_min;
+        cfg.visualizer.party = c.party;
+        cfg.remote.enabled = c.remote;
         let started = match request.source {
             Source::Demo => start_local(&cfg, &view, demo_tracks(Duration::from_secs(36)), "demo"),
             Source::Players => start_mpris(&cfg, &view),
@@ -383,6 +389,8 @@ impl Backend for AppBackend {
                 self.check_updates();
             }
             s.prefs.check_updates = Some(c.check_updates);
+            s.prefs.party = Some(c.party);
+            s.prefs.remote = Some(c.remote);
             s.prefs.clone()
         };
         self.save_prefs(&prefs);
@@ -428,6 +436,8 @@ mod tests {
             effects: Some(mix),
             sleep_timer_min: Some(45),
             check_updates: Some(false),
+            party: Some(true),
+            remote: Some(true),
             screens: vec![ScreenSetup {
                 name: "DP-1".into(),
                 on: true,
@@ -446,6 +456,7 @@ mod tests {
         assert_eq!(back.effects, Some(mix));
         assert_eq!(back.sleep_timer_min, Some(45));
         assert_eq!(back.check_updates, Some(false));
+        assert_eq!((back.party, back.remote), (Some(true), Some(true)));
         assert_eq!(back.screens, p.screens);
         // Files from before these settings still load.
         assert!(toml::from_str::<Prefs>("fullscreen = true").is_ok());

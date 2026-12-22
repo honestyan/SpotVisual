@@ -274,6 +274,7 @@ mod tests {
             album: None,
             duration_ms: Some(10_000),
             art: None,
+            link: None,
         };
         ProceduralPlanner
             .plan(&t, Some(&l), &PlannerConfig::default())
@@ -289,6 +290,7 @@ mod tests {
             album: None,
             duration_ms: Some(dur),
             art: None,
+            link: None,
         };
         let k = t("a", 36_000);
         let base = cache_key(&k, "r1", "c1");

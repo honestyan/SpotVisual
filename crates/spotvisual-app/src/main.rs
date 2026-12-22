@@ -22,6 +22,7 @@ use spotvisual_engine::lrclib::Lrclib;
 use spotvisual_engine::mpris::{Mpris, SongsOnly};
 use spotvisual_engine::overrides::WithOverrides;
 use spotvisual_engine::provider::{LyricsProvider, NoLyrics, PlaybackError, PlaybackProvider};
+use spotvisual_engine::remote;
 use spotvisual_engine::scheduler::{Deps, SchedulerConfig, spawn_scheduler};
 use spotvisual_engine::spotify::{
     self, FileStore, KeyringStore, SpotifyClient, SpotifyConfig, TokenManager, TokenStore,
@@ -366,6 +367,7 @@ fn render_cfg(
         style: cfg.planner(),
         keep_awake: cfg.visualizer.keep_awake,
         sleep_timer_min: cfg.visualizer.sleep_timer_min,
+        party: cfg.visualizer.party,
     };
     (rc, visual)
 }
@@ -422,6 +424,26 @@ fn engine_events(
         .and_then(|p| SessionLog::start(p.session_log, provider));
     let sink = log.as_ref().map_or(sink.clone(), |l| l.wrap(sink));
     (sink, rx, log)
+}
+
+/// The phone remote, when it is turned on. Without a network the session goes
+/// on without it.
+fn phone_remote(
+    cfg: &Config,
+    rt: &tokio::runtime::Runtime,
+    sink: &EngineSink,
+    cancel: &CancellationToken,
+) -> Option<remote::Remote> {
+    if !cfg.remote.enabled {
+        return None;
+    }
+    match rt.block_on(remote::start(cfg.remote.port, cancel.clone())) {
+        Ok(r) => Some(r),
+        Err(e) => {
+            sink(EngineEvent::Notice(format!("No phone remote: {e}")));
+            None
+        }
+    }
 }
 
 /// Values saved in the file `path`, and a sender that persists changes off
@@ -545,6 +567,7 @@ fn start_local(
     let cache = open_cache(cfg, view);
     let cancel = CancellationToken::new();
     let covers = cover_service(&rt, sink.clone());
+    let phone = phone_remote(cfg, &rt, &sink, &cancel);
     {
         let _guard = rt.enter();
         let s2 = sink.clone();
@@ -582,6 +605,7 @@ fn start_local(
         songs: song_offsets(),
         taps: tapped_words(),
         covers: Some(covers),
+        remote: phone,
     };
     Ok((
         rc,
@@ -727,6 +751,7 @@ fn start_remote(
     let (sink, rx, log) = engine_events(cfg, label);
     let cancel = CancellationToken::new();
     let covers = cover_service(&rt, sink.clone());
+    let phone = phone_remote(cfg, &rt, &sink, &cancel);
     let scheduler = {
         let _guard = rt.enter();
         let s2 = sink.clone();
@@ -795,6 +820,7 @@ fn start_remote(
         songs: song_offsets(),
         taps: tapped_words(),
         covers: Some(covers),
+        remote: phone,
     };
     Ok((
         rc,
