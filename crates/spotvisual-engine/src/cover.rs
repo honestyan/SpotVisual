@@ -175,7 +175,7 @@ mod tests {
         std::fs::write(&file, png()).unwrap();
         assert_eq!(beside(&dir.path().join("song.flac")), Some(file.clone()));
         let covers = Covers::default();
-        let url = format!("file://{}", file.display());
+        let url = reqwest::Url::from_file_path(&file).unwrap().to_string();
         let from_file = covers.load(&track(url)).await.unwrap();
         assert_eq!((from_file.width, from_file.height), (90, 90));
         assert_eq!(from_file.rgba.len(), 90 * 90 * 4);
