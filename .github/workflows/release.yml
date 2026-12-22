@@ -68,7 +68,8 @@ jobs:
             PKGBUILD
 
   windows-x86_64:
-    runs-on: windows-2022
+    # Not 2022: its software renderer loses the device, and there is no GPU.
+    runs-on: windows-2025
     defaults:
       run:
         shell: bash
@@ -96,20 +97,9 @@ jobs:
           name: windows
           if-no-files-found: error
           path: SpotVisual-*.zip*
-      # The runner has no GPU, and the software renderer of this Windows loses
-      # the device. wgpu tests with this newer one; it is not in the package.
-      - name: Newer software renderer for the test
-        env:
-          URL: https://www.nuget.org/api/v2/package/Microsoft.Direct3D.WARP/1.0.20
-          SHA256: e5fe5de661ce98b58ef9cfb736e73c0a7a2623d3bbf5f14839b2d55566d87e40
-        run: |
-          mkdir try && cp target/release/spotvisual.exe try/
-          curl -fsSL --retry 5 -o warp.zip "$URL"
-          echo "$SHA256  warp.zip" | sha256sum -c
-          unzip -jo warp.zip build/native/bin/x64/d3d10warp.dll -d try
       - name: Start it
         timeout-minutes: 5
-        run: packaging/smoke.sh try/spotvisual.exe pictures
+        run: packaging/smoke.sh target/release/spotvisual.exe pictures
       - uses: actions/upload-artifact@v4
         if: always()
         with:
