@@ -667,6 +667,13 @@ fn match_cut<'a>(c: &mut Ctx<'a>) {
         let (t, n) = passage(page, &mut rng, fits.min(4));
         let y = dir * (start + n as f32 * LINE_HEIGHT_EM * small / 2.0);
         let x = (right - left) / 2.0 * 0.6 + (rng.unit() - 0.5) * w * 0.1;
+        // Clear of the headline.
+        let half = t.lines().map(chars).max().unwrap_or(0) as f32 * PRINT_ADVANCE_EM * small / 2.0;
+        let x = if side < 0.0 {
+            x.max(half - left)
+        } else {
+            x.min(right - half)
+        };
         main.print(c, [t, "", ""], (x, y), small, 0.0, false);
     }
 
