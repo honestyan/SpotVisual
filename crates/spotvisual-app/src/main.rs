@@ -567,11 +567,19 @@ fn cover_service(rt: &tokio::runtime::Runtime, sink: EngineSink) -> std::sync::m
     tx
 }
 
+/// The renderer logs what went wrong itself; the exit code has to say so too.
+fn drawn(failed: bool) -> Result<()> {
+    if failed {
+        bail!("the graphics stopped working (see the messages above)");
+    }
+    Ok(())
+}
+
 fn run_local(cfg: &Config, view: &ViewArgs, tracks: Vec<PlayerTrack>, label: &str) -> Result<()> {
     let (rc, link, engine) = start_local(cfg, view, tracks, label)?;
-    spotvisual_render::run(rc, link);
+    let failed = spotvisual_render::run(rc, link).is_error();
     engine.stop();
-    Ok(())
+    drawn(failed)
 }
 
 fn start_local(
@@ -664,9 +672,9 @@ fn spotify_client(cfg: &Config) -> Result<SpotifyClient> {
 }
 
 fn run_remote((rc, link, engine): (RenderConfig, EngineLink, Engine)) -> Result<()> {
-    spotvisual_render::run(rc, link);
+    let failed = spotvisual_render::run(rc, link).is_error();
     engine.stop();
-    Ok(())
+    drawn(failed)
 }
 
 fn start_spotify(cfg: &Config, view: &ViewArgs) -> Result<(RenderConfig, EngineLink, Engine)> {
