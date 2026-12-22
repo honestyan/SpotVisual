@@ -87,7 +87,7 @@ The release build runs on desktops that already have Wayland or X11, ALSA/PipeWi
 
 ### Windows and macOS
 
-Experimental, on the [releases page](https://github.com/honestyan/SpotVisual/releases) for versions after 0.4.0. The files are not signed with a paid certificate, so both systems warn you the first time. Only continue with a file from that page.
+Experimental, on the [releases page](https://github.com/honestyan/SpotVisual/releases) from version 0.5.0. The files are not signed with a paid certificate, so both systems warn you the first time. Only continue with a file from that page.
 
 * **Windows 10 or 11 (x86_64):** unpack `SpotVisual-<version>-windows-x86_64.zip` and open `spotvisual.exe`. If SmartScreen appears, choose *More info*, then *Run anyway*.
 * **macOS 11 or later (Apple silicon and Intel):** open `SpotVisual-<version>-macos-universal.dmg` and drag SpotVisual to *Applications*. The first start is refused; allow it under *System Settings › Privacy & Security › Open Anyway*.
