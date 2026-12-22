@@ -24,6 +24,66 @@ struct Record {
     instrumental: bool,
     synced_lyrics: Option<String>,
     duration: Option<f64>,
+    /// YAML document with per-word timing, when LRCLIB has word sync.
+    lyricsfile: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct WordDoc {
+    #[serde(default)]
+    lines: Vec<WordLine>,
+}
+
+#[derive(Deserialize)]
+struct WordLine {
+    #[serde(default)]
+    text: String,
+    start_ms: u64,
+    end_ms: Option<u64>,
+    #[serde(default)]
+    words: Vec<Word>,
+}
+
+#[derive(Deserialize)]
+struct Word {
+    text: String,
+    start_ms: u64,
+}
+
+fn stamp(ms: u64) -> String {
+    format!("{:02}:{:02}.{:03}", ms / 60_000, ms / 1000 % 60, ms % 1000)
+}
+
+/// Turn LRCLIB's word-timed `lyricsfile` into enhanced LRC so `parse_lrc`
+/// applies the same validation, bounds and line-end rules. Fragments of one
+/// word (no whitespace between them) keep the first fragment's time.
+fn word_lrc(yaml: &str) -> Option<String> {
+    let doc: WordDoc = serde_yaml_ng::from_str(yaml).ok()?;
+    if !doc.lines.iter().any(|l| !l.words.is_empty()) {
+        return None;
+    }
+    let clean = |t: &str| t.replace(['<', '>', '[', ']'], "");
+    let mut out = String::new();
+    for l in &doc.lines {
+        out.push_str(&format!("[{}]", stamp(l.start_ms)));
+        if l.words.is_empty() {
+            out.push_str(&clean(&l.text));
+        }
+        let mut joined = true;
+        for w in &l.words {
+            if joined {
+                out.push_str(&format!("<{}>", stamp(w.start_ms)));
+            }
+            out.push_str(&clean(&w.text));
+            joined = w.text.ends_with(char::is_whitespace);
+        }
+        out.push('\n');
+        // Blank marker ends the line when the singer stops, not at the next line.
+        if let Some(end) = l.end_ms {
+            out.push_str(&format!("[{}]\n", stamp(end)));
+        }
+    }
+    Some(out)
 }
 
 impl Lrclib {
@@ -69,10 +129,22 @@ fn into_lyrics(r: Record, duration_ms: Option<u64>) -> Result<TimedLyrics, Lyric
     if r.instrumental {
         return Ok(TimedLyrics::instrumental(format!("lrclib-{}", r.id)));
     }
+    if let Some(src) = r.lyricsfile.as_deref().and_then(word_lrc)
+        && let Ok((mut lyrics, _)) = parse_lrc(&src, duration_ms)
+    {
+        lyrics.format = "lrclib-words".into();
+        return Ok(lyrics);
+    }
     let src = r.synced_lyrics.ok_or(LyricsError::NotFound)?;
     let (mut lyrics, _) = parse_lrc(&src, duration_ms)?;
     lyrics.format = "lrclib".into();
     Ok(lyrics)
+}
+
+fn has_words(r: &Record) -> bool {
+    r.lyricsfile
+        .as_deref()
+        .is_some_and(|y| word_lrc(y).is_some())
 }
 
 #[async_trait]
@@ -84,6 +156,9 @@ impl LyricsProvider for Lrclib {
             ("artist_name", artist.clone()),
         ];
         // Exact signature match first (LRCLIB matches duration within ±2 s).
+        // Without word timing, keep it as the fallback and look for a
+        // duplicate upload that has word timing.
+        let mut exact_hit = None;
         if let (Some(album), Some(ms)) = (&track.album, track.duration_ms) {
             let mut exact = q.clone();
             exact.push(("album_name", album.clone()));
@@ -91,21 +166,36 @@ impl LyricsProvider for Lrclib {
             if let Some(r) = self.fetch::<Record>("/api/get", &exact).await?
                 && (r.instrumental || r.synced_lyrics.is_some())
             {
-                return into_lyrics(r, track.duration_ms);
+                if r.instrumental || has_words(&r) {
+                    return into_lyrics(r, track.duration_ms);
+                }
+                exact_hit = Some(r);
             }
         }
         // Album names differ between catalogs (deluxe, remaster...): search by
         // title/artist and keep a synced record whose length fits the track.
         q.truncate(2);
-        let hits: Vec<Record> = self.fetch("/api/search", &q).await?.unwrap_or_default();
+        let hits: Vec<Record> = match self.fetch("/api/search", &q).await {
+            Ok(h) => h.unwrap_or_default(),
+            Err(e) => match exact_hit {
+                Some(r) => return into_lyrics(r, track.duration_ms),
+                None => return Err(e),
+            },
+        };
         let fits = |r: &Record| match (track.duration_ms, r.duration) {
             (Some(ms), Some(d)) => (ms as f64 / 1000.0 - d).abs() <= 3.0,
             _ => true,
         };
-        let r = hits
+        let mut hits: Vec<Record> = hits
             .into_iter()
-            .find(|r| r.synced_lyrics.is_some() && fits(r))
-            .ok_or(LyricsError::NotFound)?;
+            .filter(|r| r.synced_lyrics.is_some() && fits(r))
+            .collect();
+        let r = match hits.iter().position(has_words) {
+            Some(i) => hits.swap_remove(i),
+            None => exact_hit
+                .or_else(|| hits.into_iter().next())
+                .ok_or(LyricsError::NotFound)?,
+        };
         into_lyrics(r, track.duration_ms)
     }
 }
@@ -130,6 +220,70 @@ mod tests {
 
     // Original placeholder text, not real song lyrics.
     const LRC: &str = "[00:01.00]alpha beta\n[00:04.00]gamma delta\n";
+
+    // Placeholder words; "gam" + "ma" are fragments of one word.
+    const WORDS: &str = "version: '1.0'\nlines:\n- text: alpha beta\n  start_ms: 1000\n  end_ms: 2500\n  words:\n  - text: 'alpha '\n    start_ms: 1000\n  - text: beta\n    start_ms: 1600\n- text: gamma delta\n  start_ms: 4000\n  end_ms: 6000\n  words:\n  - text: gam\n    start_ms: 4000\n  - text: 'ma '\n    start_ms: 4300\n  - text: delta\n    start_ms: 5000\n";
+
+    #[test]
+    fn lyricsfile_gives_exact_word_times() {
+        let r = Record {
+            id: 5,
+            instrumental: false,
+            synced_lyrics: Some(LRC.into()),
+            duration: Some(30.0),
+            lyricsfile: Some(WORDS.into()),
+        };
+        let l = into_lyrics(r, Some(30_400)).unwrap();
+        assert_eq!(l.format, "lrclib-words");
+        assert!(!l.has_estimated_words());
+        let w: Vec<_> = l.lines.iter().flat_map(|l| &l.words).collect();
+        let got: Vec<_> = w.iter().map(|w| (w.text.as_str(), w.start_ms)).collect();
+        assert_eq!(
+            got,
+            [
+                ("alpha", 1000),
+                ("beta", 1600),
+                ("gamma", 4000),
+                ("delta", 5000)
+            ]
+        );
+        // Line ends when singing stops, not when the next line starts.
+        assert_eq!(l.lines[0].end_ms, 2500);
+    }
+
+    #[tokio::test]
+    async fn prefers_word_synced_upload_over_exact_line_sync() {
+        let server = MockServer::start().await;
+        Mock::given(path("/api/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 7, "syncedLyrics": LRC, "duration": 30.0
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/search"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                {"id": 8, "syncedLyrics": LRC, "duration": 30.0, "lyricsfile": WORDS}
+            ])))
+            .mount(&server)
+            .await;
+        let l = Lrclib::new(server.uri()).lyrics(&track()).await.unwrap();
+        assert_eq!(l.format, "lrclib-words");
+
+        // No word-synced upload: the exact line-synced match still wins.
+        let server = MockServer::start().await;
+        Mock::given(path("/api/get"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "id": 7, "syncedLyrics": LRC, "duration": 30.0
+            })))
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/search"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        let l = Lrclib::new(server.uri()).lyrics(&track()).await.unwrap();
+        assert_eq!(l.format, "lrclib");
+    }
 
     #[tokio::test]
     async fn exact_match_parses_synced_lyrics() {
