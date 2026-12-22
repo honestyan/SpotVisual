@@ -22,7 +22,7 @@ SpotVisual is a native Rust desktop app for Linux. It shows song lyrics as full-
 | Area | State |
 |---|---|
 | Offline demo (3 original songs + 1 instrumental, synthesized audio) | ✅ works, no network or credentials |
-| Styles (adaptive, calm, club, karaoke, magazine match cut, typewriter, neon, film credits, handwritten) and colour themes (vivid, dark, mono, album cover) | ✅ unit-tested and checked in screenshots; album colours checked with a local cover, not yet with a real Spotify one |
+| Styles (adaptive, calm, club, karaoke, magazine match cut, typewriter, neon, film credits, handwritten) and colour themes (vivid, dark, mono, album cover) | ✅ unit-tested and checked in screenshots; album covers and their colours checked with a local cover, not yet with a real Spotify one |
 | Japanese, Korean and Chinese lyrics | ✅ word splitting unit-tested, every new style checked in screenshots |
 | Tap to sync, song offset, on-screen help, sleep timer | ✅ unit-tested and tried with simulated key presses |
 | Keep the screen on while playing | ✅ checked on GNOME (inhibitor taken and released); other desktops untested |
@@ -88,7 +88,8 @@ install -m 0755 target/release/spotvisual ~/.local/bin/
 Run `spotvisual` with no arguments (or use the SpotVisual entry in the app menu) to open the home screen:
 
 * **Spotify:** paste the Client ID of your own Spotify app (created in the [developer dashboard](https://developer.spotify.com/dashboard) with the redirect URI `http://127.0.0.1:8888/callback`), then press *Log in with Spotify*. You sign in on Spotify's own page in your browser; SpotVisual only receives the authorization code on `127.0.0.1`, and the refresh token goes to the system keyring. *Log out* removes it; *Change app ID* lets you enter a different Client ID.
-* **Play:** *Other players* follows any other media player (see [Other media players](#other-media-players-mpris)). *Spotify (now playing)* follows your Spotify playback (title and ambient or MilkDrop visuals; see [Spotify](#spotify-official-metadata-only)), *Choose playlist…* opens a file chooser for a local playlist (see [Local playlists](#local-playlists)), and *Demo* plays the built-in demo.
+* **Start:** the button at the top, or **Enter**, starts the visuals for what plays on Spotify (title and ambient or MilkDrop visuals; see [Spotify](#spotify-official-metadata-only)). Before you are logged in, it opens the login.
+* **Play:** *Other players* follows any other media player (see [Other media players](#other-media-players-mpris)). *Choose playlist…* opens a file chooser for a local playlist (see [Local playlists](#local-playlists)), and *Demo* plays the built-in demo.
 * **Visuals:** lyrics, lyrics with MilkDrop behind them, or MilkDrop alone (the last two need projectM, see below); one screen, one picture across all screens, or a separate picture per screen; style, effect mix and colours (see [Styles and colours](#styles-and-colours)); fullscreen and reduced motion.
 
 * **Sleep timer:** pauses the song after the chosen time (see [Screen and sleep timer](#screen-and-sleep-timer)).
@@ -130,6 +131,7 @@ spotvisual bench [--iterations 200]          # procedural planning benchmark
 
 | Key | Action |
 |---|---|
+| Enter | on the home screen: start with Spotify |
 | H or ? | show or hide all keys on the screen |
 | Esc | back to the home screen, or leave fullscreen |
 | F11 | toggle fullscreen |
@@ -164,9 +166,9 @@ Pick a **Style** and **Colours** on the home screen, press **V** and **C** durin
 * **Mix:** for the first three styles, click an effect group on the home screen to use it more, and again to turn it off. In `config.toml`: `effects = { match_cut = "more", tunnel = "off" }` under `[visualizer]`.
 * Themes: `vivid` (saturated posters), `dark` (light and neon text on dark), `mono` (black, white, grey), `album` (made from the song's cover).
 
-Each song opens with a title card when there is time before the first line, and closes with its title. A song without synced lyrics gets a show made of its title and artists.
+Each song opens with a card with its cover, title and artists when there is time before the first line, and closes with one. The cover also shows during long parts without singing. A song without synced lyrics gets a show made of its title and artists.
 
-**Album cover colours** come from Spotify's cover address (its smallest image), a cover file that a media player reports, or `cover`, `folder` or `front` (`.jpg`, `.png`) beside a local song. The cover is loaded only while this theme is on. It is never shown or saved, and only `i.scdn.co` is contacted. Spotify's [design guidelines](https://developer.spotify.com/documentation/design) allow taking a background colour from artwork.
+**Album covers** come from Spotify's cover address, a cover file that a media player reports, or `cover`, `folder` or `front` (`.jpg`, `.png`) beside a local song. They are shown whole, without anything over them, and kept in memory only. No server other than `i.scdn.co` (Spotify's images) is contacted for them. Spotify's [design guidelines](https://developer.spotify.com/documentation/design) allow taking a background colour from artwork, but ask apps that show artwork to add the Spotify logo and a link back. SpotVisual does not do that yet, so settle it before you offer a build that connects to Spotify to others.
 
 The background leans slightly toward the accent colour on each beat: audio onsets for local files, sung words for Spotify (SpotVisual has no Spotify audio). It is off in reduced motion and in karaoke and match cut.
 

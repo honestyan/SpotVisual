@@ -1,9 +1,9 @@
 //! Playback watcher: polls a provider (never per frame), forwards observations
 //! to the renderer and keeps the scheduler's queue window current.
 
+use crate::cover::Cover;
 use crate::provider::{PlaybackError, PlaybackProvider};
 use crate::scheduler::{SchedulerEvent, SchedulerHandle};
-use spotvisual_core::timeline::Palette;
 use spotvisual_core::{PlaybackSnapshot, PlaybackStatus, QueueSnapshot, TrackKey};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,8 +14,8 @@ pub enum EngineEvent {
     Playback(PlaybackSnapshot),
     Queue(QueueSnapshot),
     Prepared(SchedulerEvent),
-    /// Palettes in the colours of a track's album cover.
-    Cover(TrackKey, Vec<Palette>),
+    /// A track's album cover, or `None` when it could not be read.
+    Cover(TrackKey, Option<Cover>),
     /// Human-readable provider status (errors, rate limits); no secrets.
     Status(String),
     /// Short message flashed on screen (e.g. a failed play/pause request).

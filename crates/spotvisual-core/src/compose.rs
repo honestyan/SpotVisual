@@ -145,6 +145,16 @@ pub struct ComposeOptions {
     /// Per-display variation (0 = as planned).
     pub palette_shift: u8,
     pub audio: AudioLevels,
+    pub cover: Option<CoverArt>,
+}
+
+/// The album cover, shown on cards without lyrics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CoverArt {
+    /// Width / height.
+    pub aspect: f32,
+    /// 0 while it loads: its place is kept free.
+    pub alpha: f32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -205,6 +215,9 @@ pub struct Frame<'a> {
     pub background: Rgba,
     pub rects: Vec<RectItem>,
     pub texts: Vec<TextItem<'a>>,
+    /// Where the album cover goes, whole and in its own colours: only the
+    /// alpha of `color` counts. Over the rects, under the texts.
+    pub cover: Option<RectItem>,
     pub scene: Option<usize>,
     pub effect: Option<Effect>,
     pub line: Option<usize>,
@@ -221,7 +234,8 @@ impl Frame<'_> {
                 m.a *= alpha;
             }
         }
-        self.rects.iter_mut().for_each(|r| r.color.a *= alpha);
+        let rects = self.rects.iter_mut().chain(&mut self.cover);
+        rects.for_each(|r| r.color.a *= alpha);
     }
 }
 
@@ -297,6 +311,29 @@ struct Ctx<'a> {
 }
 
 impl<'a> Ctx<'a> {
+    /// Put the album cover, if there is one, in a square of `side` around
+    /// `y` (both in screen heights). It is never cropped, moved or covered.
+    fn cover(&mut self, y: f32, side: f32, a: f32) -> bool {
+        let Some(art) = self.opts.cover else {
+            return false;
+        };
+        let side = (self.vp.height * side).min(self.vp.width * 0.7);
+        let aspect = art.aspect.clamp(0.2, 5.0);
+        self.out.cover = Some(RectItem {
+            x: 0.0,
+            y: self.vp.height * y,
+            w: side * aspect.min(1.0),
+            h: side / aspect.max(1.0),
+            color: Rgba {
+                r: 1.0,
+                g: 1.0,
+                b: 1.0,
+                a: art.alpha * a,
+            },
+        });
+        true
+    }
+
     fn fg(&self, a: f32) -> Rgba {
         Rgba::from_rgb(self.pal.foreground, a * self.linger)
     }
@@ -965,15 +1002,22 @@ fn title_card<'a>(c: &mut Ctx<'a>) {
     } else {
         1.0
     };
+    // With a cover the text moves to the lower part of the screen.
+    let covered = c.cover(0.2, 0.46, smoothstep(t / 600.0) * leave);
+    let (centre, max_h, max_size) = if covered {
+        (-0.17, 0.2, 0.12)
+    } else {
+        (0.07, 0.46, 0.24)
+    };
     let (rows, size) = balanced_rows(
         title,
         Face::Display,
         vp.width * 0.84,
-        vp.height * 0.46,
-        vp.height * 0.24,
+        vp.height * max_h,
+        vp.height * max_size,
     );
     let lead = size * LINE_HEIGHT_EM;
-    let top = vp.height * 0.07 + (rows.len() as f32 - 1.0) * lead / 2.0;
+    let top = vp.height * centre + (rows.len() as f32 - 1.0) * lead / 2.0;
     let out_y = if still {
         0.0
     } else {
@@ -1013,18 +1057,23 @@ fn outro<'a>(c: &mut Ctx<'a>) {
     let title: &'a str = &c.tl.title;
     let artists: &'a str = &c.tl.artists;
     let a = smoothstep(c.pos.saturating_sub(c.scene.start_ms) as f32 / 900.0);
+    let mid = if c.cover(0.2, 0.42, a) {
+        -vp.height * 0.23
+    } else {
+        0.0
+    };
     let size = fit_size(title, vp.width * 0.6, vp.height * 0.09);
-    let item = TextItem::single(title, c.fg(a), 0.0, size * 0.5, size);
+    let item = TextItem::single(title, c.fg(a), 0.0, mid + size * 0.5, size);
     c.text(item);
     if !artists.is_empty() {
         let small = fit_size(artists, vp.width * 0.5, size * 0.45);
-        let item = TextItem::single(artists, c.fg(0.7 * a), 0.0, -size * 0.95, small);
+        let item = TextItem::single(artists, c.fg(0.7 * a), 0.0, mid - size * 0.95, small);
         c.text(item);
     }
     let col = c.accent(0.9 * a);
     c.rect(RectItem {
         x: 0.0,
-        y: -size * 0.3,
+        y: mid - size * 0.3,
         w: vp.width * 0.3 * (1.0 - clamp01(c.scene_p)),
         h: (vp.height * 0.004).max(2.0),
         color: col,
@@ -1455,6 +1504,13 @@ fn handwritten(c: &mut Ctx) {
 
 fn ambient<'a>(c: &mut Ctx<'a>) {
     tunnel_rings(c, 0.35, 6_000.0);
+    let since = c.pos.saturating_sub(c.scene.start_ms) as f32;
+    let left = c.scene.end_ms.saturating_sub(c.pos) as f32;
+    c.cover(
+        0.04,
+        0.46,
+        smoothstep(since / 600.0) * smoothstep(left / 450.0),
+    );
     let vp = c.vp;
     let title: &'a str = &c.tl.title;
     let size = fit_size(title, vp.width * 0.4, vp.height * 0.05);
@@ -1576,6 +1632,7 @@ pub fn idle_frame<'a>(title: Option<&'a str>, subtitle: &'a str, vp: Viewport) -
         background: bg,
         rects: Vec::new(),
         texts,
+        cover: None,
         scene: None,
         effect: None,
         line: None,
@@ -1723,6 +1780,11 @@ fn dissolve<'a>(
     let mut rects = old.rects;
     rects.append(&mut new.rects);
     rects.truncate(MAX_RECTS);
+    // One cover at a time: the old one leaves before the new one comes.
+    let cover = match (old.cover, new.cover) {
+        (Some(a), Some(b)) => Some(if a.color.a > b.color.a { a } else { b }),
+        (a, b) => a.or(b),
+    };
     let (scene, effect, line, word) = if playing_new {
         (new.scene, new.effect, new.line, new.word)
     } else {
@@ -1732,6 +1794,7 @@ fn dissolve<'a>(
         background,
         rects,
         texts,
+        cover,
         scene,
         effect,
         line,
@@ -1850,7 +1913,7 @@ fn canvas_scene<'a>(
         t.x += cx;
         t.y += cy;
     }
-    for r in &mut frame.rects {
+    for r in frame.rects.iter_mut().chain(&mut frame.cover) {
         r.x += cx;
         r.y += cy;
     }
@@ -1972,6 +2035,7 @@ fn compose_inner<'a>(
             background,
             rects: Vec::new(),
             texts: Vec::new(),
+            cover: None,
             scene: Some(si),
             effect: Some(scene.effect),
             line: scene.line.map(|l| l as usize),
@@ -2548,5 +2612,36 @@ mod tests {
                 .iter()
                 .any(|t| t.spans[0].text == tl.lines[0].text && t.spans[0].color.a < 0.3)
         );
+    }
+
+    #[test]
+    fn cover_is_whole_and_clear_of_the_text() {
+        let tl = timeline();
+        let base = ComposeOptions::default();
+        assert!((0..24_000).all(|p| compose(&tl, p, VPS[0], base).cover.is_none()));
+        for (aspect, vp) in [(1.0, VPS[0]), (1.5, VPS[1]), (0.7, VPS[2])] {
+            let opts = ComposeOptions {
+                cover: Some(CoverArt { aspect, alpha: 1.0 }),
+                ..base
+            };
+            let mut shown = std::collections::HashSet::new();
+            for pos in (0..24_000).step_by(50) {
+                let f = compose(&tl, pos, vp, opts);
+                let Some(r) = f.cover.filter(|r| r.color.a > 0.05) else {
+                    continue;
+                };
+                assert!((r.w / r.h - aspect).abs() < 0.01);
+                assert!(r.y + r.h / 2.0 < vp.height / 2.0 && r.w < vp.width);
+                let effect = f.effect.unwrap();
+                shown.insert(format!("{effect:?}"));
+                if matches!(effect, Effect::Title | Effect::Ambient | Effect::Outro) {
+                    for t in f.texts.iter().filter(|t| t.spans[0].color.a > 0.05) {
+                        let half = (r.h + t.size_px) / 2.0;
+                        assert!((t.y - r.y).abs() > half, "{effect:?} at {pos}: {t:?} {r:?}");
+                    }
+                }
+            }
+            assert!(shown.contains("Ambient"), "{shown:?}");
+        }
     }
 }

@@ -564,10 +564,10 @@ fn to_track(item: &Item) -> Option<Track> {
         artists,
         album,
         duration_ms: item.duration_ms.filter(|d| *d > 0),
-        // The smallest one: only its colours are used.
+        // The largest one (640 px).
         art: item.album.as_ref().and_then(|a| {
-            let smallest = a.images.iter().min_by_key(|i| i.width.unwrap_or(u32::MAX));
-            smallest.map(|i| i.url.clone())
+            let largest = a.images.iter().max_by_key(|i| i.width);
+            largest.map(|i| i.url.clone())
         }),
     })
 }
@@ -998,7 +998,7 @@ mod tests {
         c.control(&PlayerCommand::Pause).await.unwrap();
         c.control(&PlayerCommand::SeekBy(-5_000)).await.unwrap();
         let art = c.current().await.unwrap().track.unwrap().art;
-        assert_eq!(art.as_deref(), Some("https://i.scdn.co/image/small"));
+        assert_eq!(art.as_deref(), Some("https://i.scdn.co/image/big"));
         c.control(&PlayerCommand::Next).await.unwrap();
         assert!(matches!(
             c.control(&PlayerCommand::Previous).await,

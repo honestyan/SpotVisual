@@ -1,5 +1,4 @@
-//! Album cover colours. The cover is read into memory, reduced to a few
-//! palettes and dropped: it is never shown or stored.
+//! Album covers and their colours. Covers are kept in memory only.
 
 use spotvisual_core::Track;
 use spotvisual_core::timeline::Palette;
@@ -11,8 +10,26 @@ use std::time::Duration;
 const SPOTIFY_IMAGES: &str = "https://i.scdn.co/";
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_SIDE: u32 = 6_000;
+/// Large enough for the screen; bigger covers are scaled down.
+const SHOWN_SIDE: u32 = 800;
 /// Enough pixels for the main colours.
 const SAMPLE_SIDE: u32 = 64;
+
+/// A decoded album cover.
+#[derive(Clone)]
+pub struct Cover {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    /// Palettes in its colours.
+    pub palettes: Option<Vec<Palette>>,
+}
+
+impl std::fmt::Debug for Cover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Cover({}x{})", self.width, self.height)
+    }
+}
 
 /// Cover image next to an audio file, if there is one.
 pub fn beside(audio: &Path) -> Option<PathBuf> {
@@ -41,7 +58,7 @@ fn read_file(path: &Path) -> Option<Vec<u8>> {
         .flatten()
 }
 
-fn colours(bytes: &[u8]) -> Option<Vec<Palette>> {
+fn decode(bytes: &[u8]) -> Option<Cover> {
     let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -49,9 +66,18 @@ fn colours(bytes: &[u8]) -> Option<Vec<Palette>> {
     limits.max_image_width = Some(MAX_SIDE);
     limits.max_image_height = Some(MAX_SIDE);
     reader.limits(limits);
-    let small = reader.decode().ok()?.thumbnail(SAMPLE_SIDE, SAMPLE_SIDE);
+    let mut full = reader.decode().ok()?;
+    let small = full.thumbnail(SAMPLE_SIDE, SAMPLE_SIDE);
     let pixels: Vec<[u8; 3]> = small.to_rgb8().pixels().map(|p| p.0).collect();
-    spotvisual_core::cover::palettes(&pixels)
+    if full.width().max(full.height()) > SHOWN_SIDE {
+        full = full.thumbnail(SHOWN_SIDE, SHOWN_SIDE);
+    }
+    Some(Cover {
+        width: full.width(),
+        height: full.height(),
+        rgba: full.into_rgba8().into_raw(),
+        palettes: spotvisual_core::cover::palettes(&pixels),
+    })
 }
 
 pub struct Covers {
@@ -93,8 +119,8 @@ impl Covers {
         Some(out)
     }
 
-    /// Palettes in the colours of the track's cover, or `None` without one.
-    pub async fn palettes(&self, track: &Track) -> Option<Vec<Palette>> {
+    /// The track's cover, or `None` without a readable one.
+    pub async fn load(&self, track: &Track) -> Option<Cover> {
         let art = track.art.as_deref()?;
         let bytes = if art.starts_with(&self.images) {
             self.download(art).await?
@@ -104,7 +130,7 @@ impl Covers {
                 .await
                 .ok()??
         };
-        tokio::task::spawn_blocking(move || colours(&bytes))
+        tokio::task::spawn_blocking(move || decode(&bytes))
             .await
             .ok()?
     }
@@ -149,8 +175,11 @@ mod tests {
         assert_eq!(beside(&dir.path().join("song.flac")), Some(file.clone()));
         let covers = Covers::default();
         let url = format!("file://{}", file.display());
-        let from_file = covers.palettes(&track(url)).await.unwrap();
-        assert_eq!(from_file[0].background.0, [16, 48, 192]);
+        let from_file = covers.load(&track(url)).await.unwrap();
+        assert_eq!((from_file.width, from_file.height), (90, 90));
+        assert_eq!(from_file.rgba.len(), 90 * 90 * 4);
+        let from_file = from_file.palettes;
+        assert_eq!(from_file.as_ref().unwrap()[0].background.0, [16, 48, 192]);
 
         let server = MockServer::start().await;
         Mock::given(path("/image/a"))
@@ -159,11 +188,12 @@ mod tests {
             .mount(&server)
             .await;
         let url = format!("{}/image/a", server.uri());
-        assert!(covers.palettes(&track(url.clone())).await.is_none());
+        assert!(covers.load(&track(url.clone())).await.is_none());
         let spotify = Covers::new(&format!("{}/", server.uri()));
-        assert_eq!(spotify.palettes(&track(url)).await, Some(from_file));
+        let loaded = spotify.load(&track(url)).await.unwrap();
+        assert_eq!(loaded.palettes, from_file);
         std::fs::write(&file, b"not an image").unwrap();
         let broken = track(file.display().to_string());
-        assert!(covers.palettes(&broken).await.is_none());
+        assert!(covers.load(&broken).await.is_none());
     }
 }

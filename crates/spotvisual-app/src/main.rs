@@ -507,7 +507,7 @@ fn tapped_words() -> Option<Saved<Taps>> {
     ))
 }
 
-/// Answers requests for cover colours until the session ends.
+/// Answers requests for covers until the session ends.
 fn cover_service(rt: &tokio::runtime::Runtime, sink: EngineSink) -> std::sync::mpsc::Sender<Track> {
     let (tx, rx) = std::sync::mpsc::channel::<Track>();
     let handle = rt.handle().clone();
@@ -516,9 +516,8 @@ fn cover_service(rt: &tokio::runtime::Runtime, sink: EngineSink) -> std::sync::m
         for track in rx {
             let (covers, sink) = (covers.clone(), sink.clone());
             handle.spawn(async move {
-                if let Some(p) = covers.palettes(&track).await {
-                    sink(EngineEvent::Cover(track.key, p));
-                }
+                let cover = covers.load(&track).await;
+                sink(EngineEvent::Cover(track.key, cover));
             });
         }
     });
