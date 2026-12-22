@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use thiserror::Error;
 
-pub const PLANNER_VERSION: &str = "procedural-v3";
+pub const PLANNER_VERSION: &str = "procedural-v4";
 
 /// Lines with more words are split into chunks of `CHUNK_WORDS`.
 const SPLIT_ABOVE_WORDS: usize = 8;
@@ -27,7 +27,7 @@ const NO_LYRICS_DURATION_MS: u64 = 180_000;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Preset {
-    /// Pick effects from lyric structure.
+    /// Pick effects from lyric structure, karaoke and match cut included.
     #[default]
     Adaptive,
     /// Low motion, editorial effects only.
@@ -323,6 +323,15 @@ fn candidates(
             c.push((SeamSpan, 4));
         }
     }
+    if preset == Preset::Adaptive {
+        // A match cut swaps the whole layout per word: only at a readable pace.
+        if n >= 2 && dur >= 1_200 && dur / n as u64 >= 250 {
+            c.push((MatchCut, 7));
+        }
+        if n >= 3 {
+            c.push((Karaoke, 5));
+        }
+    }
     if repeated {
         c.push((RepetitionWall, 7));
     }
@@ -487,6 +496,7 @@ impl TimelinePlanner for ProceduralPlanner {
         let mut seen: HashSet<&str> = HashSet::new();
         let mut recent: Vec<Effect> = Vec::new();
         let mut last_bg_change = 0u64;
+        let mut was_print = false;
         for (i, c) in chunks.iter().enumerate() {
             let line = &lines[c.line];
             let words: Vec<&str> = line.words[c.first..c.end]
@@ -509,23 +519,33 @@ impl TimelinePlanner for ProceduralPlanner {
                         && w.chars().all(|ch| !ch.is_lowercase())
                         && w.chars().any(char::is_uppercase)
                 });
-            let effect = pick(
-                &mut rng,
-                &candidates(&words, dur, repeated, emphasis, config.preset),
-                &recent,
-            );
+            let held = c.start_ms.saturating_sub(last_bg_change) >= MIN_BACKGROUND_HOLD_MS;
+            let mut cands = candidates(&words, dur, repeated, emphasis, config.preset);
+            if !match_cut && !held {
+                // Going to paper changes the background.
+                cands.retain(|(e, _)| *e != Effect::MatchCut);
+            }
+            let effect = pick(&mut rng, &cands, &recent);
             recent.push(effect);
             if recent.len() > 2 {
                 recent.remove(0);
             }
             // Karaoke keeps one palette for the whole song: a steady screen to read.
+            // Leaving a printed page always changes it (the page was held long enough).
             if config.preset != Preset::Karaoke
-                && c.start_ms.saturating_sub(last_bg_change) >= MIN_BACKGROUND_HOLD_MS
-                && dur >= MIN_BACKGROUND_HOLD_MS
+                && held
+                && (dur >= MIN_BACKGROUND_HOLD_MS || was_print)
             {
                 palette_idx = (palette_idx + 1 + rng.below(palettes.len() - 1)) % palettes.len();
                 last_bg_change = c.start_ms;
             }
+            was_print = effect == Effect::MatchCut && !match_cut;
+            let palette = if was_print {
+                let print = print_palettes(config.theme);
+                print[rng.below(print.len())]
+            } else {
+                palettes[palette_idx]
+            };
             let intensity = ((0.55 + 0.45 * rng.unit() + if emphasis { 0.15 } else { 0.0 })
                 * preset_scale)
                 .clamp(0.0, 1.0);
@@ -538,7 +558,7 @@ impl TimelinePlanner for ProceduralPlanner {
                     first_word: c.first as u32,
                     end_word: c.end as u32,
                     effect,
-                    palette: palettes[palette_idx],
+                    palette,
                     intensity,
                     transition_ms: (dur / 4).clamp(120, 400) as u32,
                     variant: rng.below(8) as u32,
@@ -784,6 +804,49 @@ mod tests {
         assert!(t.scenes.iter().all(|s| s.palette == t.scenes[0].palette));
         assert!(DARK_PALETTES.contains(&t.scenes[0].palette));
         assert_ne!(cfg.hash(), PlannerConfig::default().hash());
+    }
+
+    #[test]
+    fn adaptive_mixes_in_karaoke_and_match_cut() {
+        for theme in [Theme::Vivid, Theme::Dark, Theme::Mono] {
+            // Alternate slow and rushed lines, so pages meet short scenes too.
+            let src: String = (0..200)
+                .map(|i| {
+                    let ms = i / 2 * 3_500 + i % 2 * 3_000;
+                    let (m, s, c) = (ms / 60_000, ms / 1_000 % 60, ms % 1_000 / 10);
+                    format!("[{m:02}:{s:02}.{c:02}]line {i} has words\n")
+                })
+                .collect();
+            let (lyrics, _) = parse_lrc(&src, Some(360_000)).unwrap();
+            let cfg = PlannerConfig {
+                preset: Preset::Adaptive,
+                theme,
+            };
+            let t = ProceduralPlanner
+                .plan(&track(Some(360_000)), Some(&lyrics), &cfg)
+                .unwrap();
+            let lyric: Vec<_> = t.scenes.iter().filter(|s| s.line.is_some()).collect();
+            let count = |e| lyric.iter().filter(|s| s.effect == e).count();
+            let (karaoke, cuts) = (count(Effect::Karaoke), count(Effect::MatchCut));
+            assert!(karaoke >= 5 && cuts >= 5, "{karaoke} karaoke, {cuts} cuts");
+            assert!(karaoke + cuts < lyric.len() / 2, "a mix, not a takeover");
+            for s in &lyric {
+                let set = if s.effect == Effect::MatchCut {
+                    print_palettes(theme)
+                } else {
+                    theme.palettes()
+                };
+                assert!(set.contains(&s.palette), "{s:?}");
+            }
+            let mut last = None;
+            for w in t.scenes.windows(2) {
+                if w[0].palette.background != w[1].palette.background {
+                    let at = w[1].start_ms;
+                    assert!(last.is_none_or(|l| at - l >= MIN_BACKGROUND_HOLD_MS));
+                    last = Some(at);
+                }
+            }
+        }
     }
 
     #[test]

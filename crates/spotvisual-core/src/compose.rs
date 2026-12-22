@@ -1199,8 +1199,12 @@ fn compose_inner<'a>(
             }
         })
         .unwrap_or(pal.background);
+    // Quick on and off paper: ink and light text are unreadable on the way.
+    let print = |i: usize| tl.scenes[i].effect == Effect::MatchCut;
     let fade_ms = if opts.reduced_motion {
         900.0
+    } else if print(si) || si.checked_sub(1).is_some_and(print) {
+        150.0
     } else {
         (scene.transition_ms as f32).max(250.0)
     };
@@ -1514,11 +1518,25 @@ mod tests {
 
     #[test]
     fn background_transitions_are_smooth() {
-        let tl = timeline();
+        background_is_smooth(&timeline());
+        // On and off paper, between the darkest and lightest backgrounds.
+        let mut tl = timeline();
+        for (i, s) in tl.scenes.iter_mut().enumerate() {
+            let white = i % 2 == 1;
+            s.palette.background = Rgb::hex(if white { 0xFFFFFF } else { 0 });
+            if white && s.line.is_some() {
+                s.effect = Effect::MatchCut;
+            }
+        }
+        assert!(tl.scenes.iter().any(|s| s.effect == Effect::MatchCut));
+        background_is_smooth(&tl);
+    }
+
+    fn background_is_smooth(tl: &Timeline) {
         let mut prev: Option<Rgba> = None;
         // Sample at 60 fps: the background never jumps more than a fraction per frame.
         for pos in (0..24_000).step_by(16) {
-            let f = compose(&tl, pos, VPS[0], ComposeOptions::default());
+            let f = compose(tl, pos, VPS[0], ComposeOptions::default());
             if let Some(p) = prev {
                 let d = (p.r - f.background.r)
                     .abs()
