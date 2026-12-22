@@ -494,6 +494,13 @@ struct Artist {
 #[derive(Deserialize)]
 struct Album {
     name: Option<String>,
+    #[serde(default)]
+    images: Vec<Image>,
+}
+#[derive(Deserialize)]
+struct Image {
+    url: String,
+    width: Option<u32>,
 }
 #[derive(Deserialize)]
 struct Show {
@@ -557,7 +564,11 @@ fn to_track(item: &Item) -> Option<Track> {
         artists,
         album,
         duration_ms: item.duration_ms.filter(|d| *d > 0),
-        art: None,
+        // The smallest one: only its colours are used.
+        art: item.album.as_ref().and_then(|a| {
+            let smallest = a.images.iter().min_by_key(|i| i.width.unwrap_or(u32::MAX));
+            smallest.map(|i| i.url.clone())
+        }),
     })
 }
 
@@ -578,22 +589,28 @@ impl SpotifyClient {
         }
     }
 
-    /// Play/pause, next or previous on the active device (needs Premium and
+    /// Play/pause, seek, next or previous on the active device (needs Premium and
     /// the user-modify-playback-state scope). Other commands are ignored.
     pub async fn control(&self, cmd: &PlayerCommand) -> Result<(), PlaybackError> {
         let (method, path) = match cmd {
-            PlayerCommand::Next => (Method::POST, "/v1/me/player/next"),
-            PlayerCommand::Previous => (Method::POST, "/v1/me/player/previous"),
-            PlayerCommand::TogglePause => {
-                if self.current().await?.status == PlaybackStatus::Playing {
-                    (Method::PUT, "/v1/me/player/pause")
-                } else {
-                    (Method::PUT, "/v1/me/player/play")
+            PlayerCommand::Next => (Method::POST, "/v1/me/player/next".to_string()),
+            PlayerCommand::Previous => (Method::POST, "/v1/me/player/previous".to_string()),
+            PlayerCommand::TogglePause | PlayerCommand::Pause => {
+                let playing = self.current().await?.status == PlaybackStatus::Playing;
+                match (playing, cmd) {
+                    (true, _) => (Method::PUT, "/v1/me/player/pause".to_string()),
+                    (false, PlayerCommand::Pause) => return Ok(()),
+                    (false, _) => (Method::PUT, "/v1/me/player/play".to_string()),
                 }
+            }
+            PlayerCommand::SeekBy(delta) => {
+                let now = self.current().await?;
+                let to = (now.position_ms as i64 + delta).max(0);
+                (Method::PUT, format!("/v1/me/player/seek?position_ms={to}"))
             }
             _ => return Ok(()),
         };
-        self.request(method, path).await.map(|_| ())
+        self.request(method, &path).await.map(|_| ())
     }
 
     async fn get(&self, path: &str) -> Result<(Option<Vec<u8>>, Instant, Duration), PlaybackError> {
@@ -716,7 +733,7 @@ impl PlaybackProvider for SpotifyClient {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wiremock::matchers::{body_string_contains, header, method, path};
+    use wiremock::matchers::{body_string_contains, header, method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     fn cfg(server: &MockServer) -> SpotifyConfig {
@@ -942,15 +959,26 @@ mod tests {
             .and(path("/v1/me/player"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "is_playing": true,
-                "item": {"type": "track", "id": "abc", "name": "Song", "duration_ms": 1000}
+                "progress_ms": 9000,
+                "item": {"type": "track", "id": "abc", "name": "Song", "duration_ms": 1000,
+                    "album": {"name": "A", "images": [
+                        {"url": "https://i.scdn.co/image/big", "width": 640},
+                        {"url": "https://i.scdn.co/image/small", "width": 64}]}}
             })))
+            .mount(&server)
+            .await;
+        Mock::given(method("PUT"))
+            .and(path("/v1/me/player/seek"))
+            .and(query_param("position_ms", "4000"))
+            .respond_with(ResponseTemplate::new(204))
+            .expect(1)
             .mount(&server)
             .await;
         Mock::given(method("PUT"))
             .and(path("/v1/me/player/pause"))
             .and(header("content-length", "0"))
             .respond_with(ResponseTemplate::new(204))
-            .expect(1)
+            .expect(2)
             .mount(&server)
             .await;
         Mock::given(method("POST"))
@@ -967,6 +995,10 @@ mod tests {
             .await;
         let c = client(&server, logged_in());
         c.control(&PlayerCommand::TogglePause).await.unwrap();
+        c.control(&PlayerCommand::Pause).await.unwrap();
+        c.control(&PlayerCommand::SeekBy(-5_000)).await.unwrap();
+        let art = c.current().await.unwrap().track.unwrap().art;
+        assert_eq!(art.as_deref(), Some("https://i.scdn.co/image/small"));
         c.control(&PlayerCommand::Next).await.unwrap();
         assert!(matches!(
             c.control(&PlayerCommand::Previous).await,
