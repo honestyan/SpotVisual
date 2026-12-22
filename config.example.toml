@@ -44,6 +44,9 @@ token_store = "keyring"  # or "file" (explicit opt-in: 0600 file in a 0700 direc
 synchronized_visuals_authorized = false   # true enables LRCLIB synced lyrics; see README "Spotify policy" first
 offset_ms = 0            # Spotify only, added to visualizer.offset_ms; raise if lyrics lag the audio
 
+[diagnostics]
+session_log = false      # opt-in local log of lyric timing and drift (see README, Troubleshooting)
+
 [ai]
 enabled = false          # optional AI planner is not implemented; procedural planner is used
 
