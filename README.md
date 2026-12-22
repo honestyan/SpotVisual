@@ -13,7 +13,11 @@ SpotVisual is a native Rust desktop app for Linux. It shows song lyrics as full-
 </tr>
 <tr>
 <td align="center"><img src="docs/media/styles.gif" alt="Four styles side by side: typewriter, neon, film credits, handwritten"><br><sub><b>More styles</b>: typewriter, neon, film credits, handwritten</sub></td>
-<td align="center"><img src="docs/media/home-screen.png" alt="Home screen with the Spotify setup, players, styles and colours"><br><sub>Home screen</sub></td>
+<td align="center"><img src="docs/media/home-screen.png" alt="Home screen with a live preview on two stacked screens, the visualization, the screens and the playback source"><br><sub><b>Home screen</b> with a live preview on your own screen layout</sub></td>
+</tr>
+<tr>
+<td align="center"><img src="docs/media/party.png" alt="Large lyrics in the colour of one singer, with the next song in the corner"><br><sub><b>Party mode</b>, with a colour for each singer of a duet</sub></td>
+<td align="center"><img src="docs/media/clock.png" alt="Album cover, a large clock, the song title and the artist"><br><sub><b>Clock</b> while the music is paused</sub></td>
 </tr>
 </table>
 
@@ -30,7 +34,10 @@ SpotVisual is a native Rust desktop app for Linux. It shows song lyrics as full-
 | Japanese, Korean and Chinese lyrics | ✅ word splitting unit-tested, every new style checked in screenshots |
 | Tap to sync, song offset, on-screen help, sleep timer | ✅ unit-tested and tried with simulated key presses |
 | Keep the screen on while playing | ✅ checked on GNOME (inhibitor taken and released); other desktops untested |
-| Screens card (arrange, scale and switch monitors) | ✅ unit-tested; dragging and the result checked on two virtual monitors, not yet on real ones |
+| Arranging screens (position, scale, on and off) | ✅ unit-tested; dragging and the result checked on two virtual monitors, not yet on real ones |
+| Duet colours | ✅ unit-tested and checked in screenshots with a duet written for this project; not yet with a real one from LRCLIB |
+| Party mode, clock while paused | ✅ unit-tested and checked in screenshots; the QR code of a song not yet with a real Spotify or YouTube song |
+| Phone remote | ✅ unit-tested; the page, its buttons and its QR code checked on one computer, not yet with a real phone |
 | Kinetic typography: 8 MVP effects + 5 cross-screen effects, title/ambient | ✅ deterministic, unit-tested |
 | Playback clock (pause/seek/drift/stale/offset) | ✅ unit-tested |
 | LRC (standard + enhanced), word-level JSON, estimated word timing | ✅ unit-tested |
@@ -40,7 +47,7 @@ SpotVisual is a native Rust desktop app for Linux. It shows song lyrics as full-
 | Spotify metadata adapter (PKCE, keyring, `/me/player`, queue) | ✅ mock-tested; login, playback state and queue checked against the real API |
 | Multi-window: single, independent, **shared canvas** across monitors | ✅ unit-tested, and checked fullscreen on a real stacked pair (HDMI 2560×1080 above eDP 1920×1200, GNOME Wayland) |
 | projectM (`milkdrop` / `hybrid`, `--features projectm`) | ✅ tested with libprojectM 4.1.8 built from source, a real Mesa EGL context and both monitors. Falls back to lyrics with a notice when unavailable. |
-| Desktop home screen (Spotify login, source picker, display options; Esc returns) | ✅ tested on GNOME (XWayland input injection): client ID entry and validation, demo and hybrid sessions on both monitors, return and re-entry. |
+| Desktop home screen (live preview, Spotify login, source picker, display options; Esc returns) | ✅ every page, the preview and starting and returning from the demo checked on two virtual monitors. The design is new in 0.4.0: a real login from it and the preview with MilkDrop are not tested yet. |
 | LRCLIB synced lyrics for Spotify (opt-in via `synchronized_visuals_authorized`) | ✅ unit-tested against a mocked API; live lookup checked, including word-level timing. Not yet watched end to end with a real Spotify session. |
 | Lyrics folder, choosing another LRCLIB match (L), per-device offsets, session log | ✅ unit-tested; not yet tried in a real Spotify session |
 | Other media players (MPRIS) | ✅ tested over a private D-Bus and end to end with a simulated player that refreshes its position once per second; a real music player and Chrome were detected and followed, but their lyrics timing has not been judged by ear |
@@ -91,16 +98,17 @@ install -m 0755 target/release/spotvisual ~/.local/bin/
 
 Run `spotvisual` with no arguments (or use the SpotVisual entry in the app menu) to open the home screen:
 
-* **Spotify:** paste the Client ID of your own Spotify app (created in the [developer dashboard](https://developer.spotify.com/dashboard) with the redirect URI `http://127.0.0.1:8888/callback`), then press *Log in with Spotify*. You sign in on Spotify's own page in your browser; SpotVisual only receives the authorization code on `127.0.0.1`, and the refresh token goes to the system keyring. *Log out* removes it; *Change app ID* lets you enter a different Client ID.
-* **Start:** the button at the top, or **Enter**, starts the visuals for what plays on Spotify (title and ambient or MilkDrop visuals; see [Spotify](#spotify-official-metadata-only)). Before you are logged in, it opens the login.
-* **Play:** *Other players* follows any other media player (see [Other media players](#other-media-players-mpris)). *Choose playlist…* opens a file chooser for a local playlist (see [Local playlists](#local-playlists)), and *Demo* plays the built-in demo.
-* **Visuals:** style and colours (see [Styles and colours](#styles-and-colours)). With projectM installed you can also choose lyrics with MilkDrop behind them, or MilkDrop alone.
+* **Overview:** a live preview of your style, colours and screens, drawn by the same renderer as the visuals; what to show (lyrics, or with projectM installed lyrics over MilkDrop or MilkDrop alone); which screens to use; and what to follow. *Preview* plays the built-in demo with your settings.
+* **Visual styles:** style, colours and effect mix (see [Styles and colours](#styles-and-colours)).
+* **Displays:** one screen, one picture across all of them, or a separate picture on each, and a map to arrange them (see [Arranging screens](#arranging-screens)).
+* **Playback sources:** the Spotify login, [other players](#other-media-players-mpris) and a [local playlist](#local-playlists).
+* **Settings:** fullscreen, [party mode](#party-mode), reduced motion, the [phone remote](#phone-remote), the [sleep timer](#screen-and-sleep-timer), lyrics timing for Spotify and *Check for updates*. With that one on, SpotVisual asks GitHub for the latest version number when the home screen opens, and shows a button to its page if it is newer. It never downloads or installs anything. You can also set `check = false` under `[updates]`.
 
-* **Sleep timer:** pauses the song later; each click picks the next length (see [Screen and sleep timer](#screen-and-sleep-timer)).
-* **Screens:** appears with two or more monitors. Show one screen, one picture across all of them, or a separate picture on each, and arrange them on a map (see [Arranging screens](#arranging-screens)).
-* **Advanced settings:** effect mix, lyrics timing for Spotify, fullscreen, reduced motion and *Check for updates*. With that one on, SpotVisual asks GitHub for the latest version number when the home screen opens, and shows a button to its page if it is newer. It never downloads or installs anything. You can also set `check = false` under `[updates]`.
+The button at the top right, or **Enter**, starts the visuals with the source you chose: Spotify, another player, a local playlist or the demo. When something is missing, such as the Spotify login, it takes you there first.
 
-Esc returns from the visualizer to the home screen. The Client ID, playlist and display choices are saved in `~/.config/spotvisual/app-state.toml`. A Client ID set by `SPOTIFY_CLIENT_ID` or `config.toml` takes precedence.
+**Spotify login:** on *Playback sources*, paste the Client ID of your own Spotify app (created in the [developer dashboard](https://developer.spotify.com/dashboard) with the redirect URI `http://127.0.0.1:8888/callback`), then press *Log in with Spotify*. You sign in on Spotify's own page in your browser; SpotVisual only receives the authorization code on `127.0.0.1`, and the refresh token goes to the system keyring. *Log out* removes it; *Change app ID* lets you enter a different Client ID. What the visuals can show is described under [Spotify](#spotify-official-metadata-only).
+
+Esc returns from the visualizer to the home screen. The Client ID, source, playlist and display choices are saved in `~/.config/spotvisual/app-state.toml`. A Client ID set by `SPOTIFY_CLIENT_ID` or `config.toml` takes precedence.
 
 The [installer](#install) adds the app-menu entry. After a source build, create `~/.local/share/applications/spotvisual.desktop` yourself with `Exec=` pointing at the binary.
 
@@ -135,7 +143,7 @@ spotvisual bench [--iterations 200]          # procedural planning benchmark
 
 | Key | Action |
 |---|---|
-| Enter | on the home screen: start with Spotify |
+| Enter | on the home screen: start with the chosen source |
 | H or ? | show or hide all keys on the screen |
 | Esc | back to the home screen, or leave fullscreen |
 | F11 | toggle fullscreen |
@@ -148,6 +156,8 @@ spotvisual bench [--iterations 200]          # procedural planning benchmark
 | R | toggle reduced motion |
 | V | next style; also saved as the home-screen choice |
 | C | next colours; also saved as the home-screen choice |
+| B | [party mode](#party-mode) on or off |
+| M | [phone remote](#phone-remote): show its QR code |
 | L | Spotify and other players: use the next lyrics match for this track (remembered) |
 | Space / media Play | play/pause (demo, local, other players; Spotify needs Premium) |
 | N / P, media Next / Previous | next / previous (demo, local, other players; Spotify needs Premium) |
@@ -167,7 +177,8 @@ Pick a **Style** and **Colours** on the home screen, press **V** and **C** durin
 * `neon`: a sign whose tubes light up word by word.
 * `credits` ("Film credits"): the whole song on one slow roll, with the sung line in the middle.
 * `handwritten`: written letter by letter on ruled paper.
-* **Mix:** for the first three styles, click an effect group under *Advanced settings* on the home screen to use it more, and again to turn it off. In `config.toml`: `effects = { match_cut = "more", tunnel = "off" }` under `[visualizer]`.
+* **Mix:** for the first three styles, click an effect group under *Visual styles* on the home screen to use it more, and again to turn it off. In `config.toml`: `effects = { match_cut = "more", tunnel = "off" }` under `[visualizer]`.
+* **Duets:** when the lyrics say who sings a line, each further singer gets a text colour of their own; lines sung together keep the usual colours (see [Lyrics formats](#lyrics-formats)).
 * Themes: `vivid` (saturated posters), `dark` (light and neon text on dark), `mono` (black, white, grey), `album` (made from the song's cover).
 
 Each song opens with a card with its cover, title and artists when there is time before the first line, and closes with one. The cover also shows during long parts without singing. A song without synced lyrics gets a show made of its title and artists.
@@ -175,6 +186,24 @@ Each song opens with a card with its cover, title and artists when there is time
 **Album covers** come from Spotify's cover address, a cover file that a media player reports, or `cover`, `folder` or `front` (`.jpg`, `.png`) beside a local song. They are shown whole, without anything over them, and kept in memory only. No server other than `i.scdn.co` (Spotify's images) is contacted for them. Spotify's [design guidelines](https://developer.spotify.com/documentation/design) allow taking a background colour from artwork, but ask apps that show artwork to add the Spotify logo and a link back. SpotVisual does not do that yet, so settle it before you offer a build that connects to Spotify to others.
 
 The background leans slightly toward the accent colour on each beat: audio onsets for local files, sung words for Spotify (SpotVisual has no Spotify audio). It is off in reduced motion and in karaoke and match cut.
+
+## Party mode
+
+For singing together from the sofa. Press **B**, turn it on under *Settings*, or set `party = true` under `[visualizer]`. Lyrics get bigger, the next song stands in the corner, and Spotify and YouTube songs get a QR code that opens the song on a guest's phone. Local songs have no link, so they get no code.
+
+## Clock while paused
+
+After ten seconds of pause the lyrics fade to a clock with the cover, title and artist. It goes away when the music plays again. The screen may still turn off (see [Screen and sleep timer](#screen-and-sleep-timer)).
+
+## Phone remote
+
+A small web page for your phone with play, pause, skip, style, colours, party mode and sleep timer. It is **off** until you turn it on under *Settings* or set `enabled = true` under `[remote]`. Then press **M** during a song and scan the QR code.
+
+* The phone must be on the same network. The page is not reachable from the internet unless you forward the port yourself, and SpotVisual refuses to start it on a public address.
+* The address has a random part that changes each time the app starts. **Anyone who has the address can use the remote**, so show the code only to people you trust with your music.
+* It is plain HTTP: others on the same network who can read its traffic can see the song title and the address. Leave it off on networks you do not trust.
+* If the phone cannot connect, your firewall may block port 8890. SpotVisual does not change firewall settings. When the port is taken, it uses another one; the QR code always has the right one.
+* The buttons do what the keys do, so controlling Spotify needs Premium.
 
 ## Tap to sync
 
@@ -210,6 +239,8 @@ The sleep timer pauses the music after the chosen time, and then the screen may 
 
 **LRC.** Supports `[mm:ss.xx]` with several timestamps per line, metadata tags, `[offset:+ms]` (positive = earlier), Unicode, and blank lines (they mark instrumental gaps). Malformed lines are skipped and counted. Lines with equal timestamps are merged in file order. A line ends where the next one starts, or at the track duration. **Enhanced LRC** word tags (`<mm:ss.xx>word`) give exact word timing.
 
+**Duets.** A label at the start of a line sets its singer: `F:`, `M:` and `D:` (both), `v1:` and `v2:`, or a name that comes back, such as `Ana:`. A label also counts for the lines after it, until the next one, and is not shown. Labels only count when the song marks at least two singers, so an ordinary colon in a line stays.
+
 **Word-level JSON** (`spotvisual-words`, version 1):
 
 ```json
@@ -218,7 +249,7 @@ The sleep timer pauses the music after the chosen time, and then the screen may 
                "words": [ { "text": "Neon", "start_ms": 1000, "end_ms": 1500 } ] } ] }
 ```
 
-When a line has no word timings, SpotVisual spreads the words over the line with a syllable/character heuristic. These words are labeled `estimated` (the overlay shows "word timing estimated"). SpotVisual never claims true word sync for them. Instrumental tracks never get invented lyrics. Unsynchronized (plain text) lyrics are rejected.
+A line may have a `"voice"`: 1 for the first singer, 2 for the second and so on; 0 or none means everyone. When a line has no word timings, SpotVisual spreads the words over the line with a syllable/character heuristic. These words are labeled `estimated` (the overlay shows "word timing estimated"). SpotVisual never claims true word sync for them. Instrumental tracks never get invented lyrics. Unsynchronized (plain text) lyrics are rejected.
 
 ## Architecture
 
@@ -262,13 +293,13 @@ Coordinates are documented in `crates/spotvisual-core/src/topology.rs`: global l
 
 ### Arranging screens
 
-<img src="docs/media/screens.png" width="620" alt="Map of two monitors with buttons for scale and position">
+<img src="docs/media/screens.png" width="620" alt="Displays page: a map of two monitors, a switch for each, and buttons for scale and position">
 
-The home screen shows your monitors on a map. Use it when the detected positions or sizes do not match your desk:
+The *Displays* page of the home screen shows your monitors on a map. Use it when the detected positions or sizes do not match your desk:
 
 * Drag a screen to where it stands. Edges snap together, and a gap stays a gap.
 * *Scale* makes the text on a screen larger or smaller next to the others, for example when one has much smaller pixels.
-* *Move* shifts it by 10 px for fine tuning, and *On* leaves a screen out.
+* *Move* shifts it by 10 px for fine tuning, and the switch next to its name leaves a screen out.
 * *Use detected layout* goes back to what the desktop reports.
 
 The arrangement is saved by monitor name and takes precedence over `[[shared_canvas.displays]]`.
@@ -402,7 +433,7 @@ Diagnostics for screenshots and recordings: `SPOTVISUAL_SCREENSHOT_DIR=<dir>` sa
 
 ## Licenses
 
-Code: MIT ([LICENSE-MIT](LICENSE-MIT)) OR Apache-2.0 ([LICENSE-APACHE](LICENSE-APACHE)), at your option. Fonts: SIL OFL 1.1 (`assets/fonts/OFL*.txt`). Every lyric fixture and the demo audio are original works made for this project.
+Code: MIT ([LICENSE-MIT](LICENSE-MIT)) OR Apache-2.0 ([LICENSE-APACHE](LICENSE-APACHE)), at your option. Fonts: SIL OFL 1.1 (`assets/fonts/OFL*.txt`). Icons: [Lucide](https://lucide.dev), ISC and MIT (`assets/fonts/LICENSE-Lucide.txt`). The Spotify logo comes from Simple Icons (CC0) and is a trademark of Spotify AB; it only marks the Spotify source. The SpotVisual logo and the pictures in `assets/ui` were made for this project. Every lyric fixture and the demo audio are original works made for this project.
 
 ## Contributing
 

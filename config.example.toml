@@ -20,6 +20,11 @@ offset_ms = 0            # positive = lyrics shown EARLIER
 #         typewriter, neon, credits, handwritten
 keep_awake = true        # keep the screen on while music plays
 sleep_timer_min = 0      # pause the music after this many minutes; 0 = never
+party = false            # bigger lyrics, the next song and a QR code of the song (key B)
+
+[remote]                 # phone remote: a web page on your local network (key M shows its address)
+enabled = false          # anyone who has the address can use it; see README, Phone remote
+port = 8890              # a free port is used when this one is taken
 
 [updates]
 check = true             # ask GitHub for a newer version when the home screen opens
