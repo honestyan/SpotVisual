@@ -36,7 +36,8 @@ pub enum Preset {
     Energetic,
     /// Sing-along: one steady line at a time, sung word highlighted.
     Karaoke,
-    /// Match cut: every word cuts to the next in the same spot and size.
+    /// Text match cut: a page of the song's lines, sung word highlighted in
+    /// the centre, a new page on every word.
     MatchCut,
 }
 
