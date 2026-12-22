@@ -135,7 +135,6 @@ jobs:
         run: |
           hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/dmg" SpotVisual-*.dmg
           packaging/smoke.sh "$RUNNER_TEMP/dmg/SpotVisual.app/Contents/MacOS/spotvisual" pictures
-          hdiutil detach "$RUNNER_TEMP/dmg"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
