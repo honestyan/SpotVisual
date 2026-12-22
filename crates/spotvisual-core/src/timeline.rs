@@ -91,7 +91,8 @@ pub enum Effect {
     /// Steady sing-along line: the sung word is highlighted, the next line
     /// is previewed below.
     Karaoke,
-    /// Hard cuts between words in one fixed spot and size.
+    /// Book-page text match cut: sung word highlighted in the centre of a
+    /// page of the song's lines; each word cuts to a new page.
     MatchCut,
     /// Track title card (intro, missing lyrics).
     Title,

@@ -453,37 +453,65 @@ fn karaoke(c: &mut Ctx) {
     }
 }
 
-/// Match cut: each word replaces the last in the same spot, at one size for
-/// the whole chunk (fitted to its longest word), with no easing. A frame and
-/// rule stay fixed so the cut reads as a match. Colours alternate per word;
-/// the background does not (no flashing).
-fn match_cut(c: &mut Ctx) {
+/// Text match cut (book/newspaper style): the screen is a page of the song's
+/// own lines and the sung word sits highlighted in the centre. Every word
+/// hard-cuts to a new page that has the next word in the same spot. Only the
+/// page changes; the background stays put (no flashing).
+fn match_cut<'a>(c: &mut Ctx<'a>) {
+    const ROWS: i32 = 9;
     let vp = c.vp;
     let line = c.scene.line.unwrap_or(0) as usize;
-    let words = &c.tl.lines[line].words[c.scene.first_word as usize..c.scene.end_word as usize];
-    let longest = words
-        .iter()
-        .map(|w| w.text.as_str())
-        .max_by_key(|t| t.graphemes(true).count())
-        .unwrap_or("");
-    let size = fit_size(longest, vp.width * 0.7, vp.height * 0.3);
-    let w = c.active();
-    c.text(TextItem::single(w, c.alternating(1.0), 0.0, 0.0, size));
-    let col = c.fg(0.85);
-    let thick = (size * 0.035).max(2.0);
-    c.outline(vp.width * 0.82, size * 1.5, thick, col);
-    // Word counter: how far through the chunk we are.
-    let n = words.len().max(1) as f32;
-    let k = (c.word - c.scene.first_word as usize + 1) as f32;
-    let full = vp.width * 0.82;
-    let acc = c.accent(1.0);
-    c.rect(RectItem {
-        x: -full / 2.0 + full * k / n / 2.0,
-        y: -size * 0.75 - thick * 3.0,
-        w: full * k / n,
-        h: thick * 2.0,
-        color: acc,
+    let row_h = vp.height / ROWS as f32;
+    let size = row_h * 0.62;
+    let est = |t: &str| t.graphemes(true).count() as f32 * GLYPH_ADVANCE_EM * size;
+    // Centre row: the current line, shifted so the sung word is centred.
+    let text: &'a str = &c.tl.lines[line].text;
+    let (a, b) = word_byte_range(c.tl, line, c.word);
+    let (before, word, after) = (&text[..a], &text[a..b], &text[b..]);
+    let (wb, ww, wa) = (est(before), est(word), est(after));
+    let page = c.fg(0.3);
+    let ink = Rgba::from_rgb(c.pal.background, c.linger);
+    c.text(TextItem {
+        spans: [
+            Span {
+                text: before,
+                color: page,
+            },
+            Span {
+                text: word,
+                color: ink,
+            },
+            Span {
+                text: after,
+                color: page,
+            },
+        ],
+        x: (wb + ww + wa) / 2.0 - wb - ww / 2.0,
+        y: 0.0,
+        size_px: size,
+        scale: 1.0,
+        rotation: 0.0,
+        layer: 2,
     });
+    // Highlighter behind the word (text draws above rects).
+    let marker = c.fg(1.0);
+    c.rect(RectItem {
+        x: 0.0,
+        y: 0.0,
+        w: ww + size * 0.5,
+        h: size * 1.25,
+        color: marker,
+    });
+    // The rest of the page: other lines of the song, a new page per word.
+    let lines = &c.tl.lines;
+    let mut rng = crate::hash::Rng::new(((line as u64) << 16) ^ c.word as u64 ^ c.tl.seed);
+    for r in (-ROWS / 2..=ROWS / 2).filter(|r| *r != 0) {
+        let t: &'a str = &lines[rng.below(lines.len())].text;
+        let left = -vp.width * (0.5 + 0.4 * rng.unit());
+        let mut item = TextItem::single(t, page, left + est(t) / 2.0, -(r as f32) * row_h, size);
+        item.layer = 1;
+        c.text(item);
+    }
 }
 
 fn letter_focus(c: &mut Ctx) {
@@ -995,7 +1023,9 @@ fn compose_inner<'a>(
     // Beat pulse: the background leans toward the accent on audio onsets
     // (local playback) or on each sung word (no audio, e.g. Spotify). Small
     // amplitude, far from a flash, and off in reduced motion.
-    let background = if opts.reduced_motion || scene.line.is_none() {
+    // Karaoke and match cut keep a steady page to read.
+    let steady = matches!(scene.effect, Effect::Karaoke | Effect::MatchCut);
+    let background = if opts.reduced_motion || scene.line.is_none() || steady {
         background
     } else {
         let word_pulse = (-word_t / 160.0).exp();
@@ -1187,20 +1217,35 @@ mod tests {
     }
 
     #[test]
-    fn match_cut_keeps_one_spot_and_size_per_chunk() {
+    fn match_cut_centres_the_sung_word_on_a_new_page_each_word() {
         let tl = with_effect(timeline(), Effect::MatchCut);
-        let s = tl.scenes.iter().find(|s| s.line.is_some()).unwrap();
-        let mut seen = Vec::new();
-        for pos in (s.start_ms..s.end_ms).step_by(40) {
-            let f = compose(&tl, pos, VPS[0], ComposeOptions::default());
-            let t = f.texts[0];
-            seen.push((t.spans[0].text, t.x, t.y, t.size_px, t.scale));
+        let vp = VPS[0];
+        let w0 = tl.lines[0].words[0].start_ms;
+        let w1 = tl.lines[0].words[1].start_ms;
+        let at = |p| compose(&tl, p, vp, ComposeOptions::default());
+        let (a, b) = (at(w0), at(w1));
+        for (f, i) in [(&a, 0), (&b, 1)] {
+            let centre = f
+                .texts
+                .iter()
+                .find(|t| !t.spans[1].text.is_empty())
+                .unwrap();
+            assert_eq!(centre.spans[1].text, tl.lines[0].words[i].text);
+            assert_eq!(centre.y, 0.0);
+            let marker = f.rects[0];
+            assert_eq!((marker.x, marker.y), (0.0, 0.0));
+            assert_eq!(f.texts.len(), 9, "centre row plus 8 page rows");
         }
-        assert!(
-            seen.iter()
-                .all(|v| (v.1, v.2, v.3, v.4) == (seen[0].1, seen[0].2, seen[0].3, 1.0))
-        );
-        assert!(seen.iter().any(|v| v.0 != seen[0].0), "words cut");
+        // Same word, same page; next word, new page.
+        assert_eq!(at(w0 + 10).texts, a.texts);
+        let page = |f: &Frame| -> Vec<(String, u32)> {
+            f.texts
+                .iter()
+                .filter(|t| t.layer == 1)
+                .map(|t| (t.spans[0].text.to_string(), t.x.to_bits()))
+                .collect()
+        };
+        assert_ne!(page(&a), page(&b));
     }
 
     #[test]
