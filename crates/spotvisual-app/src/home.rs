@@ -5,6 +5,7 @@ use crate::config::{Config, Layout, Mode, paths};
 use crate::{Engine, ViewArgs, render_cfg, spotify_cfg, start_local, start_spotify, token_store};
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use spotvisual_core::planner::{Preset, Theme};
 use spotvisual_engine::demo::demo_tracks;
 use spotvisual_engine::local::load_playlist;
 use spotvisual_engine::spotify;
@@ -27,6 +28,8 @@ struct Prefs {
     layout: Option<Layout>,
     fullscreen: Option<bool>,
     reduced_motion: Option<bool>,
+    preset: Option<Preset>,
+    theme: Option<Theme>,
     /// Spotify-only lyric offset; overrides spotify.offset_ms in config.toml.
     spotify_offset_ms: Option<i64>,
 }
@@ -150,6 +153,8 @@ impl Backend for AppBackend {
                 fullscreen: p.fullscreen.unwrap_or(s.cfg.visualizer.fullscreen),
                 reduced_motion: p.reduced_motion.unwrap_or(s.cfg.visualizer.reduced_motion),
                 spotify_offset_ms: p.spotify_offset_ms.unwrap_or(s.cfg.spotify.offset_ms),
+                preset: p.preset.unwrap_or(s.cfg.visualizer.preset),
+                theme: p.theme.unwrap_or(s.cfg.visualizer.theme),
             },
             notice: s.notice.clone(),
         }
@@ -289,18 +294,18 @@ impl Backend for AppBackend {
             reduced_motion: c.reduced_motion,
             ..Default::default()
         };
+        let mut cfg = s.cfg.clone();
+        cfg.visualizer.preset = c.preset;
+        cfg.visualizer.theme = c.theme;
         let started = match request.source {
-            Source::Demo => {
-                start_local(&s.cfg, &view, demo_tracks(Duration::from_secs(36)), "demo")
-            }
+            Source::Demo => start_local(&cfg, &view, demo_tracks(Duration::from_secs(36)), "demo"),
             Source::Playlist => match &s.prefs.playlist {
                 Some(p) => load_playlist(p)
                     .map_err(anyhow::Error::from)
-                    .and_then(|t| start_local(&s.cfg, &view, t, "local")),
+                    .and_then(|t| start_local(&cfg, &view, t, "local")),
                 None => Err(anyhow::anyhow!("Choose a playlist first.")),
             },
             Source::Spotify => {
-                let mut cfg = s.cfg.clone();
                 cfg.spotify.offset_ms = c.spotify_offset_ms;
                 start_spotify(&cfg, &view)
             }
@@ -333,6 +338,8 @@ impl Backend for AppBackend {
             s.prefs.fullscreen = Some(c.fullscreen);
             s.prefs.reduced_motion = Some(c.reduced_motion);
             s.prefs.spotify_offset_ms = Some(c.spotify_offset_ms);
+            s.prefs.preset = Some(c.preset);
+            s.prefs.theme = Some(c.theme);
             s.prefs.clone()
         };
         self.save_prefs(&prefs);
@@ -361,11 +368,15 @@ mod tests {
             fullscreen: Some(true),
             reduced_motion: Some(false),
             spotify_offset_ms: Some(-120),
+            preset: Some(Preset::MatchCut),
+            theme: Some(Theme::Dark),
         };
         let back: Prefs = toml::from_str(&toml::to_string(&p).unwrap()).unwrap();
         assert_eq!(back.mode, Some(Mode::Hybrid));
         assert_eq!(back.layout, Some(Layout::SharedCanvas));
         assert_eq!(back.playlist, p.playlist);
         assert_eq!(back.spotify_offset_ms, Some(-120));
+        assert_eq!(back.preset, Some(Preset::MatchCut));
+        assert_eq!(back.theme, Some(Theme::Dark));
     }
 }

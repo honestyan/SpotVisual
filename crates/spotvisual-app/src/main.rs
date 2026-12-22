@@ -216,6 +216,7 @@ fn scheduler_cfg(cfg: &Config) -> SchedulerConfig {
         missing_ttl: Duration::from_secs(cfg.cache.missing_ttl_secs),
         planner: PlannerConfig {
             preset: cfg.visualizer.preset,
+            theme: cfg.visualizer.theme,
         },
         ..Default::default()
     }
