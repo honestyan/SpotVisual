@@ -7,6 +7,7 @@ pub mod cover;
 pub mod hash;
 pub mod lyrics;
 pub mod model;
+pub mod picture;
 pub mod planner;
 pub mod taps;
 pub mod timeline;

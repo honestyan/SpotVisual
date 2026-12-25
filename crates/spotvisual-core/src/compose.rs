@@ -6,10 +6,18 @@
 
 use crate::timeline::{Effect, Page, Palette, Rgb, Scene, Timeline};
 use crate::topology::{DisplayTopology, Route, RouteKind};
+use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
+
+mod scenes;
+mod shape;
+
+pub use scenes::{ARRIVAL_MS, HANDOFF_MS, arrive, can_hand_off, hand_off};
+pub use shape::{Act, Fill, Print, Shape, Swap, Tile, shared_letters};
 
 pub const MAX_TEXTS: usize = 112;
 pub const MAX_RECTS: usize = 48;
+pub const MAX_SHAPES: usize = 3_000;
 const MAX_TRAILS: usize = 5;
 const WALL_ROWS: usize = 6;
 const WALL_COLS: usize = 6;
@@ -34,16 +42,50 @@ pub enum Face {
     Typewriter,
     Hand,
     Neon,
+    Anton,
+    Unbounded,
+    Bowlby,
+    Abril,
+    Slab,
+    Righteous,
+    Fredoka,
+    Pacifico,
+    Comic,
+    Board,
+    /// Blocky letters of old video games.
+    Pixel,
 }
 
 impl Face {
-    pub const ALL: [Face; 5] = [
+    pub const ALL: [Face; 16] = [
         Face::Display,
         Face::Serif,
         Face::Typewriter,
         Face::Hand,
         Face::Neon,
+        Face::Anton,
+        Face::Unbounded,
+        Face::Bowlby,
+        Face::Abril,
+        Face::Slab,
+        Face::Righteous,
+        Face::Fredoka,
+        Face::Pacifico,
+        Face::Comic,
+        Face::Board,
+        Face::Pixel,
     ];
+
+    /// Size that makes this face as wide as [`Face::Display`], for faces that
+    /// stand in for it. Narrow ones keep their size, they are tall instead.
+    pub fn relative(self) -> f32 {
+        match self {
+            Face::Unbounded => 0.77,
+            Face::Bowlby => 0.81,
+            Face::Slab => 0.88,
+            _ => 1.0,
+        }
+    }
 
     /// Average advance in ems, for fitting. Exact for the typewriter.
     fn advance_em(self) -> f32 {
@@ -53,6 +95,74 @@ impl Face {
             Face::Typewriter => 0.6,
             Face::Hand => 0.42,
             Face::Neon => 0.56,
+            Face::Anton => 0.5,
+            Face::Unbounded => 0.83,
+            Face::Bowlby => 0.79,
+            Face::Abril | Face::Righteous | Face::Fredoka => 0.6,
+            Face::Slab => 0.72,
+            Face::Pacifico => 0.56,
+            Face::Comic => 0.46,
+            Face::Board => 0.44,
+            Face::Pixel => 1.0,
+        }
+    }
+}
+
+/// The lettering of ordinary lyrics. Styles with letters of their own, such as
+/// neon or comic, keep those.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lettering {
+    #[default]
+    Inter,
+    Anton,
+    Unbounded,
+    BowlbyOne,
+    AbrilFatface,
+    AlfaSlab,
+    Righteous,
+    Fredoka,
+    Pacifico,
+}
+
+impl Lettering {
+    pub const ALL: [Lettering; 9] = [
+        Lettering::Inter,
+        Lettering::Anton,
+        Lettering::Unbounded,
+        Lettering::BowlbyOne,
+        Lettering::AbrilFatface,
+        Lettering::AlfaSlab,
+        Lettering::Righteous,
+        Lettering::Fredoka,
+        Lettering::Pacifico,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Lettering::Inter => "Inter Display",
+            Lettering::Anton => "Anton",
+            Lettering::Unbounded => "Unbounded",
+            Lettering::BowlbyOne => "Bowlby One",
+            Lettering::AbrilFatface => "Abril Fatface",
+            Lettering::AlfaSlab => "Alfa Slab One",
+            Lettering::Righteous => "Righteous",
+            Lettering::Fredoka => "Fredoka",
+            Lettering::Pacifico => "Pacifico",
+        }
+    }
+
+    pub fn face(self) -> Face {
+        match self {
+            Lettering::Inter => Face::Display,
+            Lettering::Anton => Face::Anton,
+            Lettering::Unbounded => Face::Unbounded,
+            Lettering::BowlbyOne => Face::Bowlby,
+            Lettering::AbrilFatface => Face::Abril,
+            Lettering::AlfaSlab => Face::Slab,
+            Lettering::Righteous => Face::Righteous,
+            Lettering::Fredoka => Face::Fredoka,
+            Lettering::Pacifico => Face::Pacifico,
         }
     }
 }
@@ -148,6 +258,7 @@ pub struct ComposeOptions {
     pub cover: Option<CoverArt>,
     /// Bigger text, to read from across a room.
     pub party: bool,
+    pub lettering: Lettering,
 }
 
 /// The album cover, shown on cards without lyrics.
@@ -157,6 +268,8 @@ pub struct CoverArt {
     pub aspect: f32,
     /// 0 while it loads: its place is kept free.
     pub alpha: f32,
+    /// Only ever shown whole and as it is (Spotify's rules for its covers).
+    pub untouched: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -215,8 +328,12 @@ pub struct RectItem {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Frame<'a> {
     pub background: Rgba,
+    /// Under everything else, in this order.
+    pub shapes: Vec<Shape<'a>>,
     pub rects: Vec<RectItem>,
     pub texts: Vec<TextItem<'a>>,
+    /// Over everything else.
+    pub front: Vec<Shape<'a>>,
     /// Where the album cover goes, whole and in its own colours: only the
     /// alpha of `color` counts. Over the rects, under the texts.
     pub cover: Option<RectItem>,
@@ -245,6 +362,37 @@ impl Frame<'_> {
         }
         let rects = self.rects.iter_mut().chain(&mut self.cover);
         rects.for_each(|r| r.color.a *= alpha);
+        let shapes = self.shapes.iter_mut().chain(&mut self.front);
+        shapes.for_each(|s| s.fade(alpha));
+    }
+
+    /// Put the user's choice of lettering in the place of the usual one.
+    fn letter(&mut self, lettering: Lettering) {
+        let face = lettering.face();
+        if face == Face::Display {
+            return;
+        }
+        for t in self.texts.iter_mut().filter(|t| t.face == Face::Display) {
+            t.face = face;
+            t.size_px = (t.size_px * face.relative()).max(8.0);
+        }
+        for s in self.shapes.iter_mut().chain(&mut self.front) {
+            let old = match s {
+                Shape::Print(p) => &mut p.face,
+                Shape::Act(a) => &mut a.face,
+                _ => continue,
+            };
+            if *old == Face::Display {
+                *old = face;
+            }
+        }
+        for s in &mut self.shapes {
+            if let Shape::Act(a) = s
+                && a.face == face
+            {
+                a.size *= face.relative();
+            }
+        }
     }
 }
 
@@ -1044,6 +1192,9 @@ fn outro<'a>(c: &mut Ctx<'a>) {
     let title: &'a str = &c.tl.title;
     let artists: &'a str = &c.tl.artists;
     let a = smoothstep(c.pos.saturating_sub(c.scene.start_ms) as f32 / 900.0);
+    if scenes::mosaic(c) {
+        return;
+    }
     let mid = if c.cover(0.2, 0.42, a) {
         -vp.height * 0.23
     } else {
@@ -1656,8 +1807,10 @@ pub fn idle_frame<'a>(title: Option<&'a str>, subtitle: &'a str, vp: Viewport) -
     ));
     Frame {
         background: bg,
+        shapes: Vec::new(),
         rects: Vec::new(),
         texts,
+        front: Vec::new(),
         cover: None,
         scene: None,
         effect: None,
@@ -1674,9 +1827,10 @@ pub fn compose<'a>(
     vp: Viewport,
     opts: ComposeOptions,
 ) -> Frame<'a> {
-    let frame = dissolve(tl, lyric_pos_ms, opts, |pos| {
+    let mut frame = dissolve(tl, lyric_pos_ms, opts, |pos| {
         compose_inner(tl, pos, vp, opts, None, Vec::new())
     });
+    frame.letter(opts.lettering);
     bookends(tl, lyric_pos_ms, frame)
 }
 
@@ -1848,6 +2002,9 @@ fn dissolve<'a>(
     let mut rects = old.rects;
     rects.append(&mut new.rects);
     rects.truncate(MAX_RECTS);
+    let (mut shapes, mut front) = (old.shapes, old.front);
+    shapes.append(&mut new.shapes);
+    front.append(&mut new.front);
     // One cover at a time: the old one leaves before the new one comes.
     let cover = match (old.cover, new.cover) {
         (Some(a), Some(b)) => Some(if a.color.a > b.color.a { a } else { b }),
@@ -1860,8 +2017,10 @@ fn dissolve<'a>(
     };
     Frame {
         background,
+        shapes,
         rects,
         texts,
+        front,
         cover,
         scene,
         effect,
@@ -1908,9 +2067,10 @@ pub fn compose_canvas<'a>(
     topo: &DisplayTopology,
     opts: ComposeOptions,
 ) -> Frame<'a> {
-    let frame = dissolve(tl, lyric_pos_ms, opts, |pos| {
+    let mut frame = dissolve(tl, lyric_pos_ms, opts, |pos| {
         canvas_scene(tl, pos, topo, opts)
     });
+    frame.letter(opts.lettering);
     bookends(tl, lyric_pos_ms, frame)
 }
 
@@ -1950,7 +2110,7 @@ fn canvas_scene<'a>(
     let b = topo.displays()[home].bounds;
     let (cx, cy) = topo.world_center(home);
     let others = match scene {
-        Some(s) if s.effect == Effect::MatchCut => (0..n)
+        Some(s) if s.effect == Effect::MatchCut || s.effect.fills_canvas() => (0..n)
             .filter(|i| *i != home)
             .map(|i| {
                 let ((x, y), d) = (topo.world_center(i), topo.displays()[i].bounds);
@@ -1985,10 +2145,14 @@ fn canvas_scene<'a>(
         r.x += cx;
         r.y += cy;
     }
+    for s in frame.shapes.iter_mut().chain(&mut frame.front) {
+        s.shift(cx, cy);
+    }
     // Other displays show the current line as faint context.
-    // (match cut prints on them itself).
+    // (match cut and scenes that fill the canvas paint them too).
     if let (Some(s), Some(l)) = (scene, frame.line)
         && s.effect != Effect::MatchCut
+        && !s.effect.fills_canvas()
     {
         let text: &'a str = &tl.lines[l].text;
         let pal = shifted(s.palette, opts.palette_shift);
@@ -2101,8 +2265,10 @@ fn compose_inner<'a>(
         others,
         out: Frame {
             background,
+            shapes: Vec::new(),
             rects: Vec::new(),
             texts: Vec::new(),
+            front: Vec::new(),
             cover: None,
             scene: Some(si),
             effect: Some(scene.effect),
@@ -2133,6 +2299,13 @@ fn compose_inner<'a>(
         Effect::Neon => neon(&mut c),
         Effect::Credits => credits(&mut c),
         Effect::Handwritten => handwritten(&mut c),
+        Effect::Picture => scenes::picture(&mut c),
+        Effect::WordTunnel => scenes::word_tunnel(&mut c),
+        Effect::City => scenes::city(&mut c),
+        Effect::Comic => scenes::comic(&mut c),
+        Effect::CutOut => scenes::cut_out(&mut c),
+        Effect::Board => scenes::board(&mut c),
+        Effect::Arcade => scenes::arcade(&mut c),
         Effect::Outro => outro(&mut c),
     }
     c.out.texts.sort_by_key(|t| t.layer);
@@ -2691,7 +2864,11 @@ mod tests {
         assert!((0..24_000).all(|p| compose(&tl, p, VPS[0], base).cover.is_none()));
         for (aspect, vp) in [(1.0, VPS[0]), (1.5, VPS[1]), (0.7, VPS[2])] {
             let opts = ComposeOptions {
-                cover: Some(CoverArt { aspect, alpha: 1.0 }),
+                cover: Some(CoverArt {
+                    aspect,
+                    alpha: 1.0,
+                    untouched: true,
+                }),
                 ..base
             };
             let mut shown = std::collections::HashSet::new();
@@ -2751,6 +2928,7 @@ mod tests {
             let art = CoverArt {
                 aspect: 1.0,
                 alpha: 1.0,
+                untouched: true,
             };
             let f = clock_frame("20:15", "Song", "Band", Some(art), vp);
             let time = f.texts.iter().find(|t| t.spans[0].text == "20:15").unwrap();
@@ -2761,5 +2939,132 @@ mod tests {
                 assert!(t.y - t.size_px > -vp.height / 2.0);
             }
         }
+    }
+
+    /// A song with a long rest at the end.
+    fn song(id: &str, src: &str, end_ms: u64) -> Timeline {
+        let (lyrics, _) = parse_lrc(src, Some(end_ms)).unwrap();
+        let track = Track {
+            key: TrackKey::new("demo", id),
+            title: id.into(),
+            artists: vec!["Band".into()],
+            album: None,
+            duration_ms: Some(end_ms),
+            art: None,
+            link: None,
+        };
+        ProceduralPlanner
+            .plan(&track, Some(&lyrics), &PlannerConfig::default())
+            .unwrap()
+    }
+
+    fn two_songs() -> (Timeline, Timeline) {
+        (
+            song("a", "[00:01.00]hold on to the light,\n[00:04.00]\n", 12_000),
+            song("b", "[00:09.00]Night is ours again\n[00:12.00]\n", 20_000),
+        )
+    }
+
+    #[test]
+    fn full_canvas_scenes_reach_every_display_within_their_limits() {
+        let topo = DisplayTopology::stacked_example();
+        for e in Effect::LYRIC_EFFECTS
+            .into_iter()
+            .filter(|e| e.fills_canvas())
+        {
+            let tl = with_effect(timeline(), e);
+            for pos in (1_000..24_000).step_by(331) {
+                let f = compose_canvas(&tl, pos, &topo, ComposeOptions::default());
+                assert!(f.shapes.len() < MAX_SHAPES, "{e:?}: {}", f.shapes.len());
+                assert!(f.texts.len() < MAX_TEXTS, "{e:?}: nothing was dropped");
+            }
+        }
+    }
+
+    #[test]
+    fn lettering_replaces_only_the_usual_face() {
+        let tl = with_effect(timeline(), Effect::PunchZoom);
+        let with = |tl: &Timeline, lettering| {
+            let opts = ComposeOptions {
+                lettering,
+                ..Default::default()
+            };
+            let t = compose(tl, 1_500, VPS[0], opts).texts[0];
+            (t.face, t.size_px)
+        };
+        let (usual, wide) = (with(&tl, Lettering::Inter), with(&tl, Lettering::Unbounded));
+        assert_eq!((usual.0, wide.0), (Face::Display, Face::Unbounded));
+        assert!(wide.1 < usual.1, "wide letters are smaller");
+        let neon = with_effect(tl, Effect::Neon);
+        assert_eq!(with(&neon, Lettering::Unbounded).0, Face::Neon);
+    }
+
+    #[test]
+    fn words_come_together_as_the_cover_at_the_end() {
+        let (a, _) = two_songs();
+        let art = |untouched| {
+            Some(CoverArt {
+                aspect: 1.0,
+                alpha: 1.0,
+                untouched,
+            })
+        };
+        let at = |ms: u64, cover| {
+            let opts = ComposeOptions {
+                cover,
+                ..Default::default()
+            };
+            compose(&a, ms, VPS[0], opts)
+        };
+        let tiles = |f: &Frame| -> Vec<(f32, f32, bool)> {
+            let tile = |s: &Shape| match s {
+                Shape::Tile(t) if t.colors[0].a > 0.05 => Some((t.x, t.y, t.sampled)),
+                _ => None,
+            };
+            f.shapes.iter().filter_map(tile).collect()
+        };
+        assert_eq!(a.scenes.last().unwrap().effect, Effect::Outro);
+        let (early, late) = (at(5_500, None), at(10_000, None));
+        let spread = |t: &[(f32, f32, bool)]| t.iter().map(|t| t.1.abs()).fold(0.0, f32::max);
+        assert!(spread(&tiles(&early)) > spread(&tiles(&late)));
+        assert!(tiles(&late).len() > 80);
+        // An own cover colours the words, a Spotify cover stays whole.
+        assert!(tiles(&at(10_000, art(false))).iter().all(|t| t.2));
+        let whole = at(10_000, art(true));
+        assert!(tiles(&whole).is_empty() && whole.cover.unwrap().color.a > 0.9);
+        assert!(tiles(&at(5_500, art(true))).iter().all(|t| !t.2));
+    }
+
+    #[test]
+    fn last_word_turns_into_the_first_word_of_the_next_song() {
+        let (a, b) = two_songs();
+        assert!(can_hand_off(&a, &b));
+        assert!(!can_hand_off(&a, &a), "a repeated song just ends");
+        let vp = VPS[0];
+        let area = [-960.0, -600.0, 960.0, 600.0];
+        let opts = ComposeOptions::default();
+        let at = |ms| {
+            let live = compose(&a, ms, vp, opts);
+            hand_off(live, &a, &b, ms, vp, (0.0, 0.0), area, opts)
+        };
+        let swap = |f: &Frame| {
+            f.front.iter().find_map(|s| match s {
+                Shape::Swap(s) => Some((s.from.to_owned(), s.to.to_owned(), s.letters, s.wipe)),
+                _ => None,
+            })
+        };
+        assert_eq!(swap(&at(12_000 - HANDOFF_MS - 10)), None);
+        let first = swap(&at(12_000 - HANDOFF_MS + 400)).unwrap();
+        assert_eq!(first, ("light".into(), "Night".into(), 0.0, 0.0));
+        let last = swap(&at(12_000)).unwrap();
+        assert_eq!((last.2, last.3), (1.0, 1.0));
+        // The next song goes on with the same colours, without a dark gap.
+        let f = arrive(compose(&b, 0, vp, opts), &b, 0, vp, (0.0, 0.0), area, opts);
+        let ground = Rgba::from_rgb(b.scenes[0].palette.background, 1.0);
+        assert_eq!(f.background, ground);
+        assert_eq!(swap(&f).unwrap().1, "Night");
+        let later = compose(&b, 2_000, vp, opts);
+        let same = arrive(later.clone(), &b, 2_000, vp, (0.0, 0.0), area, opts);
+        assert_eq!(same, later);
     }
 }

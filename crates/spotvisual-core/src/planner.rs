@@ -6,6 +6,7 @@ use crate::lyrics::{
     MAX_LINES, MAX_WORDS_PER_LINE, TimedLine, TimedLyrics, estimate_words, join_words,
 };
 use crate::model::Track;
+use crate::picture::Picture;
 use crate::timeline::{
     Effect, MAX_DURATION_MS, MAX_SCENES, Palette, Rgb, SCHEMA_VERSION, Scene, Timeline,
     TimelineError,
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use thiserror::Error;
 
-pub const PLANNER_VERSION: &str = "procedural-v7";
+pub const PLANNER_VERSION: &str = "procedural-v8";
 
 /// Lines with more words are split into chunks of `CHUNK_WORDS`.
 const SPLIT_ABOVE_WORDS: usize = 8;
@@ -54,10 +55,22 @@ pub enum Preset {
     Credits,
     /// Written by hand.
     Handwritten,
+    /// A flight through a tunnel of lyrics.
+    WordTunnel,
+    /// A street between houses made of lyrics.
+    City,
+    /// A comic page.
+    Comic,
+    /// Letters cut out of magazines.
+    CutOut,
+    /// A split-flap departure board.
+    Board,
+    /// A platform game.
+    Arcade,
 }
 
 impl Preset {
-    pub const ALL: [Preset; 9] = [
+    pub const ALL: [Preset; 15] = [
         Preset::Adaptive,
         Preset::Calm,
         Preset::Energetic,
@@ -67,6 +80,12 @@ impl Preset {
         Preset::Neon,
         Preset::Credits,
         Preset::Handwritten,
+        Preset::WordTunnel,
+        Preset::City,
+        Preset::Comic,
+        Preset::CutOut,
+        Preset::Board,
+        Preset::Arcade,
     ];
 
     pub fn label(self) -> &'static str {
@@ -80,6 +99,12 @@ impl Preset {
             Preset::Neon => "Neon",
             Preset::Credits => "Film credits",
             Preset::Handwritten => "Handwritten",
+            Preset::WordTunnel => "3D tunnel",
+            Preset::City => "3D city",
+            Preset::Comic => "Comic",
+            Preset::CutOut => "Cut-out letters",
+            Preset::Board => "Departure board",
+            Preset::Arcade => "Arcade",
         }
     }
 
@@ -92,6 +117,12 @@ impl Preset {
             Preset::Neon => Effect::Neon,
             Preset::Credits => Effect::Credits,
             Preset::Handwritten => Effect::Handwritten,
+            Preset::WordTunnel => Effect::WordTunnel,
+            Preset::City => Effect::City,
+            Preset::Comic => Effect::Comic,
+            Preset::CutOut => Effect::CutOut,
+            Preset::Board => Effect::Board,
+            Preset::Arcade => Effect::Arcade,
             Preset::Adaptive | Preset::Calm | Preset::Energetic => return None,
         })
     }
@@ -175,6 +206,8 @@ fn own_palettes(effect: Effect, theme: Theme) -> Option<&'static [Palette]> {
     let dark = theme == Theme::Dark;
     Some(match effect {
         Effect::MatchCut => print_palettes(theme),
+        Effect::Picture if mono => const { &[p(0xF5F5F5, 0x101010, 0x9A9A9A)] },
+        Effect::Picture => &crate::picture::PALETTES,
         Effect::Typewriter if mono => const { &[p(0x111111, 0xF4F4F4, 0x565656)] },
         Effect::Typewriter if dark => const { &[p(0xE9E4D6, 0x1A1814, 0xFF7A5C)] },
         Effect::Typewriter => const { &[p(0x1A1A1A, 0xF3EFE4, 0xB3261E)] },
@@ -193,6 +226,42 @@ fn own_palettes(effect: Effect, theme: Theme) -> Option<&'static [Palette]> {
         Effect::Handwritten if mono => const { &[p(0x151515, 0xFAFAFA, 0x6A6A6A)] },
         Effect::Handwritten if dark => const { &[p(0xF2F5EE, 0x1F3B33, 0xFFE27A)] },
         Effect::Handwritten => const { &[p(0x1E3A8A, 0xFBFAF3, 0xD9364F)] },
+        Effect::City if mono => const { &[p(0xFFFFFF, 0x0A0A0A, 0xBFBFBF)] },
+        Effect::City if dark => const { &[p(0xF2FBFF, 0x050A18, 0x19D3FF)] },
+        Effect::City => {
+            const {
+                &[
+                    p(0xFFFFFF, 0x0B0720, 0xF2FF45), // yellow over violet dusk
+                    p(0xFFFFFF, 0x12061C, 0xFF7AC6), // pink dusk
+                ]
+            }
+        }
+        // The word, the page behind the burst, the burst.
+        Effect::Comic if mono => const { &[p(0x111111, 0xD8D8D8, 0x5A5A5A)] },
+        Effect::Comic if dark => const { &[p(0xFFD400, 0x1B1464, 0xFF4D5E)] },
+        Effect::Comic => {
+            const {
+                &[
+                    p(0x0B4FC4, 0xFFD400, 0xD90F2A), // blue in red on yellow
+                    p(0xB3122A, 0x7FDCF5, 0x1F3BB3), // red in blue on sky
+                    p(0x3B12A3, 0xFF9BC8, 0x7A2BD6), // violet on pink
+                ]
+            }
+        }
+        Effect::CutOut if mono => const { &[p(0x111111, 0xD6D6D6, 0x565656)] },
+        Effect::CutOut if dark => const { &[p(0xF1EADC, 0x2A2622, 0xFF7A5C)] },
+        Effect::CutOut => const { &[p(0x111111, 0xD9CDB8, 0xA81C14)] },
+        Effect::Board if mono => const { &[p(0xF5F5F5, 0x121212, 0xA8A8A8)] },
+        Effect::Board => const { &[p(0xF5F5F0, 0x15161A, 0xFFD23F)] },
+        Effect::Arcade if mono => const { &[p(0xF5F5F5, 0x101010, 0xA8A8A8)] },
+        Effect::Arcade => {
+            const {
+                &[
+                    p(0x66F6FF, 0x140A33, 0xFF6AB4), // pink over violet night
+                    p(0xFFF2B0, 0x06263A, 0xFF9A4D), // orange over blue night
+                ]
+            }
+        }
         _ => return None,
     })
 }
@@ -247,10 +316,17 @@ pub enum EffectKind {
     Neon,
     Credits,
     Handwritten,
+    Pictures,
+    WordTunnel,
+    City,
+    Comic,
+    CutOut,
+    Board,
+    Arcade,
 }
 
 impl EffectKind {
-    pub const ALL: [EffectKind; 13] = [
+    pub const ALL: [EffectKind; 20] = [
         EffectKind::BigWords,
         EffectKind::Lines,
         EffectKind::WordWall,
@@ -264,6 +340,13 @@ impl EffectKind {
         EffectKind::Neon,
         EffectKind::Credits,
         EffectKind::Handwritten,
+        EffectKind::Pictures,
+        EffectKind::WordTunnel,
+        EffectKind::City,
+        EffectKind::Comic,
+        EffectKind::CutOut,
+        EffectKind::Board,
+        EffectKind::Arcade,
     ];
 
     pub fn label(self) -> &'static str {
@@ -281,6 +364,13 @@ impl EffectKind {
             EffectKind::Neon => "Neon",
             EffectKind::Credits => "Film credits",
             EffectKind::Handwritten => "Handwritten",
+            EffectKind::Pictures => "Word pictures",
+            EffectKind::WordTunnel => "3D tunnel",
+            EffectKind::City => "3D city",
+            EffectKind::Comic => "Comic",
+            EffectKind::CutOut => "Cut-out letters",
+            EffectKind::Board => "Departure board",
+            EffectKind::Arcade => "Arcade",
         }
     }
 
@@ -303,6 +393,13 @@ impl EffectKind {
             Effect::Neon => EffectKind::Neon,
             Effect::Credits => EffectKind::Credits,
             Effect::Handwritten => EffectKind::Handwritten,
+            Effect::Picture => EffectKind::Pictures,
+            Effect::WordTunnel => EffectKind::WordTunnel,
+            Effect::City => EffectKind::City,
+            Effect::Comic => EffectKind::Comic,
+            Effect::CutOut => EffectKind::CutOut,
+            Effect::Board => EffectKind::Board,
+            Effect::Arcade => EffectKind::Arcade,
             Effect::Title | Effect::Ambient | Effect::Outro => return None,
         })
     }
@@ -595,6 +692,8 @@ impl Section {
                 | Typewriter
                 | Credits
                 | Handwritten
+                | CutOut
+                | Board
         );
         match (self, calm) {
             (Section::Unknown, _) => 1,
@@ -761,7 +860,18 @@ fn candidates(
         // Whole scenes of their own: long enough to arrive and to read.
         if n >= 2 && dur >= 1_800 {
             c.extend([(Neon, 4), (Handwritten, 3), (Typewriter, 3), (Credits, 2)]);
+            c.extend([(WordTunnel, 3), (City, 2), (Comic, 3)]);
+            c.extend([(CutOut, 3), (Board, 2), (Arcade, 2)]);
         }
+    }
+    // Rare enough to be worth it most of the time.
+    if preset != Preset::Calm
+        && dur >= 1_200
+        && words
+            .iter()
+            .any(|w| crate::picture::Picture::of(w).is_some())
+    {
+        c.push((Effect::Picture, 150));
     }
     if repeated {
         c.push((RepetitionWall, 7));
@@ -1036,7 +1146,11 @@ fn plan(
             l.1
         } else if was_set {
             let own = colours.of(Some(effect));
-            own[rng.below(own.len())]
+            // A word picture has a palette of its own: rain is not orange.
+            match words.iter().find_map(|w| Picture::of(w)) {
+                Some(p) if effect == Effect::Picture => own[p as usize % own.len()],
+                _ => own[rng.below(own.len())],
+            }
         } else {
             palettes[palette_idx]
         };
@@ -1381,20 +1495,20 @@ mod tests {
     fn adaptive_mixes_in_karaoke_and_match_cut() {
         for theme in [Theme::Vivid, Theme::Dark, Theme::Mono] {
             // Alternate slow and rushed lines, so pages meet short scenes too.
-            let src: String = (0..200)
+            let src: String = (0..500)
                 .map(|i| {
                     let ms = i / 2 * 3_500 + i % 2 * 3_000;
                     let (m, s, c) = (ms / 60_000, ms / 1_000 % 60, ms % 1_000 / 10);
                     format!("[{m:02}:{s:02}.{c:02}]line {i} has words\n")
                 })
                 .collect();
-            let (lyrics, _) = parse_lrc(&src, Some(360_000)).unwrap();
+            let (lyrics, _) = parse_lrc(&src, Some(900_000)).unwrap();
             let cfg = PlannerConfig {
                 theme,
                 ..Default::default()
             };
             let t = ProceduralPlanner
-                .plan(&track(Some(360_000)), Some(&lyrics), &cfg)
+                .plan(&track(Some(900_000)), Some(&lyrics), &cfg)
                 .unwrap();
             let lyric: Vec<_> = t.scenes.iter().filter(|s| s.line.is_some()).collect();
             let count = |e| lyric.iter().filter(|s| s.effect == e).count();
@@ -1406,6 +1520,12 @@ mod tests {
                 Effect::Neon,
                 Effect::Credits,
                 Effect::Handwritten,
+                Effect::WordTunnel,
+                Effect::City,
+                Effect::Comic,
+                Effect::CutOut,
+                Effect::Board,
+                Effect::Arcade,
             ] {
                 assert!(count(e) >= 1, "{e:?}");
             }
@@ -1440,6 +1560,41 @@ mod tests {
             }
         }
         parse_lrc(&src, Some(60_000)).unwrap().0
+    }
+
+    #[test]
+    fn words_with_a_picture_get_one() {
+        let src = "[00:02.00]let the rain come down\n[00:06.00]walk along with me\n[00:10.00]we carry the FIRE!\n[00:14.00]over the river\n";
+        let (lyrics, _) = parse_lrc(src, Some(20_000)).unwrap();
+        // Many songs, because the planner still has a choice.
+        let pictures = |mix| {
+            let cfg = PlannerConfig {
+                mix,
+                ..Default::default()
+            };
+            let mut found = [0; 4];
+            for song in 0..40 {
+                let mut track = track(Some(20_000));
+                track.key = TrackKey::new("demo", format!("p{song}"));
+                let t = ProceduralPlanner.plan(&track, Some(&lyrics), &cfg);
+                let t = t.unwrap();
+                let of = |s: &&Scene| s.effect == Effect::Picture;
+                for s in t.scenes.iter().filter(of) {
+                    let line = s.line.unwrap() as usize;
+                    found[line] += 1;
+                    // Rain is blue and fire is red.
+                    assert_eq!(s.palette, crate::picture::PALETTES[line / 2]);
+                }
+            }
+            found
+        };
+        let found = pictures(EffectMix::default());
+        // Two pictures close together are rare on purpose.
+        assert!(found[0] > 20 && found[2] > 4, "{found:?}");
+        assert_eq!((found[1], found[3]), (0, 0));
+        let mut off = EffectMix::default();
+        off.set(EffectKind::Pictures, Amount::Off);
+        assert_eq!(pictures(off), [0; 4]);
     }
 
     #[test]

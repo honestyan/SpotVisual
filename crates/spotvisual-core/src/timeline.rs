@@ -103,6 +103,20 @@ pub enum Effect {
     Credits,
     /// Written by hand on notebook paper or a blackboard.
     Handwritten,
+    /// A word that acts out its meaning: rain, fire, falling, stars.
+    Picture,
+    /// A flight through a tunnel with the lyrics on its walls.
+    WordTunnel,
+    /// A street between houses made of lyrics.
+    City,
+    /// A comic page with the sung word in a burst.
+    Comic,
+    /// Letters cut out of magazines.
+    CutOut,
+    /// A split-flap departure board.
+    Board,
+    /// A platform game with blocky letters.
+    Arcade,
     /// Track title card (intro, missing lyrics).
     Title,
     /// Closing card after the last line; the track fades to dark.
@@ -112,7 +126,7 @@ pub enum Effect {
 }
 
 impl Effect {
-    pub const LYRIC_EFFECTS: [Effect; 19] = [
+    pub const LYRIC_EFFECTS: [Effect; 26] = [
         Effect::PunchZoom,
         Effect::WordFocus,
         Effect::EditorialHighlight,
@@ -132,6 +146,13 @@ impl Effect {
         Effect::Neon,
         Effect::Credits,
         Effect::Handwritten,
+        Effect::Picture,
+        Effect::WordTunnel,
+        Effect::City,
+        Effect::Comic,
+        Effect::CutOut,
+        Effect::Board,
+        Effect::Arcade,
     ];
 
     /// Effects with their own surface and colours: the way in and out is a
@@ -144,6 +165,20 @@ impl Effect {
                 | Effect::Neon
                 | Effect::Credits
                 | Effect::Handwritten
+        ) || self.fills_canvas()
+    }
+
+    /// Scenes that paint the whole canvas, neighbouring displays included.
+    pub fn fills_canvas(self) -> bool {
+        matches!(
+            self,
+            Effect::Picture
+                | Effect::WordTunnel
+                | Effect::City
+                | Effect::Comic
+                | Effect::CutOut
+                | Effect::Board
+                | Effect::Arcade
         )
     }
 
@@ -151,7 +186,7 @@ impl Effect {
     pub fn is_on_paper(self) -> bool {
         matches!(
             self,
-            Effect::MatchCut | Effect::Typewriter | Effect::Handwritten
+            Effect::MatchCut | Effect::Typewriter | Effect::Handwritten | Effect::CutOut
         )
     }
 
