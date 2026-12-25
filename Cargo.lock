@@ -5706,7 +5706,7 @@ dependencies = [
 
 [[package]]
 name = "spotvisual-app"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -5728,7 +5728,7 @@ dependencies = [
 
 [[package]]
 name = "spotvisual-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "icu_segmenter",
  "serde",
@@ -5739,7 +5739,7 @@ dependencies = [
 
 [[package]]
 name = "spotvisual-engine"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -5767,7 +5767,7 @@ dependencies = [
 
 [[package]]
 name = "spotvisual-projectm"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "libloading 0.9.1",
  "tempfile",
@@ -5777,7 +5777,7 @@ dependencies = [
 
 [[package]]
 name = "spotvisual-render"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "bevy",
  "libc",
