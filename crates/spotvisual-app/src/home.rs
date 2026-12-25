@@ -7,14 +7,15 @@ use crate::{
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
+use spotvisual_core::compose::Lettering;
 use spotvisual_core::planner::{EffectMix, Preset, Theme};
 use spotvisual_core::topology::ScreenSetup;
 use spotvisual_engine::demo::demo_tracks;
 use spotvisual_engine::local::load_playlist;
 use spotvisual_engine::{spotify, updates};
 use spotvisual_render::{
-    Backend, Choices, HomeStatus, LayoutMode, Session, Source, SpotifyStatus, StartRequest,
-    VisualChoice,
+    Backend, Choices, HomeStatus, LayoutMode, Session, SongLook, Source, SpotifyStatus,
+    StartRequest, VisualChoice,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -35,6 +36,7 @@ pub struct Prefs {
     reduced_motion: Option<bool>,
     preset: Option<Preset>,
     theme: Option<Theme>,
+    font: Option<Lettering>,
     effects: Option<EffectMix>,
     /// Spotify-only lyric offset; overrides spotify.offset_ms in config.toml.
     spotify_offset_ms: Option<i64>,
@@ -187,6 +189,7 @@ impl Backend for AppBackend {
                 spotify_offset_ms: p.spotify_offset_ms.unwrap_or(s.cfg.spotify.offset_ms),
                 preset: p.preset.unwrap_or(s.cfg.visualizer.preset),
                 theme: p.theme.unwrap_or(s.cfg.visualizer.theme),
+                lettering: p.font.unwrap_or(s.cfg.visualizer.font),
                 mix: p.effects.unwrap_or(s.cfg.visualizer.effects),
                 sleep_timer_min: p
                     .sleep_timer_min
@@ -337,6 +340,7 @@ impl Backend for AppBackend {
         let mut cfg = s.cfg.clone();
         cfg.visualizer.preset = c.preset;
         cfg.visualizer.theme = c.theme;
+        cfg.visualizer.font = c.lettering;
         cfg.visualizer.effects = c.mix;
         cfg.visualizer.sleep_timer_min = c.sleep_timer_min;
         cfg.visualizer.party = c.party;
@@ -386,6 +390,7 @@ impl Backend for AppBackend {
             s.prefs.spotify_offset_ms = Some(c.spotify_offset_ms);
             s.prefs.preset = Some(c.preset);
             s.prefs.theme = Some(c.theme);
+            s.prefs.font = Some(c.lettering);
             s.prefs.effects = Some(c.mix);
             s.prefs.sleep_timer_min = Some(c.sleep_timer_min);
             if c.check_updates && s.prefs.check_updates == Some(false) {
@@ -406,6 +411,17 @@ impl Backend for AppBackend {
             s.prefs.clone()
         };
         self.save_prefs(&prefs);
+    }
+
+    fn song_looks(&self) -> Vec<(String, SongLook)> {
+        let all = crate::song_looks().map(|l| l.saved).unwrap_or_default();
+        all.into_iter().filter_map(|(k, v)| Some((k, v?))).collect()
+    }
+
+    fn forget_song_look(&self, track: &str) {
+        if let Some(l) = crate::song_looks() {
+            let _ = l.save.send((track.into(), None));
+        }
     }
 }
 
@@ -472,6 +488,7 @@ mod tests {
             spotify_offset_ms: Some(-120),
             preset: Some(Preset::MatchCut),
             theme: Some(Theme::Dark),
+            font: Some(Lettering::Pacifico),
             effects: Some(mix),
             sleep_timer_min: Some(45),
             check_updates: Some(false),
@@ -492,6 +509,7 @@ mod tests {
         assert_eq!(back.spotify_offset_ms, Some(-120));
         assert_eq!(back.preset, Some(Preset::MatchCut));
         assert_eq!(back.theme, Some(Theme::Dark));
+        assert_eq!(back.font, Some(Lettering::Pacifico));
         assert_eq!(back.effects, Some(mix));
         assert_eq!(back.sleep_timer_min, Some(45));
         assert_eq!(back.check_updates, Some(false));

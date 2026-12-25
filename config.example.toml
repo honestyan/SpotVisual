@@ -11,13 +11,17 @@ quality = "balanced"     # "low", "balanced", "high", "auto"
 layout = "single"        # "single", "independent", or "shared-canvas"
 reduced_motion = false
 preset = "adaptive"      # style: "adaptive", "calm", "energetic", "karaoke", "match_cut",
-                         # "typewriter", "neon", "credits", "handwritten"
+                         # "typewriter", "neon", "credits", "handwritten", "word_tunnel", "city",
+                         # "comic", "cut_out", "board", "arcade"
 theme = "vivid"          # colours: "vivid", "dark", "mono", "album" (from the cover, see README)
+font = "inter"           # font of lyrics: "inter", "anton", "unbounded", "bowlby_one", "abril_fatface",
+                         # "alfa_slab", "righteous", "fredoka", "pacifico"
 offset_ms = 0            # positive = lyrics shown EARLIER
 # Effect groups for adaptive, calm and energetic: "off", "normal" or "more".
 # effects = { match_cut = "more", tunnel = "off" }
 # Groups: big_words, lines, word_wall, tunnel, trails, colour_flip, travel, karaoke, match_cut,
-#         typewriter, neon, credits, handwritten
+#         typewriter, neon, credits, handwritten, pictures, word_tunnel, city, comic, cut_out,
+#         board, arcade
 keep_awake = true        # keep the screen on while music plays
 sleep_timer_min = 0      # pause the music after this many minutes; 0 = never
 party = false            # bigger lyrics, the next song and a QR code of the song (key B)

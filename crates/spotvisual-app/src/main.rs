@@ -28,7 +28,7 @@ use spotvisual_engine::spotify::{
     self, FileStore, KeyringStore, SpotifyClient, SpotifyConfig, TokenManager, TokenStore,
 };
 use spotvisual_engine::watcher::{EngineEvent, EngineSink, WatchConfig, watch};
-use spotvisual_render::{EngineLink, LayoutMode, RenderConfig, Saved, VisualLayer};
+use spotvisual_render::{EngineLink, LayoutMode, RenderConfig, Saved, SongLook, VisualLayer};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -386,6 +386,7 @@ fn render_cfg(
             .map(Duration::from_secs),
         lyrics_matches: false,
         style: cfg.planner(),
+        lettering: cfg.visualizer.font,
         keep_awake: cfg.visualizer.keep_awake,
         sleep_timer_min: cfg.visualizer.sleep_timer_min,
         party: cfg.visualizer.party,
@@ -541,6 +542,15 @@ fn song_offsets() -> Option<Saved<i64>> {
     Some(saved_offsets(paths().ok()?.song_offsets, |_, o| *o != 0))
 }
 
+fn song_looks() -> Option<Saved<Option<SongLook>>> {
+    Some(saved(
+        paths().ok()?.song_looks,
+        |s| toml::from_str(s).ok(),
+        |all| toml::to_string(all).map_err(std::io::Error::other),
+        |_, look: &Option<SongLook>| look.is_some(),
+    ))
+}
+
 fn tapped_words() -> Option<Saved<Taps>> {
     Some(saved(
         paths().ok()?.taps,
@@ -632,6 +642,7 @@ fn start_local(
         visual,
         devices: None,
         songs: song_offsets(),
+        looks: song_looks(),
         taps: tapped_words(),
         covers: Some(covers),
         remote: phone,
@@ -847,6 +858,7 @@ fn start_remote(
         visual,
         devices: device_offsets(log.clone()),
         songs: song_offsets(),
+        looks: song_looks(),
         taps: tapped_words(),
         covers: Some(covers),
         remote: phone,

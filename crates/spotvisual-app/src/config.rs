@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
+use spotvisual_core::compose::Lettering;
 use spotvisual_core::planner::{EffectMix, PlannerConfig, Preset, Theme};
 use spotvisual_core::topology::DisplaySpec;
 use spotvisual_core::{DisplayProfile, VisualMode};
@@ -58,6 +59,8 @@ pub struct Visualizer {
     pub reduced_motion: bool,
     pub preset: Preset,
     pub theme: Theme,
+    /// Font of ordinary lyrics.
+    pub font: Lettering,
     /// Effect groups to use more or not at all, e.g. `{ match_cut = "more" }`.
     pub effects: EffectMix,
     pub offset_ms: i64,
@@ -81,6 +84,7 @@ impl Default for Visualizer {
             reduced_motion: false,
             preset: Preset::Adaptive,
             theme: Theme::Vivid,
+            font: Lettering::default(),
             effects: EffectMix::default(),
             offset_ms: 0,
             background_fps: 30,
@@ -423,6 +427,8 @@ pub struct Paths {
     pub device_offsets: PathBuf,
     /// Lyrics offset remembered per track.
     pub song_offsets: PathBuf,
+    /// Songs with a style, colours and font of their own.
+    pub song_looks: PathBuf,
     /// Word times tapped by the user (no lyrics text).
     pub taps: PathBuf,
     pub session_log: PathBuf,
@@ -443,6 +449,7 @@ pub fn paths() -> Result<Paths> {
         lyrics_choices: dirs.data_local_dir().join("lyrics-choices.json"),
         device_offsets: dirs.config_dir().join("device-offsets.toml"),
         song_offsets: dirs.data_local_dir().join("song-offsets.toml"),
+        song_looks: dirs.data_local_dir().join("song-looks.toml"),
         taps: dirs.data_local_dir().join("tapped-words.json"),
         session_log: dirs
             .state_dir()
