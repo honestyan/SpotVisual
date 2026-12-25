@@ -5,7 +5,7 @@
 use crate::dashboard::{self, ScreenBox};
 use crate::preview;
 use crate::screens::{self, MAX_SCALE, MIN_SCALE, MapView, Screen};
-use crate::{Cfg, EngineLink, LayoutMode, Link, RenderConfig, Shell};
+use crate::{Cfg, EngineLink, LayoutMode, Link, RenderConfig, Settings, Shell, SongLook};
 use bevy::input_focus::{InputFocus, InputFocusVisible};
 use bevy::picking::events::{PointerDrag, PointerDragEnd, PointerPress};
 use bevy::picking::hover::Hovered;
@@ -13,7 +13,8 @@ use bevy::prelude::*;
 use bevy::text::EditableText;
 use bevy::ui::InteractionDisabled;
 use bevy::ui_widgets::Activate;
-use spotvisual_core::planner::{Amount, EffectKind, EffectMix, PlannerConfig, Preset, Theme};
+use spotvisual_core::compose::Lettering;
+use spotvisual_core::planner::{Amount, EffectKind, EffectMix, Preset, Theme};
 use spotvisual_core::topology::ScreenSetup;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -38,6 +39,9 @@ pub trait Backend: Send + Sync + 'static {
     fn save_choices(&self, choices: &Choices);
     /// Persist the arrangement of the monitors.
     fn save_screens(&self, screens: &[ScreenSetup]);
+    /// Songs with a look of their own, by track.
+    fn song_looks(&self) -> Vec<(String, SongLook)>;
+    fn forget_song_look(&self, track: &str);
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -118,6 +122,8 @@ pub struct Choices {
     pub preset: Preset,
     /// Colour family.
     pub theme: Theme,
+    /// Font of ordinary lyrics.
+    pub lettering: Lettering,
     /// Effect groups used more, or not at all, by the mixed styles.
     pub mix: EffectMix,
     /// Pause after this many minutes (0 = never).
@@ -157,6 +163,8 @@ pub(crate) struct Home {
     /// Kept while dragging, so that the map does not move under the pointer.
     pub(crate) view: MapView,
     pub(crate) dragging: bool,
+    /// Songs with a look of their own, by title.
+    pub(crate) looks: Vec<(String, SongLook)>,
 }
 
 impl Home {
@@ -188,16 +196,24 @@ impl Home {
     }
 
     /// Keep what was picked during a session as the home-screen choice.
-    pub(crate) fn save_session(&mut self, style: &PlannerConfig, party: bool) {
-        self.choices.party = party;
-        self.choices.preset = style.preset;
-        self.choices.theme = style.theme;
+    pub(crate) fn save_session(&mut self, settings: &Settings) {
+        self.choices.party = settings.party;
+        self.choices.preset = settings.style.preset;
+        self.choices.theme = settings.style.theme;
+        self.choices.lettering = settings.lettering;
         self.backend.save_choices(&self.choices);
+    }
+
+    pub(crate) fn set_looks(&mut self, mut looks: Vec<(String, SongLook)>) {
+        looks.sort_by_key(|(_, l)| l.title.to_lowercase());
+        self.looks = looks;
     }
 
     pub(crate) fn new(backend: Arc<dyn Backend>) -> Self {
         let status = backend.status();
-        Self {
+        let looks = backend.song_looks();
+        let mut home = Self {
+            looks: Vec::new(),
             backend,
             choices: status.choices,
             saved_screens: status.screens,
@@ -210,7 +226,9 @@ impl Home {
             message: None,
             page: Page::default(),
             menu: None,
-        }
+        };
+        home.set_looks(looks);
+        home
     }
 }
 
@@ -263,6 +281,9 @@ pub(crate) enum Action {
     TimingBy(i64),
     Style(Preset),
     Colours(Theme),
+    Font(Lettering),
+    /// Take this song's own look away.
+    ForgetLook(usize),
     /// Cycle an effect group: normal, more, off.
     Mix(EffectKind),
     /// Length of the sleep timer in minutes.
@@ -450,6 +471,12 @@ fn on_activate(
         Action::Disconnect => backend.disconnect_spotify(),
         Action::ChangeApp => backend.forget_client_id(),
         Action::ChoosePlaylist => backend.choose_playlist(),
+        Action::ForgetLook(i) => {
+            if i < home.looks.len() {
+                let (track, _) = home.looks.remove(i);
+                backend.forget_song_look(&track);
+            }
+        }
         a @ (Action::ScreenOn(_)
         | Action::ScreenScale(_)
         | Action::ScreenMove(..)
@@ -474,6 +501,7 @@ fn choose(c: &mut Choices, action: Action) {
         Action::CheckUpdates => c.check_updates = !c.check_updates,
         Action::Style(p) => c.preset = p,
         Action::Colours(t) => c.theme = t,
+        Action::Font(f) => c.lettering = f,
         Action::Mix(k) => {
             let next = c.mix.get(k).next();
             c.mix.set(k, next);
@@ -596,6 +624,17 @@ fn begin_session(world: &mut World, session: Session) {
 /// Stop the current session and show the home screen again.
 pub(crate) fn end_session(world: &mut World) {
     crate::teardown_stages(world);
+    // As changed in the session.
+    let looks = world.resource::<Link>().0.lock().ok().and_then(|l| {
+        let all = l.looks.as_ref()?.saved.iter();
+        Some(
+            all.filter_map(|(k, v)| Some((k.clone(), v.clone()?)))
+                .collect(),
+        )
+    });
+    if let Some(looks) = looks {
+        world.resource_mut::<Home>().set_looks(looks);
+    }
     world.resource::<Link>().replace(crate::idle_link());
     crate::reset_playback(world);
     let backend = world.resource::<Home>().backend.clone();
@@ -658,6 +697,7 @@ mod tests {
                     spotify_offset_ms: 0,
                     preset: Preset::default(),
                     theme: Theme::default(),
+                    lettering: Lettering::default(),
                     mix: EffectMix::default(),
                     sleep_timer_min: 0,
                     check_updates: false,
@@ -686,6 +726,10 @@ mod tests {
         fn stop(&self) {}
         fn save_choices(&self, _: &Choices) {}
         fn save_screens(&self, _: &[ScreenSetup]) {}
+        fn song_looks(&self) -> Vec<(String, SongLook)> {
+            Vec::new()
+        }
+        fn forget_song_look(&self, _: &str) {}
     }
 
     #[test]

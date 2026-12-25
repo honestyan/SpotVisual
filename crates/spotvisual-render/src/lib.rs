@@ -16,9 +16,10 @@ use bevy::window::{
     Monitor, MonitorSelection, PresentMode, PrimaryWindow, WindowMode, WindowRef, WindowResolution,
 };
 use bevy::winit::{UpdateMode, WinitSettings};
+use serde::{Deserialize, Serialize};
 use spotvisual_core::clock::{ClockConfig, PlaybackClock};
 use spotvisual_core::compose::{
-    self, ComposeOptions, CoverArt, Face, Frame, MAX_RECTS, MAX_TEXTS, Rgba, Viewport,
+    self, ComposeOptions, CoverArt, Face, Frame, Lettering, MAX_RECTS, MAX_TEXTS, Rgba, Viewport,
 };
 use spotvisual_core::planner::{PlannerConfig, Preset, Theme, restyle};
 use spotvisual_core::taps::{Tapper, Taps};
@@ -31,6 +32,7 @@ use spotvisual_engine::local::PlayerCommand;
 use spotvisual_engine::remote::Remote;
 use spotvisual_engine::scheduler::SchedulerEvent;
 use spotvisual_engine::watcher::EngineEvent;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -41,6 +43,7 @@ mod extras;
 mod home;
 mod preview;
 mod screens;
+mod shapes;
 
 pub use home::{
     Backend, Choices, HomeStatus, Session, Source, SpotifyStatus, StartRequest, VisualChoice,
@@ -92,6 +95,8 @@ pub struct RenderConfig {
     pub lyrics_matches: bool,
     /// Style and colours the engine plans with; V and C change them live.
     pub style: PlannerConfig,
+    /// Font of ordinary lyrics; F changes it live.
+    pub lettering: Lettering,
     /// Keep the screen on while music plays.
     pub keep_awake: bool,
     /// Pause the music after this many minutes (0 = never).
@@ -110,12 +115,25 @@ pub struct EngineLink {
     pub devices: Option<Saved<i64>>,
     /// Remembered lyric offset per track, added to the other offsets.
     pub songs: Option<Saved<i64>>,
+    /// Songs with a look of their own; `None` once forgotten.
+    pub looks: Option<Saved<Option<SongLook>>>,
     /// Word times tapped by the user, per track.
     pub taps: Option<Saved<Taps>>,
     /// Requests for album covers; answered by `EngineEvent::Cover`.
     pub covers: Option<Sender<Track>>,
     /// The phone remote, when it is turned on.
     pub remote: Option<Remote>,
+}
+
+/// Style, colours and font of one song.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SongLook {
+    pub preset: Preset,
+    pub theme: Theme,
+    pub lettering: Lettering,
+    /// For the list on the home screen.
+    pub title: String,
+    pub artists: String,
 }
 
 /// Remembered values by device or track. The renderer updates `saved` and
@@ -178,6 +196,7 @@ fn idle_link() -> EngineLink {
         visual: None,
         devices: None,
         songs: None,
+        looks: None,
         taps: None,
         covers: None,
         remote: None,
@@ -208,11 +227,57 @@ const SERIF_FONT: &[u8] = include_bytes!("../../../assets/fonts/PlayfairDisplay.
 const TYPEWRITER_FONT: &[u8] = include_bytes!("../../../assets/fonts/CourierPrime-Bold.ttf");
 const HAND_FONT: &[u8] = include_bytes!("../../../assets/fonts/Caveat.ttf");
 const NEON_FONT: &[u8] = include_bytes!("../../../assets/fonts/TiltNeon.ttf");
+const ANTON_FONT: &[u8] = include_bytes!("../../../assets/fonts/Anton.ttf");
+const UNBOUNDED_FONT: &[u8] = include_bytes!("../../../assets/fonts/Unbounded.ttf");
+const BOWLBY_FONT: &[u8] = include_bytes!("../../../assets/fonts/BowlbyOne.ttf");
+const ABRIL_FONT: &[u8] = include_bytes!("../../../assets/fonts/AbrilFatface.ttf");
+const SLAB_FONT: &[u8] = include_bytes!("../../../assets/fonts/AlfaSlabOne.ttf");
+const RIGHTEOUS_FONT: &[u8] = include_bytes!("../../../assets/fonts/Righteous.ttf");
+const FREDOKA_FONT: &[u8] = include_bytes!("../../../assets/fonts/Fredoka.ttf");
+const PACIFICO_FONT: &[u8] = include_bytes!("../../../assets/fonts/Pacifico.ttf");
+const COMIC_FONT: &[u8] = include_bytes!("../../../assets/fonts/Bangers.ttf");
+const BOARD_FONT: &[u8] = include_bytes!("../../../assets/fonts/BebasNeue.ttf");
+const PIXEL_FONT: &[u8] = include_bytes!("../../../assets/fonts/PressStart2P.ttf");
+
+/// The font file of every [`Face`], in the order of `Face::ALL`.
+fn face_fonts(display: Option<Vec<u8>>) -> [Cow<'static, [u8]>; Face::ALL.len()] {
+    Face::ALL.map(|f| match f {
+        Face::Display => match &display {
+            Some(d) => Cow::Owned(d.clone()),
+            None => Cow::Borrowed(ANTON_FONT),
+        },
+        Face::Serif => SERIF_FONT.into(),
+        Face::Typewriter => TYPEWRITER_FONT.into(),
+        Face::Hand => HAND_FONT.into(),
+        Face::Neon => NEON_FONT.into(),
+        Face::Anton => ANTON_FONT.into(),
+        Face::Unbounded => UNBOUNDED_FONT.into(),
+        Face::Bowlby => BOWLBY_FONT.into(),
+        Face::Abril => ABRIL_FONT.into(),
+        Face::Slab => SLAB_FONT.into(),
+        Face::Righteous => RIGHTEOUS_FONT.into(),
+        Face::Fredoka => FREDOKA_FONT.into(),
+        Face::Pacifico => PACIFICO_FONT.into(),
+        Face::Comic => COMIC_FONT.into(),
+        Face::Board => BOARD_FONT.into(),
+        Face::Pixel => PIXEL_FONT.into(),
+    })
+}
+
+/// Weight to draw a face with; only fonts with several have a choice.
+fn weight(face: Face) -> FontWeight {
+    match face {
+        Face::Hand | Face::Unbounded | Face::Fredoka => FontWeight::BOLD,
+        _ => FontWeight::NORMAL,
+    }
+}
 
 /// An album cover on the graphics card.
 struct ShownCover {
     image: Handle<Image>,
     aspect: f32,
+    /// For the ending, which draws the cover with words.
+    thumb: Option<shapes::Thumb>,
     palettes: Option<Vec<Palette>>,
     since: Instant,
 }
@@ -256,6 +321,9 @@ struct Settings {
     /// Current playback device, when per-device offsets are on.
     device: Option<String>,
     style: PlannerConfig,
+    lettering: Lettering,
+    /// The current song has a look of its own.
+    look: Option<SongLook>,
     help: bool,
     timer: SleepTimer,
     tap: Option<Tapping>,
@@ -268,6 +336,36 @@ impl Settings {
     fn total_offset(&self) -> i64 {
         self.offset_ms + self.song_offset_ms
     }
+
+    /// Style and font of the current song.
+    fn effective(&self) -> (PlannerConfig, Lettering) {
+        let look = self.look.as_ref();
+        let lettering = look.map_or(self.lettering, |l| l.lettering);
+        (with_look(&self.style, look), lettering)
+    }
+
+    fn effective_label(&self) -> String {
+        let (style, lettering) = self.effective();
+        look_label(style.preset, style.theme, lettering)
+    }
+}
+
+fn with_look(style: &PlannerConfig, look: Option<&SongLook>) -> PlannerConfig {
+    let (preset, theme) = look.map_or((style.preset, style.theme), |l| (l.preset, l.theme));
+    PlannerConfig {
+        preset,
+        theme,
+        mix: style.mix,
+    }
+}
+
+fn look_label(preset: Preset, theme: Theme, lettering: Lettering) -> String {
+    format!(
+        "{} · {} · {}",
+        preset.label(),
+        theme.label(),
+        lettering.label()
+    )
 }
 
 /// Pauses the music and lets the screen go off after a while.
@@ -315,12 +413,17 @@ struct Tapping {
 }
 
 /// Every key of a session, for the on-screen help and the home screen.
-const KEYS: [(&str, &str); 18] = [
+const KEYS: [(&str, &str); 20] = [
     ("Space", "play / pause"),
     ("N / P", "next / previous song"),
     ("[ / ]", "back / forward 5 seconds"),
     ("V", "next style"),
     ("C", "next colours"),
+    ("F", "next font"),
+    (
+        "D",
+        "own look for this song on / off (or Shift with V, C, F)",
+    ),
     ("B", "party mode: big text, next song, QR code"),
     ("M", "phone remote: show its QR code"),
     ("T", "sleep timer: pause the song later"),
@@ -408,6 +511,8 @@ struct Pool {
     /// Highlighter behind the frame's marked text.
     marker: Entity,
     cover: Entity,
+    /// Shapes under and over the texts.
+    sheets: [Entity; 2],
 }
 
 #[derive(Resource, Default)]
@@ -469,6 +574,8 @@ fn settings_from(cfg: &RenderConfig) -> Settings {
         fullscreen: cfg.fullscreen,
         device: None,
         style: cfg.style.clone(),
+        lettering: cfg.lettering,
+        look: None,
         song_offset_ms: 0,
         help: false,
         timer: SleepTimer::new(cfg.sleep_timer_min, Instant::now()),
@@ -505,6 +612,11 @@ fn styled(
     }
 }
 
+fn saved_look<'a>(link: &'a EngineLink, key: &TrackKey) -> Option<&'a SongLook> {
+    let looks = link.looks.as_ref()?;
+    looks.saved.get(&key.to_string())?.as_ref()
+}
+
 impl Playback {
     /// Plan the loaded timelines (or only `only`) again.
     fn restyle(&mut self, only: Option<&TrackKey>, style: &PlannerConfig, link: &EngineLink) {
@@ -512,11 +624,12 @@ impl Playback {
             if only.is_some_and(|o| o != key) {
                 continue;
             }
+            let look = saved_look(link, key);
             let taps = link.taps.as_ref();
             let taps = taps.and_then(|t| t.saved.get(&key.to_string()));
             let cover = self.covers.get(key).and_then(Option::as_ref);
             let cover = cover.and_then(|c| c.palettes.as_deref());
-            let tl = styled(raw, style, taps, cover);
+            let tl = styled(raw, &with_look(style, look), taps, cover);
             self.timelines.insert(key.clone(), tl);
         }
     }
@@ -584,6 +697,7 @@ fn teardown_stages(world: &mut World) {
         doomed.extend(p.texts.iter().map(|(root, _)| *root));
         doomed.extend(&p.rects);
         doomed.extend([p.marker, p.cover]);
+        doomed.extend(p.sheets);
     }
     for e in doomed {
         if let Ok(em) = world.get_entity_mut(e) {
@@ -623,6 +737,7 @@ fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) 
     let settings = settings_from(&cfg);
     let mut link = link;
     let mut visual = link.visual.take();
+    let fonts_of_faces = face_fonts(font_bytes.clone());
     let mut app = App::new();
     // The CLI installs its own tracing subscriber.
     app.add_plugins(
@@ -652,6 +767,8 @@ fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) 
         screen: KeepAwake::start(),
         held: false,
     })
+    .insert_resource(shapes::Outlines::new(fonts_of_faces.clone()))
+    .add_systems(Startup, shapes::setup)
     .add_systems(
         Startup,
         move |mut fonts: ResMut<Assets<Font>>,
@@ -661,15 +778,12 @@ fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) 
                 .clone()
                 .map(|b| fonts.add(Font::from_bytes(b)))
                 .unwrap_or_default();
-            let mut add =
-                |bytes: &[u8]| FontSource::from(fonts.add(Font::from_bytes(bytes.to_vec())));
-            commands.insert_resource(Faces([
-                FontSource::from(handle.clone()),
-                add(SERIF_FONT),
-                add(TYPEWRITER_FONT),
-                add(HAND_FONT),
-                add(NEON_FONT),
-            ]));
+            commands.insert_resource(Faces(Face::ALL.map(|f| {
+                FontSource::from(match f {
+                    Face::Display => handle.clone(),
+                    _ => fonts.add(Font::from_bytes(fonts_of_faces[f as usize].to_vec())),
+                })
+            })));
             commands.insert_resource(FontHandle(handle));
             commands.insert_resource(PaperTexture(images.add(paper_image())));
             if let Some(layer) = visual.take() {
@@ -775,6 +889,7 @@ fn spawn_pool(commands: &mut Commands, layer: usize, font: &Handle<Font>) -> Poo
         rects,
         marker,
         cover,
+        sheets: shapes::spawn_sheets(commands, &layers),
     }
 }
 
@@ -1121,6 +1236,8 @@ fn ingest(
                         .and_then(|k| link.songs.as_ref()?.saved.get(&k.to_string()))
                         .copied()
                         .unwrap_or(0);
+                    let look = after.as_ref().and_then(|k| saved_look(link, k));
+                    settings.look = look.cloned();
                     if let Some(t) = settings.tap.take() {
                         save_taps(t, &mut pb, &mut settings, link);
                     }
@@ -1176,6 +1293,7 @@ fn ingest(
             EngineEvent::Cover(key, cover) => {
                 let shown = cover.map(|c| ShownCover {
                     aspect: c.width as f32 / c.height.max(1) as f32,
+                    thumb: shapes::Thumb::new(c.width, c.height, &c.rgba),
                     image: images.add(visual_image(c.width, c.height, c.rgba)),
                     palettes: c.palettes,
                     since: now,
@@ -1531,34 +1649,20 @@ fn input(
         let m = if settings.reduced_motion { "on" } else { "off" };
         flash(&mut settings, format!("Reduced motion {m}"), FLASH);
     }
-    let (v, c) = (
-        keys.just_pressed(KeyCode::KeyV),
-        keys.just_pressed(KeyCode::KeyC),
-    );
-    if v || c {
-        if v {
-            settings.style.preset = next_of(&Preset::ALL, settings.style.preset);
-        }
-        if c {
-            settings.style.theme = next_of(&Theme::ALL, settings.style.theme);
-        }
-        if let Ok(l) = link.0.lock() {
-            pb.restyle(None, &settings.style, &l);
-        }
+    let change = [KeyCode::KeyV, KeyCode::KeyC, KeyCode::KeyF].map(|k| keys.just_pressed(k));
+    let own = keys.just_pressed(KeyCode::KeyD);
+    if (own || change.contains(&true))
+        && let Ok(mut l) = link.0.lock()
+    {
+        change_look(change, own, shift, &mut pb, &mut settings, &mut l);
         if let Some(h) = &mut home {
-            h.save_session(&settings.style, settings.party);
+            h.save_session(&settings);
         }
-        let msg = format!(
-            "Style: {} · Colours: {}",
-            settings.style.preset.label(),
-            settings.style.theme.label()
-        );
-        flash(&mut settings, msg, FLASH);
     }
     if keys.just_pressed(KeyCode::KeyB) {
         settings.party = !settings.party;
         if let Some(h) = &mut home {
-            h.save_session(&settings.style, settings.party);
+            h.save_session(&settings);
         }
         let m = if settings.party { "on" } else { "off" };
         flash(&mut settings, format!("Party mode {m}"), FLASH);
@@ -1587,6 +1691,55 @@ fn input(
     if keys.just_pressed(KeyCode::KeyS) {
         send(PlayerCommand::SwapNext);
     }
+}
+
+/// V, C and F change the look of all songs, or only of this one when it has
+/// its own or Shift is held. D gives this song its own look or takes it away.
+fn change_look(
+    [style, colours, font]: [bool; 3],
+    own: bool,
+    shift: bool,
+    pb: &mut Playback,
+    settings: &mut Settings,
+    link: &mut EngineLink,
+) {
+    let track = pb.clock.track().cloned();
+    let (mut now, mut lettering) = settings.effective();
+    if style {
+        now.preset = next_of(&Preset::ALL, now.preset);
+    }
+    if colours {
+        now.theme = next_of(&Theme::ALL, now.theme);
+    }
+    if font {
+        lettering = next_of(&Lettering::ALL, lettering);
+    }
+    let had = settings.look.is_some();
+    let (Some(track), Some(looks), true) = (track, &mut link.looks, own || shift || had) else {
+        if own || shift {
+            let msg = "Play a song first to give it its own look";
+            return flash(settings, msg.into(), FLASH);
+        }
+        settings.style = now;
+        settings.lettering = lettering;
+        pb.restyle(None, &settings.style, link);
+        return flash(settings, settings.effective_label(), FLASH);
+    };
+    settings.look = (!own || !had).then(|| SongLook {
+        preset: now.preset,
+        theme: now.theme,
+        lettering,
+        title: track.title.clone(),
+        artists: track.artist_line(),
+    });
+    looks.set(track.key.to_string(), settings.look.clone());
+    pb.restyle(Some(&track.key), &settings.style, link);
+    let what = match settings.look {
+        Some(_) => "Own look, saved for this song",
+        None => "Same look as other songs again",
+    };
+    let msg = format!("{what}: {}", settings.effective_label());
+    flash(settings, msg, Duration::from_secs(3));
 }
 
 type TextQ<'w, 's> = Query<
@@ -1643,15 +1796,19 @@ type CamQ<'w, 's> = Query<
     (Without<PoolText>, Without<PoolRect>, Without<OverlayText>),
 >;
 
+#[allow(clippy::too_many_arguments)]
 fn apply(
     frame: &Frame,
-    cover: Option<&Handle<Image>>,
+    cover: Option<&ShownCover>,
     pool: &Pool,
     faces: &Faces,
     texts: &mut TextQ,
     spans: &mut SpanQ,
     rects: &mut RectQ,
+    painter: &mut shapes::Painter,
 ) {
+    painter.paint(frame, pool, cover.and_then(|c| c.thumb.as_ref()));
+    let cover = cover.map(|c| &c.image);
     for (i, (root, kids)) in pool.texts.iter().enumerate() {
         let Ok((mut text, mut font, mut tcolor, mut tf, mut vis, mut measured)) =
             texts.get_mut(*root)
@@ -1689,10 +1846,7 @@ fn apply(
             font.font_size = size;
         }
         let face = &faces.0[item.face as usize];
-        let weight = match item.face {
-            Face::Hand => FontWeight::BOLD,
-            _ => FontWeight::NORMAL,
-        };
+        let weight = weight(item.face);
         if font.font != *face {
             font.font = face.clone();
             font.weight = weight;
@@ -1794,6 +1948,75 @@ fn local_time() -> String {
     format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
 }
 
+/// The display with the word that leads from one song to the next.
+struct Place {
+    vp: Viewport,
+    centre: (f32, f32),
+    /// The whole canvas: left, bottom, right, top.
+    area: [f32; 4],
+}
+
+impl Place {
+    fn alone(vp: Viewport) -> Self {
+        let (w, h) = (vp.width / 2.0, vp.height / 2.0);
+        Self {
+            vp,
+            centre: (0.0, 0.0),
+            area: [-w, -h, w, h],
+        }
+    }
+
+    fn of(topo: &DisplayTopology) -> Self {
+        let mut area = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+        for (i, d) in topo.displays().iter().enumerate() {
+            let (x, y) = topo.world_center(i);
+            let (w, h) = (d.bounds.w / 2.0, d.bounds.h / 2.0);
+            area = [
+                area[0].min(x - w),
+                area[1].min(y - h),
+                area[2].max(x + w),
+                area[3].max(y + h),
+            ];
+        }
+        let b = topo.displays()[topo.primary()].bounds;
+        Self {
+            vp: Viewport {
+                width: b.w,
+                height: b.h,
+            },
+            centre: topo.world_center(topo.primary()),
+            area,
+        }
+    }
+}
+
+/// The songs before and after a change.
+struct Between<'a> {
+    next: Option<&'a Timeline>,
+    /// The current song came out of the last word of the one before.
+    arrived: bool,
+}
+
+impl<'a> Between<'a> {
+    fn apply(
+        &self,
+        frame: Frame<'a>,
+        tl: &'a Timeline,
+        pos: u64,
+        place: &Place,
+        opts: ComposeOptions,
+    ) -> Frame<'a> {
+        let Place { vp, centre, area } = *place;
+        match self.next {
+            Some(n) if !self.arrived => {
+                compose::hand_off(frame, tl, n, pos, vp, centre, area, opts)
+            }
+            _ if self.arrived => compose::arrive(frame, tl, pos, vp, centre, area, opts),
+            _ => frame,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw(
     pb: Res<Playback>,
@@ -1809,6 +2032,9 @@ fn draw(
     visual: Option<Res<Visual>>,
     faces: Res<Faces>,
     mut paper: ResMut<Paper>,
+    mut painter: shapes::Painter,
+    // The song that the last word turned into.
+    mut handed: Local<Option<TrackKey>>,
 ) {
     paper.0 = 0.0;
     let dt_ms = time.delta_secs() * 1000.0;
@@ -1844,25 +2070,32 @@ fn draw(
     let audio = pb.audio.levels();
     let track = pb.clock.track();
     let shown = track.and_then(|t| pb.covers.get(&t.key));
+    let untouched = track
+        .and_then(|t| t.art.as_deref())
+        .is_some_and(spotvisual_engine::cover::is_spotifys);
     let cover = match shown {
         Some(c) => c.as_ref().map(|c| CoverArt {
             aspect: c.aspect,
             alpha: (now.saturating_duration_since(c.since).as_secs_f32() / 0.5).min(1.0),
+            untouched,
         }),
         None => track
             .filter(|t| pb.covers_asked.contains(&t.key))
             .map(|_| CoverArt {
                 aspect: 1.0,
                 alpha: 0.0,
+                untouched,
             }),
     };
-    let image = shown.and_then(Option::as_ref).map(|c| &c.image);
+    let image = shown.and_then(Option::as_ref);
+    let lettering = settings.effective().1;
     let base_opts = |p: &DisplayProfile| ComposeOptions {
         cover,
         party: settings.party,
         reduced_motion: settings.reduced_motion || p.reduced_motion,
         palette_shift: p.palette_shift,
         audio,
+        lettering,
     };
     let stale = pb.clock.is_stale(now);
     let tapping = settings
@@ -1899,6 +2132,25 @@ fn draw(
     };
     let leave = (1.0 - away / CLOCK_FADE_S).min(1.0);
     let lyrics_on = !stale && tapping.is_none() && away <= CLOCK_FADE_S;
+    // The next song, when the last word can turn into its first one.
+    let next = timeline.as_ref().and_then(|tl| {
+        let next = pb.timelines.get(&pb.queue.tracks.first()?.key)?;
+        compose::can_hand_off(tl, next).then_some(next)
+    });
+    let arrived = handed.is_some() && handed.as_ref() == pb.clock.track_key();
+    if let (Some(tl), Some(p)) = (
+        &timeline,
+        pb.clock.lyric_position_ms(now, settings.total_offset()),
+    ) {
+        let leading = next.filter(|_| p + compose::HANDOFF_MS >= tl.duration_ms);
+        if let Some(n) = leading {
+            *handed = Some(n.track_key.clone());
+        } else if !arrived || p >= compose::ARRIVAL_MS {
+            *handed = None;
+        }
+    }
+    let next = next.map(Arc::as_ref);
+    let between = Between { next, arrived };
 
     // Shared canvas: compose once in world space.
     if let Some(topo) = &st.topology {
@@ -1906,7 +2158,8 @@ fn draw(
         let frame = match (&timeline, pos) {
             (Some(tl), Some(p)) if lyrics_on => {
                 let opts = base_opts(&DisplayProfile::default());
-                let mut f = compose::compose_canvas(tl, p, topo, opts);
+                let f = compose::compose_canvas(tl, p, topo, opts);
+                let mut f = between.apply(f, tl, p, &Place::of(topo), opts);
                 f.dim(leave);
                 f
             }
@@ -1937,6 +2190,7 @@ fn draw(
             &mut texts,
             &mut spans,
             &mut rects,
+            &mut painter,
         );
         for (i, s) in st.stages.iter().enumerate() {
             let Some(d) = topo.displays().get(i) else {
@@ -1972,7 +2226,9 @@ fn draw(
             .lyric_position_ms(now, settings.total_offset() + s.profile.offset_ms);
         let frame = match (&timeline, pos) {
             (Some(tl), Some(p)) if lyrics_on => {
-                let mut f = compose::compose(tl, p, vp, base_opts(&s.profile));
+                let opts = base_opts(&s.profile);
+                let f = compose::compose(tl, p, vp, opts);
+                let mut f = between.apply(f, tl, p, &Place::alone(vp), opts);
                 f.dim(leave);
                 f
             }
@@ -1988,6 +2244,7 @@ fn draw(
             &mut texts,
             &mut spans,
             &mut rects,
+            &mut painter,
         );
         if let Ok((mut cam, mut tf, mut proj)) = cams.get_mut(s.camera) {
             cam.clear_color = ClearColorConfig::Custom(color(frame.background));
@@ -2000,18 +2257,22 @@ fn draw(
 }
 
 /// Apply [`Measured`]: uses the text layout Bevy measured this frame.
+#[allow(clippy::type_complexity)]
 fn apply_measured(
     mut texts: Query<
         (&Measured, &TextLayoutInfo, &Transform, &mut GlobalTransform),
-        With<PoolText>,
+        (With<PoolText>, Without<PoolRect>),
     >,
-    mut markers: Query<&mut Sprite, With<PoolRect>>,
+    mut markers: Query<(&Transform, &mut GlobalTransform), With<PoolRect>>,
 ) {
     for (m, info, tf, mut gt) in &mut texts {
         let size = info.size / info.scale_factor.max(1e-3);
-        if let Some(mut sprite) = m.marker.and_then(|e| markers.get_mut(e).ok()) {
-            // Side padding like a marker stroke that overshoots the word.
-            sprite.custom_size = Some(size + Vec2::new(size.y * 0.4, size.y * 0.06));
+        if let Some((mtf, mut mgt)) = m.marker.and_then(|e| markers.get_mut(e).ok()) {
+            // Side padding like a marker stroke that overshoots the word. The
+            // sprite is 1x1: a new sprite size would be a frame late here.
+            let size = size + Vec2::new(size.y * 0.4, size.y * 0.06);
+            *mgt =
+                GlobalTransform::from(mtf.mul_transform(Transform::from_scale(size.extend(1.0))));
         }
         // Section 0 is the root text, section 1 the first child span. A span
         // has several runs when its characters come from different scripts.
@@ -2471,6 +2732,10 @@ mod tests {
                     save: taps_tx,
                 }),
                 covers: Some(covers_tx),
+                looks: Some(Saved {
+                    saved: HashMap::new(),
+                    save: std::sync::mpsc::channel().0,
+                }),
                 ..idle_link()
             };
             let cfg = test_config(timer);
@@ -2583,6 +2848,7 @@ mod tests {
             exit_after: None,
             lyrics_matches: false,
             style: PlannerConfig::default(),
+            lettering: Lettering::default(),
             keep_awake: true,
             sleep_timer_min,
             party: false,
@@ -2739,8 +3005,48 @@ mod tests {
             ..Default::default()
         };
         let flash = &s.settings().flash;
-        assert_eq!(flash.as_ref().unwrap().0, "Style: Calm · Colours: Dark");
+        assert_eq!(flash.as_ref().unwrap().0, "Calm · Dark · Inter Display");
         assert_eq!(s.timeline().config_hash, want.hash());
+    }
+
+    #[test]
+    fn a_song_can_have_its_own_look() {
+        use KeyCode::{KeyC, KeyD, KeyF, KeyV, ShiftLeft};
+        let mut s = Session::new(0);
+        let theme = |s: &Session| s.settings().effective().0.theme;
+        s.press(&[ShiftLeft, KeyC]);
+        assert_eq!(
+            (theme(&s), s.settings().style.theme),
+            (Theme::Dark, Theme::Vivid)
+        );
+        // From now on the plain keys change this song only.
+        s.press(&[KeyV]);
+        s.press(&[KeyF]);
+        let (style, font) = s.settings().effective();
+        assert_eq!((style.preset, font), (Preset::Calm, Lettering::Anton));
+        assert_eq!(s.settings().style, PlannerConfig::default());
+        assert_eq!(s.settings().lettering, Lettering::Inter);
+        assert_eq!(s.timeline().config_hash, style.hash());
+
+        // Another song looks like all others; this one keeps its look.
+        let first = s.track.clone();
+        s.track.key = TrackKey::new("demo", "other");
+        s.play(0, true);
+        assert!(s.settings().look.is_none());
+        s.track = first;
+        s.play(0, true);
+        assert_eq!(s.settings().effective().0, style);
+        assert_eq!(s.settings().look.as_ref().unwrap().title, s.track.title);
+
+        // D takes the look away, and gives a new one like the others.
+        s.press(&[KeyD]);
+        assert!(s.settings().look.is_none());
+        assert_eq!(s.timeline().config_hash, PlannerConfig::default().hash());
+        s.press(&[KeyD]);
+        assert_eq!(s.settings().look.as_ref().unwrap().preset, Preset::Adaptive);
+        s.press(&[KeyD]);
+        s.press(&[KeyF]);
+        assert_eq!(s.settings().lettering, Lettering::Anton);
     }
 
     #[test]

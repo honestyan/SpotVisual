@@ -89,6 +89,7 @@ pub(crate) fn draw(
     mut texts: TextQ,
     mut spans: SpanQ,
     mut rects: RectQ,
+    mut painter: crate::shapes::Painter,
 ) {
     let Some(mut preview) = preview else { return };
     let preview = &mut *preview;
@@ -157,6 +158,7 @@ pub(crate) fn draw(
     let opts = ComposeOptions {
         reduced_motion: choices.reduced_motion,
         party: choices.party,
+        lettering: choices.lettering,
         ..default()
     };
     let across = (choices.layout == LayoutMode::SharedCanvas && lit.len() > 1)
@@ -184,6 +186,7 @@ pub(crate) fn draw(
         &mut texts,
         &mut spans,
         &mut rects,
+        &mut painter,
     );
     // MilkDrop shows through behind the words.
     let background = match choices.visual {

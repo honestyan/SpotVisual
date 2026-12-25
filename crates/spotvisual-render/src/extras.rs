@@ -70,6 +70,7 @@ pub(crate) fn remote_input(
         return;
     }
     *told = Some(Instant::now());
+    let style = settings.effective().0;
     let track = pb.clock.track();
     let next = pb.queue.tracks.first();
     let state = RemoteState {
@@ -77,8 +78,8 @@ pub(crate) fn remote_input(
         artists: track.map(|t| t.artist_line()).unwrap_or_default(),
         next: next.map(song_name).unwrap_or_default(),
         playing: pb.clock.is_playing(),
-        style: settings.style.preset.label().into(),
-        colours: settings.style.theme.label().into(),
+        style: style.preset.label().into(),
+        colours: style.theme.label().into(),
         party: settings.party,
         sleep: match settings.timer.ends {
             None => "Off".into(),

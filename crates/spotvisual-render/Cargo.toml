@@ -11,9 +11,14 @@ rust-version.workspace = true
 spotvisual-core.workspace = true
 spotvisual-engine.workspace = true
 spotvisual-projectm.workspace = true
+serde.workspace = true
 tracing.workspace = true
 libc = "0.2" # local time; already in the tree
 qrcodegen = "1.8"
+# Letters as shapes, for text in space and letters that act.
+lyon_tessellation = "1.0"
+parley = { version = "0.11", default-features = false } # already in the tree through Bevy
+skrifa = "0.44" # already in the tree through Bevy
 bevy = { workspace = true, features = [
     "std",
     "default_app",

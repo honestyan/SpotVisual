@@ -19,6 +19,7 @@ use bevy::text::EditableText;
 use bevy::ui::{InteractionDisabled, Pressed};
 use bevy::ui_widgets::{Button as UiButton, TextInput};
 use bevy::window::{Monitor, PrimaryWindow};
+use spotvisual_core::compose::Lettering;
 use spotvisual_core::planner::{Amount, EffectKind, Preset, Theme};
 
 const BG: Color = Color::srgb(0.047, 0.047, 0.075);
@@ -75,6 +76,7 @@ struct Kit {
     bold: Handle<Font>,
     icons: Handle<Font>,
     display: Handle<Font>,
+    faces: Vec<bevy::text::FontSource>,
     logo: Handle<Image>,
     spotify: Handle<Image>,
     hybrid: Handle<Image>,
@@ -134,6 +136,7 @@ enum When {
     UpdateOut,
     Message,
     NoMilkdrop,
+    HasLooks,
 }
 /// A page that can be longer than the window.
 #[derive(Component)]
@@ -146,6 +149,9 @@ pub(crate) struct ScreenBox(pub usize);
 /// A list with a line for each monitor.
 #[derive(Component)]
 struct ScreenList;
+/// A list with a line for each song that has its own look.
+#[derive(Component)]
+struct LookList;
 /// The monitors of the live preview.
 #[derive(Component)]
 struct PreviewBox;
@@ -169,6 +175,7 @@ pub(crate) fn plugin(app: &mut App) {
         (
             fit_window,
             refresh_screens,
+            refresh_looks,
             refresh_preview,
             refresh,
             scroll,
@@ -646,6 +653,7 @@ fn spawn(
     mut home: ResMut<Home>,
     shell: Res<Shell>,
     font: Res<crate::FontHandle>,
+    faces: Res<crate::Faces>,
     mut fonts: ResMut<Assets<Font>>,
     mut images: ResMut<Assets<Image>>,
 ) {
@@ -656,6 +664,7 @@ fn spawn(
         bold: fonts.add(Font::from_bytes(BOLD_FONT.to_vec())),
         icons: fonts.add(Font::from_bytes(ICON_FONT.to_vec())),
         display: font.0.clone(),
+        faces: faces.0.to_vec(),
         logo: images.add(picture(LOGO)),
         spotify: images.add(picture(SPOTIFY)),
         hybrid: images.add(picture(HYBRID)),
@@ -1101,7 +1110,34 @@ impl Kit {
                             self.button(r, Action::Colours(v), Look::Tile, "", v.label());
                         }
                     });
+                    c.spawn(wrap(10.0)).with_children(|r| {
+                        r.spawn(label("Font", 17.0, TEXT));
+                        for v in Lettering::ALL {
+                            press(r, Action::Font(v), Look::Tile, pad(18.0, 9.0), |b| {
+                                let font = TextFont {
+                                    font: self.faces[v.face() as usize].clone(),
+                                    font_size: FontSize::Px(19.0),
+                                    weight: crate::weight(v.face()),
+                                    ..default()
+                                };
+                                b.spawn((
+                                    Text::new(v.label()),
+                                    font,
+                                    TextColor(TEXT),
+                                    TextLayout::no_wrap(),
+                                ));
+                            });
+                        }
+                    });
                 });
+                let songs = Node {
+                    display: Display::None,
+                    ..full()
+                };
+                self.card(p, songs, icon::MUSIC, "Songs with their own look", |c| {
+                    c.spawn((LookList, column(8.0)));
+                })
+                .insert(When::HasLooks);
                 self.card(p, full(), icon::LAYERS, "Mix", |c| {
                     c.spawn(label(
                         "For Adaptive, Calm and Club: click an effect for more of it, again to \
@@ -1429,6 +1465,44 @@ fn ui_size(node: &ComputedNode) -> Vec2 {
 
 fn is_laptop(name: &str) -> bool {
     ["eDP", "LVDS", "DSI"].iter().any(|p| name.starts_with(p))
+}
+
+fn refresh_looks(
+    home: Res<Home>,
+    kit: Option<Res<Kit>>,
+    lists: Query<Entity, With<LookList>>,
+    mut built: Local<Vec<(String, crate::SongLook)>>,
+    mut commands: Commands,
+) {
+    let Some(kit) = kit.filter(|_| *built != home.looks) else {
+        return;
+    };
+    built.clone_from(&home.looks);
+    for list in &lists {
+        commands
+            .entity(list)
+            .despawn_related::<Children>()
+            .with_children(|l| {
+                for (i, (_, look)) in built.iter().enumerate() {
+                    l.spawn(Node {
+                        justify_content: JustifyContent::SpaceBetween,
+                        ..row(16.0)
+                    })
+                    .with_children(|r| {
+                        r.spawn(column(3.0)).with_children(|c| {
+                            let name = match look.artists.as_str() {
+                                "" => look.title.clone(),
+                                a => format!("{} — {a}", look.title),
+                            };
+                            c.spawn(label(name, 17.0, TEXT));
+                            let what = crate::look_label(look.preset, look.theme, look.lettering);
+                            c.spawn(label(what, 14.0, MUTED));
+                        });
+                        kit.button(r, Action::ForgetLook(i), Look::Plain, "", "Forget");
+                    });
+                }
+            });
+    }
 }
 
 /// Keep the maps and lists in line with the attached monitors.
@@ -1851,6 +1925,7 @@ fn is_shown(when: When, home: &Home, status: &HomeStatus) -> bool {
         When::UpdateOut => status.update.is_some(),
         When::Message => home.message.is_some() || status.notice.is_some(),
         When::NoMilkdrop => !status.projectm_available,
+        When::HasLooks => !home.looks.is_empty(),
     }
 }
 
@@ -1876,6 +1951,7 @@ fn button_state(action: Action, home: &Home, status: &HomeStatus) -> (bool, bool
         Action::CheckUpdates => (true, c.check_updates),
         Action::Style(p) => (true, c.preset == p),
         Action::Colours(t) => (true, c.theme == t),
+        Action::Font(f) => (true, c.lettering == f),
         Action::Mix(k) => (c.preset.is_mixed(), c.mix.get(k) == Amount::More),
         Action::Sleep(m) => (true, c.sleep_timer_min == m),
         Action::Timing(ms) => (true, c.spotify_offset_ms == ms),
