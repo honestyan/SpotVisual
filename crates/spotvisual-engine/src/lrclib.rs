@@ -28,6 +28,10 @@ pub struct Lrclib {
 struct Record {
     id: u64,
     #[serde(default)]
+    track_name: String,
+    #[serde(default)]
+    artist_name: String,
+    #[serde(default)]
     instrumental: bool,
     synced_lyrics: Option<String>,
     duration: Option<f64>,
@@ -135,7 +139,50 @@ impl Lrclib {
     }
 }
 
+/// Letters and digits in lower case, words separated by one space, without
+/// "(feat. ...)" and the like.
+fn plain(name: &str) -> String {
+    let words: String = name
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    let words: Vec<_> = words.split_whitespace().collect();
+    let guest = |w: &&str| ["feat", "ft", "featuring"].contains(w);
+    let end = words.iter().skip(1).position(guest);
+    words[..end.map_or(words.len(), |i| i + 1)].join(" ")
+}
+
+/// The upload names the song of this track; "Song - Artist" counts too.
+fn same_song(r: &Record, track: &Track) -> bool {
+    let (song, artist) = (plain(&r.track_name), plain(&r.artist_name));
+    let within = |name: &str, all: &str| {
+        !name.is_empty() && all.replace(' ', "").contains(&name.replace(' ', ""))
+    };
+    let title = plain(&track.title);
+    let artists: Vec<_> = track.artists.iter().map(|a| plain(a)).collect();
+    if song.is_empty() {
+        return false;
+    }
+    (song == title
+        && artists
+            .iter()
+            .any(|a| within(&artist, a) || within(a, &artist)))
+        || (artists.contains(&song) && within(&artist, &title))
+}
+
+/// How much longer (+) or shorter (-) than the upload the track is, in seconds.
+fn extra_secs(r: &Record, track: &Track) -> f64 {
+    match (track.duration_ms, r.duration) {
+        (Some(ms), Some(d)) => ms as f64 / 1000.0 - d,
+        _ => 0.0,
+    }
+}
+
 fn into_lyrics(r: Record, duration_ms: Option<u64>) -> Result<TimedLyrics, LyricsError> {
+    // A longer video must not stretch the last line to its end.
+    let song = r.duration.map(|d| (d * 1000.0) as u64 + 3_000);
+    let duration_ms = duration_ms.map(|v| v.min(song.unwrap_or(v)));
     if r.instrumental {
         return Ok(TimedLyrics::instrumental(format!("lrclib-{}", r.id)));
     }
@@ -193,7 +240,10 @@ impl Lrclib {
         }
     }
 
-    /// Synced uploads whose length fits the track, word-synced first.
+    /// Synced uploads whose length fits the track, word-synced first. When
+    /// there are none, uploads of the same song under slightly other names;
+    /// for a video (no album) also of another length, closest first, because
+    /// videos have intros and credits.
     async fn search(&self, track: &Track) -> Result<Vec<Record>, LyricsError> {
         let artist = track.artists.first().ok_or(LyricsError::NotFound)?;
         let q = [
@@ -201,15 +251,29 @@ impl Lrclib {
             ("artist_name", artist.clone()),
         ];
         let hits: Vec<Record> = self.fetch("/api/search", &q).await?.unwrap_or_default();
-        let fits = |r: &Record| match (track.duration_ms, r.duration) {
-            (Some(ms), Some(d)) => (ms as f64 / 1000.0 - d).abs() <= 3.0,
-            _ => true,
-        };
-        let mut hits: Vec<Record> = hits
-            .into_iter()
-            .filter(|r| r.synced_lyrics.is_some() && fits(r))
-            .collect();
-        hits.sort_by_cached_key(|r| !has_words(r)); // stable: keeps LRCLIB's order
+        let fits = |r: &Record| extra_secs(r, track).abs() <= 3.0;
+        let synced = hits.into_iter().filter(|r| r.synced_lyrics.is_some());
+        let (mut hits, others): (Vec<Record>, Vec<Record>) = synced.partition(fits);
+        if hits.is_empty() {
+            let q = [("q", format!("{} {}", plain(artist), plain(&track.title)))];
+            let more: Vec<Record> = self.fetch("/api/search", &q).await?.unwrap_or_default();
+            hits = others;
+            for r in more {
+                if r.synced_lyrics.is_some() && !hits.iter().any(|h| h.id == r.id) {
+                    hits.push(r);
+                }
+            }
+            let video = track.album.is_none();
+            hits.retain(|r| {
+                let long = video && (-20.0..=180.0).contains(&extra_secs(r, track));
+                (fits(r) || long) && same_song(r, track)
+            });
+        }
+        // Stable: keeps LRCLIB's order among equals.
+        hits.sort_by_cached_key(|r| {
+            let far = (extra_secs(r, track).abs() / 5.0) as u64;
+            (far, !has_words(r))
+        });
         Ok(hits)
     }
 
@@ -325,6 +389,8 @@ mod tests {
     fn lyricsfile_gives_exact_word_times() {
         let r = Record {
             id: 5,
+            track_name: "Night Drive".into(),
+            artist_name: "Test Band".into(),
             instrumental: false,
             synced_lyrics: Some(LRC.into()),
             duration: Some(30.0),
@@ -457,6 +523,62 @@ mod tests {
             .await;
         let l = Lrclib::new(server.uri()).lyrics(&track()).await.unwrap();
         assert_eq!(l.lines.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_video_gets_the_song_of_the_nearest_length() {
+        let server = MockServer::start().await;
+        let song = |id: u32, title: &str, artist: &str, secs: f64| {
+            serde_json::json!({"id": id, "trackName": title, "artistName": artist,
+                "syncedLyrics": LRC, "duration": secs})
+        };
+        Mock::given(path("/api/search"))
+            .and(query_param("track_name", "Night Drive (feat. Guest)"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([])))
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/search"))
+            .and(query_param("q", "test band night drive"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                song(1, "Night Drive Home", "Test Band", 95.0),
+                song(2, "Night Drive", "Other People", 95.0),
+                song(3, "Night Drive", "Test Band", 30.0),
+                song(4, "Night Drive", "Test Band & Guest", 70.0),
+                song(5, "Night Drive", "Test Band", 400.0),
+            ])))
+            .mount(&server)
+            .await;
+        let l = Lrclib::new(server.uri());
+        let mut t = track();
+        t.title = "Night Drive (feat. Guest)".into();
+        t.album = None;
+        t.duration_ms = Some(95_000);
+        let ids = |v: Vec<Record>| v.iter().map(|r| r.id).collect::<Vec<_>>();
+        assert_eq!(ids(l.search(&t).await.unwrap()), [4, 3]);
+        let found = l.lyrics(&t).await.unwrap();
+        assert!(found.lines.last().unwrap().end_ms <= 73_000);
+        // A song from an album must have the length of the song.
+        t.album = Some("Roads".into());
+        assert!(l.search(&t).await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn names_of_the_same_song() {
+        let same = |song: &str, artist: &str, title: &str, by: &str| {
+            let r: Record = serde_json::from_value(
+                serde_json::json!({"id": 1, "trackName": song, "artistName": artist}),
+            )
+            .unwrap();
+            let mut t = track();
+            (t.title, t.artists) = (title.into(), vec![by.into()]);
+            same_song(&r, &t)
+        };
+        assert!(same("Night Drive", "Test Band", "night drive", "TestBand"));
+        assert!(same("Night Drive", "Test Band", "Test Band", "Night Drive"));
+        assert!(same("夜の街", "東", "夜の街", "東"));
+        assert!(!same("Night", "Test Band", "Night Drive", "Test Band"));
+        assert!(!same("Night Drive", "", "Night Drive", "Test Band"));
+        assert!(!same("!!!", "Test Band", "???", "Test Band"));
     }
 
     #[tokio::test]
