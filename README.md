@@ -19,9 +19,17 @@ SpotVisual is a native Rust desktop app. It is made for Linux and also builds fo
 <td align="center"><img src="docs/media/party.png" alt="Large lyrics in the colour of one singer, with the next song in the corner"><br><sub><b>Party mode</b>, with a colour for each singer of a duet</sub></td>
 <td align="center"><img src="docs/media/clock.png" alt="Album cover, a large clock, the song title and the artist"><br><sub><b>Clock</b> while the music is paused</sub></td>
 </tr>
+<tr>
+<td align="center"><img src="docs/media/3d.gif" alt="Two scenes side by side: a tunnel with lyrics on its walls, and a street between buildings made of lyrics"><br><sub><b>3D tunnel and 3D city</b>, built from the words of the song</sub></td>
+<td align="center"><img src="docs/media/word-pictures.gif" alt="The word FIRE burns, the word FALL drops, the word STARS lights up"><br><sub><b>Word pictures</b>: fire burns, fall falls, stars light up</sub></td>
+</tr>
+<tr>
+<td align="center"><img src="docs/media/new-styles.gif" alt="Four styles: comic, cut-out letters, departure board, arcade"><br><sub><b>Comic, cut-out letters, departure board, arcade</b></sub></td>
+<td align="center"><img src="docs/media/ending.png" alt="Album cover drawn with all the words of the song, next to the title and the artist"><br><sub><b>Ending</b>: the words of the song form the album cover</sub></td>
+</tr>
 </table>
 
-<sub>Recorded with original lyrics and a cover drawn for this page, at about 9 fps; the app itself renders at 60 fps. The first three clips come from real monitors, the other pictures from a virtual one.</sub>
+<sub>Recorded with original lyrics and a cover drawn for this page, at about 9 fps; the app itself renders at 60 fps. The first three clips come from real monitors, the others from a virtual one.</sub>
 
 > **Name:** SpotVisual is a private working name. Spotify's branding rules do not allow app names that begin with "Spot". Pick a compliant name before you register a Spotify OAuth app or distribute anything that connects to Spotify. SpotVisual is not affiliated with or endorsed by Spotify.
 
@@ -30,7 +38,8 @@ SpotVisual is a native Rust desktop app. It is made for Linux and also builds fo
 | Area | State |
 |---|---|
 | Offline demo (3 original songs + 1 instrumental, synthesized audio) | ✅ works, no network or credentials |
-| Styles (adaptive, calm, club, karaoke, magazine match cut, typewriter, neon, film credits, handwritten) and colour themes (vivid, dark, mono, album cover) | ✅ unit-tested and checked in screenshots; album covers and their colours checked with a local cover, not yet with a real Spotify one |
+| Styles (adaptive, calm, club, karaoke, magazine match cut, typewriter, neon, film credits, handwritten, 3D tunnel, 3D city, comic, cut-out letters, departure board, arcade) and colour themes (vivid, dark, mono, album cover) | ✅ unit-tested and checked in screenshots; album covers and their colours checked with a local cover, not yet with a real Spotify one |
+| Word pictures, own look per song, fonts, change from song to song, ending made of words | ✅ unit-tested and checked in screenshots on virtual monitors with local songs; not yet watched in a real Spotify session |
 | Japanese, Korean and Chinese lyrics | ✅ word splitting unit-tested, every new style checked in screenshots |
 | Tap to sync, song offset, on-screen help, sleep timer | ✅ unit-tested and tried with simulated key presses |
 | Keep the screen on while playing | ✅ checked on GNOME (inhibitor taken and released); other desktops untested |
@@ -115,7 +124,7 @@ install -m 0755 target/release/spotvisual ~/.local/bin/
 Run `spotvisual` with no arguments (or use the SpotVisual entry in the app menu) to open the home screen:
 
 * **Overview:** a live preview of your style, colours and screens, drawn by the same renderer as the visuals; what to show (lyrics, or with projectM installed lyrics over MilkDrop or MilkDrop alone); which screens to use; and what to follow. *Preview* plays the built-in demo with your settings.
-* **Visual styles:** style, colours and effect mix (see [Styles and colours](#styles-and-colours)).
+* **Visual styles:** style, colours, font and effect mix, and the list of songs with [their own look](#a-look-for-each-song) (see [Styles and colours](#styles-and-colours)).
 * **Displays:** one screen, one picture across all of them, or a separate picture on each, and a map to arrange them (see [Arranging screens](#arranging-screens)).
 * **Playback sources:** the Spotify login, [other players](#other-media-players-mpris) and a [local playlist](#local-playlists).
 * **Settings:** fullscreen, [party mode](#party-mode), reduced motion, the [phone remote](#phone-remote), the [sleep timer](#screen-and-sleep-timer), lyrics timing for Spotify and *Check for updates*. With that one on, SpotVisual asks GitHub for the latest version number when the home screen opens, and shows a button to its page if it is newer. It never downloads or installs anything. You can also set `check = false` under `[updates]`.
@@ -172,6 +181,9 @@ spotvisual bench [--iterations 200]          # procedural planning benchmark
 | R | toggle reduced motion |
 | V | next style; also saved as the home-screen choice |
 | C | next colours; also saved as the home-screen choice |
+| F | next font; also saved as the home-screen choice |
+| Shift + V / C / F | the same, but for this song only (see [A look for each song](#a-look-for-each-song)) |
+| D | give this song its own look, or take it away |
 | B | [party mode](#party-mode) on or off |
 | M | [phone remote](#phone-remote): show its QR code |
 | L | Spotify and other players: use the next lyrics match for this track (remembered) |
@@ -193,13 +205,29 @@ Pick a **Style** and **Colours** on the home screen, press **V** and **C** durin
 * `neon`: a sign whose tubes light up word by word.
 * `credits` ("Film credits"): the whole song on one slow roll, with the sung line in the middle.
 * `handwritten`: written letter by letter on ruled paper.
+* `word_tunnel` ("3D tunnel"): the camera flies through a tunnel whose walls are the lyrics, toward the sung line.
+* `city` ("3D city"): a street at night between houses made of the song's words.
+* `comic`: panels, dots and bursts, with a new page for each line.
+* `cut_out` ("Cut-out letters"): every letter cut from another magazine.
+* `board` ("Departure board"): split flaps turn until the line is there.
+* `arcade`: the words are blocks of a pixel platform game.
 * **Mix:** for the first three styles, click an effect group under *Visual styles* on the home screen to use it more, and again to turn it off. In `config.toml`: `effects = { match_cut = "more", tunnel = "off" }` under `[visualizer]`.
 * **Duets:** when the lyrics say who sings a line, each further singer gets a text colour of their own; lines sung together keep the usual colours (see [Lyrics formats](#lyrics-formats)).
+* **Word pictures:** in the first and third style some words act out their meaning: *rain* drips, *fire* burns, *fall* drops its letters to the floor and *night* is made of stars. A short built-in list of English and Indonesian words decides this; there is no AI. Turn them off with `effects = { pictures = "off" }`.
+* **Fonts:** press **F**, choose one under *Visual styles* or set `visualizer.font`: `inter` (default), `anton`, `unbounded`, `bowlby_one`, `abril_fatface`, `alfa_slab`, `righteous`, `fredoka` or `pacifico`. Styles with letters of their own, such as neon or comic, keep those.
 * Themes: `vivid` (saturated posters), `dark` (light and neon text on dark), `mono` (black, white, grey), `album` (made from the song's cover).
 
 Each song opens with a card with its cover, title and artists when there is time before the first line, and closes with one. The cover also shows during long parts without singing. A song without synced lyrics gets a show made of its title and artists.
 
-**Album covers** come from Spotify's cover address, a cover file that a media player reports, or `cover`, `folder` or `front` (`.jpg`, `.png`) beside a local song. They are shown whole, without anything over them, and kept in memory only. No server other than `i.scdn.co` (Spotify's images) is contacted for them. Spotify's [design guidelines](https://developer.spotify.com/documentation/design) allow taking a background colour from artwork, but ask apps that show artwork to add the Spotify logo and a link back. SpotVisual does not do that yet, so settle it before you offer a build that connects to Spotify to others.
+**Album covers** come from Spotify's cover address, a cover file that a media player reports, or `cover`, `folder` or `front` (`.jpg`, `.png`) beside a local song. They are kept in memory only. Those from Spotify are always shown whole, without anything over them. No server other than `i.scdn.co` (Spotify's images) is contacted for them. Spotify's [design guidelines](https://developer.spotify.com/documentation/design) allow taking a background colour from artwork, but ask apps that show artwork to add the Spotify logo and a link back. SpotVisual does not do that yet, so settle it before you offer a build that connects to Spotify to others.
+
+**The ending:** after the last line, the words of the song fly in and form the album cover. Covers from Spotify stay whole, as its guidelines ask: there the words form a picture in the colours of the style, which then gives way to the cover itself. When the next song is ready and both have lyrics, the last word then turns into the first word of the next song.
+
+### A look for each song
+
+Press **D** during a song to give it its own style, colours and font. From then on **V**, **C** and **F** change only that song, and it looks the same each time you play it. **Shift** with one of these keys does both in one step. Press **D** again to go back to the look of all other songs. *Visual styles* on the home screen lists these songs, each with a *Forget* button. They are kept in `song-looks.toml` with their title and artists, only on your computer.
+
+### Beat
 
 The background leans slightly toward the accent colour on each beat: audio onsets for local files, sung words for Spotify (SpotVisual has no Spotify audio). It is off in reduced motion and in karaoke and match cut.
 
@@ -293,11 +321,11 @@ Cache identity: `track key + lyrics source revision + schema version + planner v
 
 ## Motion design
 
-Original effects: punch zoom, word focus, editorial highlight (three-colour spans), grapheme-safe letter focus, repetition wall (bounded tiles), geometry tunnel, motion trails (computed from time, so seeking is deterministic), gradient/invert, karaoke, magazine match cut, typewriter, neon, film credits and handwriting. Cross-screen effects: drop, rise, slide, seam span, bounce. Title and ambient scenes cover intros, gaps and tracks with no lyrics.
+Original effects: punch zoom, word focus, editorial highlight (three-colour spans), grapheme-safe letter focus, repetition wall (bounded tiles), geometry tunnel, motion trails (computed from time, so seeking is deterministic), gradient/invert, karaoke, magazine match cut, typewriter, neon, film credits, handwriting, word pictures, word tunnel, city, comic, cut-out letters, departure board and arcade. Cross-screen effects: drop, rise, slide, seam span, bounce. Title and ambient scenes cover intros, gaps and tracks with no lyrics.
 
 The planner avoids repeating either of the last two effects. It picks effects from line density, repetition, emphasis and duration. Background colour changes at most once every 700 ms and always cross-fades, so the screen never strobes. Palettes keep ≥ 4.5:1 contrast. Reduced motion turns off scale punches, trails, scrolling and travel. Audio features (RMS/onset from the local player's own PCM) only add a small, clamped scale accent and the background pulse described under Styles. SpotVisual makes no beat-sync claims.
 
-The bundled fonts are Inter, Playfair Display (match cut and film credits), Courier Prime (typewriter), Tilt Neon (neon) and Caveat (handwritten), all under SIL OFL 1.1. They are embedded in the binary. Characters they lack, such as Japanese, Korean and Chinese, come from the fonts on your system.
+The bundled fonts are Inter, Playfair Display (match cut and film credits), Courier Prime (typewriter), Tilt Neon (neon), Caveat (handwritten), Bangers (comic), Bebas Neue (departure board) and Press Start 2P (arcade), and for lyrics Anton, Unbounded, Bowlby One, Abril Fatface, Alfa Slab One, Righteous, Fredoka and Pacifico, all under SIL OFL 1.1. They are embedded in the binary. Characters they lack, such as Japanese, Korean and Chinese, come from the fonts on your system.
 
 ## Multi-monitor and the shared canvas
 
