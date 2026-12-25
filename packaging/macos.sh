@@ -42,5 +42,10 @@ plutil -lint "$APP/Info.plist"
 codesign --force --sign - "$TMP/dmg/SpotVisual.app"
 codesign --verify --strict "$TMP/dmg/SpotVisual.app"
 ln -s /Applications "$TMP/dmg/Applications"
-hdiutil create -volname SpotVisual -srcfolder "$TMP/dmg" -format UDZO -ov \
-    "$OUT/SpotVisual-$VERSION-macos-universal.dmg"
+# On the build machines this fails now and then with "Resource busy".
+for try in 1 2 3 4 5; do
+    hdiutil create -volname SpotVisual -srcfolder "$TMP/dmg" -format UDZO -ov \
+        "$OUT/SpotVisual-$VERSION-macos-universal.dmg" && break
+    [ $try -lt 5 ] || exit 1
+    sleep 10
+done
