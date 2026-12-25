@@ -152,17 +152,27 @@ fn clean_video_title(title: &str, artists: Vec<String>) -> (String, Vec<String>)
         rest = &rest[end..];
     }
     out.push_str(rest);
-    let title = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut title = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    // "Artist - Song | Album or channel"
+    if let Some((song, _)) = title.split_once(" | ")
+        && song.contains(" - ")
+    {
+        title = song.to_string();
+    }
     if let Some((artist, song)) = title.split_once(" - ")
         && !artist.trim().is_empty()
         && !song.trim().is_empty()
     {
         return (song.trim().into(), vec![artist.trim().into()]);
     }
-    // Auto-generated channels: "Artist - Topic".
+    // Channels: "Artist - Topic" (auto-generated) and "ArtistVEVO".
     let artists = artists
         .into_iter()
-        .map(|a| a.trim_end_matches(" - Topic").to_string())
+        .map(|a| {
+            let a = a.strip_suffix(" - Topic").unwrap_or(&a);
+            a.strip_suffix("VEVO").unwrap_or(a).trim().to_string()
+        })
+        .filter(|a| !a.is_empty())
         .collect();
     (title, artists)
 }
@@ -207,10 +217,12 @@ fn to_track(app: &str, props: &Props) -> Option<Track> {
     };
     let mut title = get("xesam:title").and_then(text)?;
     let mut artists = get("xesam:artist").map(texts).unwrap_or_default();
-    if is_browser(app) {
+    let album = get("xesam:album").and_then(text);
+    // With an album it is a catalog song (YouTube Music), whose title is
+    // right as it is: "Song - 2011 Remaster" names no artist.
+    if is_browser(app) && album.is_none() {
         (title, artists) = clean_video_title(&title, artists);
     }
-    let album = get("xesam:album").and_then(text);
     let art = get("mpris:artUrl").and_then(text);
     let duration_ms = get("mpris:length")
         .and_then(micros)
@@ -525,6 +537,11 @@ mod tests {
             c("Night Drive", "Test Band - Topic"),
             is("Night Drive", "Test Band")
         );
+        assert_eq!(
+            c("Test Band - Night Drive | Roads", "Some Label"),
+            is("Night Drive", "Test Band")
+        );
+        assert_eq!(c("Night Drive", "TestVEVO"), is("Night Drive", "Test"));
         // Parts of the real title stay.
         assert_eq!(c("Night Drive (Live)", "X"), is("Night Drive (Live)", "X"));
         assert_eq!(c("Night (Videotape)", "X"), is("Night (Videotape)", "X"));
