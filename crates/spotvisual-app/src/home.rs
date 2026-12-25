@@ -69,7 +69,7 @@ struct AppBackend {
     state: Arc<Mutex<State>>,
     prefs_path: PathBuf,
     /// Runs the browser login; sessions have their own runtimes.
-    rt: tokio::runtime::Runtime,
+    rt: tokio::runtime::Handle,
     projectm: bool,
 }
 
@@ -88,6 +88,7 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
         None,
     )
     .0;
+    let rt = crate::runtime()?;
     let backend = AppBackend {
         state: Arc::new(Mutex::new(State {
             cfg,
@@ -99,7 +100,7 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
             update: None,
         })),
         prefs_path,
-        rt: crate::runtime()?,
+        rt: rt.handle().clone(),
         projectm: cfg!(feature = "projectm") && spotvisual_projectm::detect().library.is_some(),
     };
     let state = backend.state.clone();
@@ -112,6 +113,8 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
     if let Some(e) = engine {
         e.stop();
     }
+    // Dropping it would wait for a name lookup that hangs.
+    rt.shutdown_timeout(Duration::from_secs(1));
     crate::drawn(failed)
 }
 
