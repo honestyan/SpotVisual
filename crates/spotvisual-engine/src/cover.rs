@@ -15,6 +15,11 @@ const SHOWN_SIDE: u32 = 800;
 /// Enough pixels for the main colours.
 const SAMPLE_SIDE: u32 = 64;
 
+/// Whether a cover comes from Spotify, which wants it shown whole and as it is.
+pub fn is_spotifys(art: &str) -> bool {
+    art.starts_with(SPOTIFY_IMAGES)
+}
+
 /// A decoded album cover.
 #[derive(Clone)]
 pub struct Cover {
