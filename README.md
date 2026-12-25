@@ -176,6 +176,7 @@ spotvisual bench [--iterations 200]          # procedural planning benchmark
 | Tab | diagnostics overlay (FPS, frame p50/p95, clock, queue readiness, displays) |
 | ← / → | visual lyrics offset −/+ 20 ms (Shift: 100 ms); the label says "earlier" or "later" |
 | Ctrl + ← / → | the same, for this song only (remembered in `song-offsets.toml`) |
+| A | the first line starts now: press it when the singing begins, for example after the intro of a music video (remembered for this song; Shift + A: undo) |
 | T | sleep timer: 15, 30, 45, 60, 90, 120 minutes, off |
 | W | tap to sync (see [below](#tap-to-sync)) |
 | R | toggle reduced motion |
@@ -390,6 +391,7 @@ At the start of each track a short notice says whether its lyrics are word-synce
 *Other players* on the home screen, or `run --provider mpris`, follows whatever plays on this computer through MPRIS, the Linux desktop's standard media interface: VLC, mpv (with its MPRIS plugin), browsers and most music players. It needs no login. A music player wins over a browser tab when both play.
 
 * **Lyrics** come from your lyrics folder first, then from LRCLIB. For that, the title, artist, album and length of each song are sent to lrclib.net. Only items with an artist and at most 15 minutes long are looked up, but a short browser video can match too. Set `online_lyrics = false` under `[mpris]` to look up nothing.
+* **YouTube Music and YouTube** work in any browser that reports what it plays, such as Chrome: start the song there, choose *Other players* here. Songs from an album match best. A music video is often longer than the song, so SpotVisual also accepts lyrics of the same song and artist with another length, the closest first. If the video has an intro, press **A** when the first line is sung; this is remembered for that video. A break in the middle of a video cannot be corrected this way, and an advertisement can confuse the timing until the song goes on.
 * **Spotify tracks** that arrive this way follow the same [policy](#spotify-policy) as Spotify mode: no lyrics unless `synchronized_visuals_authorized` is set.
 * MPRIS does not say what plays next, so lyrics load when a song starts. It gives no audio either.
 * The lyrics offset (←/→) is remembered per player.

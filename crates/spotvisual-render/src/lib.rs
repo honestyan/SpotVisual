@@ -412,8 +412,11 @@ struct Tapping {
     generation: u64,
 }
 
+/// Largest lyrics offset of a single song.
+const MAX_SONG_OFFSET_MS: i64 = 300_000;
+
 /// Every key of a session, for the on-screen help and the home screen.
-const KEYS: [(&str, &str); 20] = [
+const KEYS: [(&str, &str); 21] = [
     ("Space", "play / pause"),
     ("N / P", "next / previous song"),
     ("[ / ]", "back / forward 5 seconds"),
@@ -433,6 +436,7 @@ const KEYS: [(&str, &str); 20] = [
         "lyrics later / earlier (Shift: bigger step)",
     ),
     ("Ctrl + \u{2190} / \u{2192}", "the same, for this song only"),
+    ("A", "the first line starts now (Shift: undo)"),
     ("L", "try another lyrics match"),
     ("R", "reduced motion"),
     ("O / S", "reorder the queue"),
@@ -1609,7 +1613,13 @@ fn input(
         } else {
             settings.offset_ms
         };
-        let o = (old + change * step).clamp(-10_000, 10_000);
+        // One song may need a lot: a video can start with a long intro.
+        let most = if song_only {
+            MAX_SONG_OFFSET_MS
+        } else {
+            10_000
+        };
+        let o = (old + change * step).clamp(-most, most);
         let label = match o {
             1.. => "earlier",
             0 => "neutral",
@@ -1632,6 +1642,36 @@ fn input(
             "Lyrics offset"
         };
         let msg = format!("{what} {o:+} ms ({label}){saved}");
+        flash(&mut settings, msg, FLASH);
+    }
+    if keys.just_pressed(KeyCode::KeyA) {
+        let undo = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+        let key = pb.clock.track_key();
+        let first = key
+            .and_then(|k| pb.timelines.get(k))
+            .and_then(|tl| tl.lines.first());
+        let heard = pb.clock.lyric_position_ms(Instant::now(), 0);
+        let msg = if let (Some(key), Some(line), Some(heard)) = (key, first, heard) {
+            let o = if undo {
+                0
+            } else {
+                (line.start_ms as i64 - heard as i64 - settings.offset_ms)
+                    .clamp(-MAX_SONG_OFFSET_MS, MAX_SONG_OFFSET_MS)
+            };
+            settings.song_offset_ms = o;
+            if let Ok(mut l) = link.0.lock()
+                && let Some(songs) = &mut l.songs
+            {
+                songs.set(key.to_string(), o);
+            }
+            if undo {
+                "Lyrics start as in the song again".into()
+            } else {
+                format!("First line starts now ({o:+} ms) · saved for this song")
+            }
+        } else {
+            "This song has no timed lyrics".into()
+        };
         flash(&mut settings, msg, FLASH);
     }
     if keys.just_pressed(KeyCode::KeyT) {
@@ -2931,6 +2971,28 @@ mod tests {
         // A style change keeps the tapped times.
         s.press(&[KeyCode::KeyV]);
         assert_eq!(s.timeline().lines, tl.lines);
+    }
+
+    #[test]
+    fn the_first_line_can_start_now() {
+        let mut s = Session::new(0);
+        s.press(&[KeyCode::ArrowRight]);
+        s.press(&[KeyCode::KeyA]);
+        let start = s.timeline().lines[0].start_ms as i64;
+        let settings = s.settings();
+        let o = settings.song_offset_ms;
+        assert!(
+            (o + settings.offset_ms - start).abs() < 5_000,
+            "{o} {start}"
+        );
+        s.app.update();
+        let pb = s.app.world().resource::<Playback>();
+        let total = s.settings().total_offset();
+        let at = pb.clock.lyric_position_ms(Instant::now(), total).unwrap() as i64;
+        assert!((at - start).abs() < 500, "{at} {start}");
+        assert_eq!(s.saved.0.try_recv().unwrap(), (s.track.key.to_string(), o));
+        s.press(&[KeyCode::ShiftLeft, KeyCode::KeyA]);
+        assert_eq!(s.settings().song_offset_ms, 0);
     }
 
     #[test]
