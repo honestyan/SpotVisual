@@ -43,6 +43,7 @@ SpotVisual is a native Rust desktop app. It is made for Linux and also builds fo
 | Japanese, Korean and Chinese lyrics | ✅ word splitting unit-tested, every new style checked in screenshots |
 | Tap to sync, song offset, on-screen help, sleep timer | ✅ unit-tested and tried with simulated key presses |
 | Moving with the music (Linux) | ✅ beat detection unit-tested; timing of the picture measured with a known rhythm, sound of the whole computer read on PipeWire; not yet judged by ear |
+| Finding lyrics by text | ✅ unit-tested, and tried with the real LRCLIB and a simulated player |
 | Keep the screen on while playing | ✅ checked on GNOME (inhibitor taken and released); other desktops untested |
 | Arranging screens (position, scale, on and off) | ✅ unit-tested; dragging and the result checked on two virtual monitors, not yet on real ones |
 | Duet colours | ✅ unit-tested and checked in screenshots with a duet written for this project; not yet with a real one from LRCLIB |
@@ -189,6 +190,7 @@ spotvisual bench [--iterations 200]          # procedural planning benchmark
 | B | [party mode](#party-mode) on or off |
 | M | [phone remote](#phone-remote): show its QR code |
 | L | Spotify and other players: use the next lyrics match for this track (remembered) |
+| Shift + L | Spotify and other players: [find lyrics by text](#finding-lyrics-by-text) and pick them (remembered) |
 | Alt + ← / → | the beat comes later / earlier by 20 ms (Shift: 100 ms), for speakers that play late (see [Beat](#beat)) |
 | Space / media Play | play/pause (demo, local, other players; Spotify needs Premium) |
 | N / P, media Next / Previous | next / previous (demo, local, other players; Spotify needs Premium) |
@@ -261,6 +263,12 @@ A small web page for your phone with play, pause, skip, style, colours, party mo
 ## Tap to sync
 
 When the words of a song do not land where they are sung, time them yourself. Press **W** during a song that has synced lines. Tap **Space** each time the marked word is sung. **Backspace** starts the line again, **Delete** forgets all taps for the song, **W** saves and **Esc** leaves without saving. Lines you do not tap keep their old timing, so you can do one verse now and the rest later. The times are kept in `tapped-words.json` in the data folder, without the text of the lyrics, and are used whenever the same lyrics play again.
+
+## Finding lyrics by text
+
+When a song has no lyrics or the wrong ones, press **Shift + L**. The search starts with the artist and title as the player names them. Change the words, press **Enter** to search [LRCLIB](https://lrclib.net) again, choose with **↑** and **↓** and press **Enter** to use the lyrics. Each result shows for how long a song it was made and how far that is from yours; the closest come first. The choice is remembered for the song (**L** goes on to other matches). Your own file in the lyrics folder always wins.
+
+It works with Spotify and other players when online lyrics are on. What you type is sent to LRCLIB.
 
 ## Screen and sleep timer
 

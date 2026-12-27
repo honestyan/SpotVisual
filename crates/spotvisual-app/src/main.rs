@@ -19,7 +19,7 @@ use spotvisual_engine::local::{
     LocalLyrics, LocalPlayer, PlayerCommand, PlayerTrack, load_playlist,
 };
 use spotvisual_engine::lrclib::Lrclib;
-use spotvisual_engine::mpris::{Mpris, SongsOnly};
+use spotvisual_engine::mpris::{Mpris, NS_SPOTIFY, SongsOnly};
 use spotvisual_engine::overrides::WithOverrides;
 use spotvisual_engine::provider::{LyricsProvider, NoLyrics, PlaybackError, PlaybackProvider};
 use spotvisual_engine::remote;
@@ -769,6 +769,7 @@ fn start_mpris(cfg: &Config, view: &ViewArgs) -> Result<(RenderConfig, EngineLin
     let lyrics = Arc::new(SongsOnly {
         inner: Arc::new(WithOverrides::new(p.lyrics_dir, online)),
         spotify_authorized: cfg.spotify.synchronized_visuals_authorized,
+        picked: lrclib.clone(),
     });
     start_remote(
         cfg,
@@ -845,6 +846,7 @@ fn start_remote(
     {
         let (handle, cancel) = (rt.handle().clone(), cancel.clone());
         let lrclib = lrclib.clone();
+        let spotify_allowed = cfg.spotify.synchronized_visuals_authorized;
         let sink = sink.clone();
         std::thread::spawn(move || {
             for cmd in command_rx {
@@ -859,6 +861,28 @@ fn start_remote(
                         None => "Lyrics matches need LRCLIB (see README).".into(),
                     };
                     sink(EngineEvent::Notice(msg));
+                    continue;
+                }
+                if let PlayerCommand::SearchLyrics(track, text) = cmd {
+                    let (lrclib, sink) = (lrclib.clone(), sink.clone());
+                    // Not in the way of the other keys.
+                    handle.spawn(async move {
+                        let found = match &lrclib {
+                            Some(l) if spotify_allowed || track.key.namespace != NS_SPOTIFY => l
+                                .find(&text, &track)
+                                .await
+                                .map_err(|e| format!("LRCLIB did not answer: {e}")),
+                            _ => Err("Online lyrics are off for this song (see README).".into()),
+                        };
+                        sink(EngineEvent::LyricsFound { text, found });
+                    });
+                    continue;
+                }
+                if let PlayerCommand::UseLyrics(key, id) = cmd {
+                    if let Some(l) = &lrclib {
+                        l.choose(&key, id);
+                        scheduler.refresh(key);
+                    }
                     continue;
                 }
                 if let Err(e) = handle.block_on(client.control(&cmd)) {

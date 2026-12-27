@@ -2,6 +2,7 @@
 //! to the renderer and keeps the scheduler's queue window current.
 
 use crate::cover::Cover;
+use crate::lrclib::LyricsHit;
 use crate::provider::{PlaybackError, PlaybackProvider};
 use crate::scheduler::{SchedulerEvent, SchedulerHandle};
 use spotvisual_core::{PlaybackSnapshot, PlaybackStatus, QueueSnapshot, TrackKey};
@@ -16,6 +17,11 @@ pub enum EngineEvent {
     Prepared(SchedulerEvent),
     /// A track's album cover, or `None` when it could not be read.
     Cover(TrackKey, Option<Cover>),
+    /// Answer to `PlayerCommand::SearchLyrics` for `text`.
+    LyricsFound {
+        text: String,
+        found: Result<Vec<LyricsHit>, String>,
+    },
     /// Human-readable provider status (errors, rate limits); no secrets.
     Status(String),
     /// Short message flashed on screen (e.g. a failed play/pause request).

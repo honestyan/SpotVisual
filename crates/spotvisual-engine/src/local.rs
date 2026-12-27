@@ -44,7 +44,7 @@ pub struct PlayerTrack {
     pub lyrics: LyricsSpec,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum PlayerCommand {
     TogglePause,
     /// Pause if playing (sleep timer).
@@ -59,6 +59,11 @@ pub enum PlayerCommand {
     SwapNext,
     /// Use the next lyrics match for the current track (online lyrics only).
     NextLyricsMatch,
+    /// Look for lyrics of this track by text; answered by
+    /// `EngineEvent::LyricsFound`.
+    SearchLyrics(Track, String),
+    /// Use the lyrics with this LRCLIB id for the track from now on.
+    UseLyrics(TrackKey, u64),
     Shutdown,
 }
 
@@ -419,7 +424,9 @@ fn player_thread(
             Ok(
                 PlayerCommand::RotateUpcoming
                 | PlayerCommand::SwapNext
-                | PlayerCommand::NextLyricsMatch,
+                | PlayerCommand::NextLyricsMatch
+                | PlayerCommand::SearchLyrics(..)
+                | PlayerCommand::UseLyrics(..),
             ) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }

@@ -43,6 +43,7 @@ mod extras;
 mod home;
 mod preview;
 mod screens;
+mod search;
 mod shapes;
 
 pub use home::{
@@ -330,6 +331,8 @@ struct Settings {
     party: bool,
     /// The QR code of the phone remote is on screen.
     remote_code: bool,
+    /// Lyrics search on screen.
+    search: Option<search::Search>,
     /// Set once the user changes how long visuals wait for the speakers.
     beat_delay_ms: Option<u32>,
 }
@@ -418,7 +421,7 @@ struct Tapping {
 const MAX_SONG_OFFSET_MS: i64 = 300_000;
 
 /// Every key of a session, for the on-screen help and the home screen.
-const KEYS: [(&str, &str); 22] = [
+const KEYS: [(&str, &str); 23] = [
     ("Space", "play / pause"),
     ("N / P", "next / previous song"),
     ("[ / ]", "back / forward 5 seconds"),
@@ -440,6 +443,7 @@ const KEYS: [(&str, &str); 22] = [
     ("Ctrl + \u{2190} / \u{2192}", "the same, for this song only"),
     ("A", "the first line starts now (Shift: undo)"),
     ("L", "try another lyrics match"),
+    ("Shift + L", "find lyrics by title and artist"),
     (
         "Alt + \u{2190} / \u{2192}",
         "beat later / earlier, for late speakers",
@@ -473,6 +477,11 @@ fn lyrics_badge(tl: &Timeline, matches: bool) -> String {
     if tl.instrumental {
         "Instrumental".into()
     } else if !tl.lyrics_available {
+        let hint = if matches {
+            " · Shift + L: find some"
+        } else {
+            ""
+        };
         format!("No synced lyrics for this track{hint}")
     } else if tl.estimated_words {
         format!("Lyrics: line-synced, word timing estimated{hint}")
@@ -592,6 +601,7 @@ fn settings_from(cfg: &RenderConfig) -> Settings {
         tap: None,
         party: cfg.party,
         remote_code: false,
+        search: None,
         beat_delay_ms: None,
     }
 }
@@ -816,12 +826,14 @@ fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) 
             ingest,
             extras::remote_input,
             input,
+            search::control,
             sleep_and_wake,
             draw,
             update_visual,
             update_paper,
             overlay,
             extras::party_corners,
+            search::panel,
             diagnostics,
         )
             .chain(),
@@ -1312,6 +1324,11 @@ fn ingest(
                 pb.covers.insert(key.clone(), shown);
                 pb.restyle(Some(&key), &settings.style, link);
             }
+            EngineEvent::LyricsFound { text, found } => {
+                if let Some(s) = &mut settings.search {
+                    s.answer(&text, found);
+                }
+            }
             EngineEvent::Status(s) => pb.status = Some(s),
             EngineEvent::Notice(s) => flash(&mut settings, s, Duration::from_secs(3)),
             EngineEvent::Disconnected => {
@@ -1543,9 +1560,13 @@ fn input(
     mut commands: Commands,
     mut pb: ResMut<Playback>,
     mut home: Option<ResMut<home::Home>>,
+    cfg: Res<Cfg>,
 ) {
     if !shell.running {
         return; // home screen: keys belong to the UI
+    }
+    if settings.search.is_some() {
+        return; // `search::control` has the keys
     }
     if settings.tap.is_some() {
         if let Ok(mut l) = link.0.lock() {
@@ -1733,7 +1754,17 @@ fn input(
         flash(&mut settings, format!("Party mode {m}"), FLASH);
     }
     if keys.just_pressed(KeyCode::KeyL) {
-        send(PlayerCommand::NextLyricsMatch);
+        if !shift {
+            send(PlayerCommand::NextLyricsMatch);
+        } else if let Some(track) = pb.clock.track().filter(|_| cfg.0.lyrics_matches) {
+            let (search, ask) = search::Search::open(track.clone());
+            settings.search = Some(search);
+            settings.help = false;
+            send(ask);
+        } else {
+            let msg = "Finding lyrics needs online lyrics, and Spotify or another player";
+            flash(&mut settings, msg.into(), Duration::from_secs(4));
+        }
     }
     if keys.any_just_pressed([KeyCode::Space, KeyCode::MediaPlayPause]) {
         send(PlayerCommand::TogglePause);
@@ -2840,7 +2871,14 @@ mod tests {
                 })
                 .add_systems(
                     Update,
-                    (ingest, extras::remote_input, input, sleep_and_wake).chain(),
+                    (
+                        ingest,
+                        extras::remote_input,
+                        input,
+                        search::control,
+                        sleep_and_wake,
+                    )
+                        .chain(),
                 );
             events
                 .send(EngineEvent::Prepared(SchedulerEvent::Ready {
@@ -2934,6 +2972,53 @@ mod tests {
             sleep_timer_min,
             party: false,
         }
+    }
+
+    #[test]
+    fn lyrics_are_found_by_text_and_picked() {
+        let mut s = Session::new(0);
+        let find = [KeyCode::ShiftLeft, KeyCode::KeyL];
+        s.press(&find);
+        assert!(s.settings().search.is_none(), "no online lyrics here");
+        s.app.world_mut().resource_mut::<Cfg>().0.lyrics_matches = true;
+        s.press(&find);
+        let Ok(PlayerCommand::SearchLyrics(track, text)) = s.commands.try_recv() else {
+            panic!("no search");
+        };
+        assert_eq!(track.key, s.track.key);
+        assert!(text.ends_with(&s.track.title));
+        let hit = |id: u64| spotvisual_engine::lrclib::LyricsHit {
+            id,
+            title: format!("Song {id}"),
+            artist: "Someone".into(),
+            secs: Some(20.0),
+            words: false,
+        };
+        let answer = |s: &mut Session, text: &str, ids: &[u64]| {
+            let found = Ok(ids.iter().map(|i| hit(*i)).collect());
+            let text = text.to_string();
+            let ev = EngineEvent::LyricsFound { text, found };
+            s.events.send(ev).unwrap();
+            s.app.update();
+        };
+        // Nothing to use yet, and an answer to other words does not count.
+        answer(&mut s, "older words", &[9]);
+        // Letters belong to the text: they skip no song.
+        s.press(&[KeyCode::KeyN]);
+        assert!(s.commands.try_recv().is_err());
+        answer(&mut s, &text, &[4, 5]);
+        for _ in 0..3 {
+            s.press(&[KeyCode::ArrowDown]); // stops at the last one
+        }
+        s.press(&[KeyCode::Enter]);
+        let used = PlayerCommand::UseLyrics(s.track.key.clone(), 5);
+        assert_eq!(s.commands.try_recv(), Ok(used));
+        assert!(s.settings().search.is_none());
+        // Esc leaves everything as it was.
+        s.press(&find);
+        s.press(&[KeyCode::Escape]);
+        assert!(s.settings().search.is_none());
+        assert_eq!(s.settings().song_offset_ms, 0);
     }
 
     #[test]

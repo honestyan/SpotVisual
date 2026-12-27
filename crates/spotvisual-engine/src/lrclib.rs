@@ -13,6 +13,20 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 pub const DEFAULT_BASE: &str = "https://lrclib.net";
+/// Most answers to one text search.
+pub const MAX_HITS: usize = 8;
+
+/// Synced lyrics found by text, for the user to pick.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LyricsHit {
+    pub id: u64,
+    pub title: String,
+    pub artist: String,
+    /// Length of the song they were made for.
+    pub secs: Option<f64>,
+    /// Every word has its own time.
+    pub words: bool,
+}
 
 pub struct Lrclib {
     http: reqwest::Client,
@@ -220,14 +234,14 @@ impl Lrclib {
         map.lock().ok()?.get(&track.key.to_string()).copied()
     }
 
-    fn set_choice(&self, track: &Track, id: Option<u64>) {
+    fn set_choice(&self, key: &TrackKey, id: Option<u64>) {
         let Some((path, map)) = self.choices.as_ref() else {
             return;
         };
         let Ok(mut map) = map.lock() else { return };
         match id {
-            Some(id) => map.insert(track.key.to_string(), id),
-            None => map.remove(&track.key.to_string()),
+            Some(id) => map.insert(key.to_string(), id),
+            None => map.remove(&key.to_string()),
         };
         let write = || -> std::io::Result<()> {
             if let Some(dir) = path.parent() {
@@ -277,6 +291,33 @@ impl Lrclib {
         Ok(hits)
     }
 
+    /// Synced lyrics for `text` as the user typed it, whatever song it names;
+    /// those of the length of `track` first.
+    pub async fn find(&self, text: &str, track: &Track) -> Result<Vec<LyricsHit>, LyricsError> {
+        let q = [("q", text.to_string())];
+        let mut hits: Vec<Record> = self.fetch("/api/search", &q).await?.unwrap_or_default();
+        hits.retain(|r| r.synced_lyrics.is_some());
+        hits.sort_by_cached_key(|r| ((extra_secs(r, track).abs() / 5.0) as u64, !has_words(r)));
+        let hit = |r: Record| LyricsHit {
+            id: r.id,
+            words: has_words(&r),
+            title: r.track_name,
+            artist: r.artist_name,
+            secs: r.duration,
+        };
+        Ok(hits.into_iter().take(MAX_HITS).map(hit).collect())
+    }
+
+    /// Use this upload for the track from now on. The caller re-prepares it.
+    pub fn choose(&self, key: &TrackKey, id: u64) {
+        self.set_choice(key, Some(id));
+    }
+
+    /// The user picked lyrics for this track.
+    pub fn has_choice(&self, track: &Track) -> bool {
+        self.choice(track).is_some()
+    }
+
     fn finish(&self, track: &Track, r: Record) -> Result<TimedLyrics, LyricsError> {
         if let Ok(mut used) = self.used.lock() {
             used.insert(track.key.clone(), r.id);
@@ -300,7 +341,7 @@ impl Lrclib {
         let i = current
             .and_then(|id| hits.iter().position(|r| r.id == id))
             .map_or(0, |p| (p + 1) % hits.len());
-        self.set_choice(track, Some(hits[i].id));
+        self.set_choice(&track.key, Some(hits[i].id));
         Ok((i + 1, hits.len()))
     }
 }
@@ -319,7 +360,7 @@ impl LyricsProvider for Lrclib {
         if let Some(id) = self.choice(track) {
             match self.fetch::<Record>(&format!("/api/get/{id}"), &[]).await? {
                 Some(r) => return self.finish(track, r),
-                None => self.set_choice(track, None),
+                None => self.set_choice(&track.key, None),
             }
         }
         let artist = track.artists.first().ok_or(LyricsError::NotFound)?;
@@ -560,6 +601,43 @@ mod tests {
         // A song from an album must have the length of the song.
         t.album = Some("Roads".into());
         assert!(l.search(&t).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn text_search_finds_lyrics_to_choose() {
+        let server = MockServer::start().await;
+        let song = |id: u32, lyrics: Option<&str>, secs: f64| {
+            serde_json::json!({"id": id, "trackName": "Other Name", "artistName": "Someone",
+                "syncedLyrics": lyrics, "duration": secs})
+        };
+        Mock::given(path("/api/search"))
+            .and(query_param("q", "other name"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!([
+                song(1, Some(LRC), 90.0),
+                song(2, None, 30.0),
+                song(3, Some("[00:02.00]picked"), 31.0),
+            ])))
+            .mount(&server)
+            .await;
+        Mock::given(path("/api/get/3"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(song(
+                3,
+                Some("[00:02.00]picked"),
+                31.0,
+            )))
+            .mount(&server)
+            .await;
+        let dir = tempfile::tempdir().unwrap();
+        let l = Lrclib::new(server.uri()).with_choices(dir.path().join("choices.json"));
+        let mut t = track();
+        t.artists.clear(); // a player that names no artist
+        let hits = l.find("other name", &t).await.unwrap();
+        let ids: Vec<_> = hits.iter().map(|h| h.id).collect();
+        assert_eq!(ids, [3, 1], "synced ones, the right length first");
+        assert!(!l.has_choice(&t));
+        l.choose(&t.key, 3);
+        assert!(l.has_choice(&t));
+        assert_eq!(l.lyrics(&t).await.unwrap().lines.len(), 1);
     }
 
     #[test]

@@ -3,6 +3,7 @@
 //! is playing and where; no login, no audio, no upcoming queue.
 
 use crate::local::PlayerCommand;
+use crate::lrclib::Lrclib;
 use crate::provider::{LyricsProvider, PlaybackError, PlaybackProvider};
 use async_trait::async_trait;
 use spotvisual_core::hash::fnv1a64;
@@ -25,7 +26,7 @@ const MAX_SONG_MS: u64 = 15 * 60 * 1000;
 /// Track namespaces. Spotify's policy also covers its tracks when they arrive
 /// through MPRIS, so they are kept apart.
 const NS: &str = "mpris";
-const NS_SPOTIFY: &str = "mpris-spotify";
+pub const NS_SPOTIFY: &str = "mpris-spotify";
 
 type Props = HashMap<String, OwnedValue>;
 
@@ -454,13 +455,15 @@ impl PlaybackProvider for Mpris {
 pub struct SongsOnly {
     pub inner: Arc<dyn LyricsProvider>,
     pub spotify_authorized: bool,
+    /// Lyrics the user picked count for anything that plays.
+    pub picked: Option<Arc<Lrclib>>,
 }
 
 impl SongsOnly {
     fn allowed(&self, t: &Track) -> bool {
         (self.spotify_authorized || t.key.namespace != NS_SPOTIFY)
-            && !t.artists.is_empty()
-            && t.duration_ms.is_some_and(|d| d <= MAX_SONG_MS)
+            && (self.picked.as_ref().is_some_and(|l| l.has_choice(t))
+                || !t.artists.is_empty() && t.duration_ms.is_some_and(|d| d <= MAX_SONG_MS))
     }
 }
 
@@ -731,6 +734,7 @@ mod tests {
         let songs = |spotify_authorized| SongsOnly {
             inner: Arc::new(crate::provider::NoLyrics),
             spotify_authorized,
+            picked: None,
         };
         assert!(!songs(false).allowed(&t) && songs(true).allowed(&t));
         let film = Track {
