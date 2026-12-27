@@ -43,7 +43,8 @@ background_opacity = 0.85
 preset_dirs = []         # allowlisted directories of vetted, licensed .milk presets
 
 [audio]
-source = "local"         # only the local/demo player's own PCM is analyzed
+source = "local"         # "system" = beats and MilkDrop also follow what this computer plays (Linux)
+# delay_ms = 150         # visuals wait for late speakers; not set = 150 for Bluetooth, else 0
 fft_size = 2048
 
 [prefetch]

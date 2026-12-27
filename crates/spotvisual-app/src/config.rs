@@ -6,6 +6,7 @@ use spotvisual_core::compose::Lettering;
 use spotvisual_core::planner::{EffectMix, PlannerConfig, Preset, Theme};
 use spotvisual_core::topology::DisplaySpec;
 use spotvisual_core::{DisplayProfile, VisualMode};
+use spotvisual_engine::audio::MAX_DELAY_MS;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
@@ -151,18 +152,32 @@ impl Default for ProjectM {
     }
 }
 
+/// The sound that beats and MilkDrop follow.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AudioSource {
+    /// Only what SpotVisual plays itself (demo and local playlists).
+    Local,
+    /// With Spotify and other players: everything this computer plays.
+    System,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Audio {
-    pub source: String,
+    pub source: AudioSource,
     pub fft_size: usize,
+    /// How much later than the sound the visuals react (Bluetooth speakers).
+    /// Not set = 150 for Bluetooth, 0 for everything else.
+    pub delay_ms: Option<u32>,
 }
 
 impl Default for Audio {
     fn default() -> Self {
         Self {
-            source: "local".into(),
+            source: AudioSource::Local,
             fft_size: 2048,
+            delay_ms: None,
         }
     }
 }
@@ -378,6 +393,9 @@ impl Config {
         }
         if ![1024, 2048].contains(&self.audio.fft_size) {
             bail!("audio.fft_size must be 1024 or 2048");
+        }
+        if self.audio.delay_ms.is_some_and(|d| d > MAX_DELAY_MS) {
+            bail!("audio.delay_ms must be at most {MAX_DELAY_MS}");
         }
         if self.cache.max_mb == 0 {
             bail!("cache.max_mb must be > 0");

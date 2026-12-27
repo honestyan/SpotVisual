@@ -134,6 +134,10 @@ pub struct Choices {
     pub party: bool,
     /// Web page to control the session from a phone.
     pub remote: bool,
+    /// Beats follow everything this computer plays.
+    pub system_sound: bool,
+    /// Visuals wait this long for the speakers; `None` = as usual for them.
+    pub beat_delay_ms: Option<u32>,
 }
 
 pub struct StartRequest {
@@ -198,6 +202,9 @@ impl Home {
     /// Keep what was picked during a session as the home-screen choice.
     pub(crate) fn save_session(&mut self, settings: &Settings) {
         self.choices.party = settings.party;
+        if settings.beat_delay_ms.is_some() {
+            self.choices.beat_delay_ms = settings.beat_delay_ms;
+        }
         self.choices.preset = settings.style.preset;
         self.choices.theme = settings.style.theme;
         self.choices.lettering = settings.lettering;
@@ -275,6 +282,7 @@ pub(crate) enum Action {
     ReducedMotion,
     Party,
     Remote,
+    SystemSound,
     /// Spotify lyric offset in ms.
     Timing(i64),
     /// Nudge it by this many ms.
@@ -498,6 +506,7 @@ fn choose(c: &mut Choices, action: Action) {
         Action::ReducedMotion => c.reduced_motion = !c.reduced_motion,
         Action::Party => c.party = !c.party,
         Action::Remote => c.remote = !c.remote,
+        Action::SystemSound => c.system_sound = !c.system_sound,
         Action::CheckUpdates => c.check_updates = !c.check_updates,
         Action::Style(p) => c.preset = p,
         Action::Colours(t) => c.theme = t,
@@ -703,6 +712,8 @@ mod tests {
                     check_updates: false,
                     party: false,
                     remote: false,
+                    system_sound: false,
+                    beat_delay_ms: None,
                 },
                 notice: None,
                 screens: Vec::new(),

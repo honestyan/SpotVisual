@@ -6,12 +6,12 @@ mod session_log;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use config::{Config, Layout, Mode, TokenStoreKind, paths};
+use config::{AudioSource, Config, Layout, Mode, TokenStoreKind, paths};
 use session_log::SessionLog;
 use spotvisual_core::Track;
 use spotvisual_core::planner::{PlannerConfig, ProceduralPlanner, TimelinePlanner};
 use spotvisual_core::taps::Taps;
-use spotvisual_engine::audio::audio_ring;
+use spotvisual_engine::audio::{Analyzer, capture_system, session_ring, usual_delay_ms};
 use spotvisual_engine::cache::TimelineCache;
 use spotvisual_engine::cover::Covers;
 use spotvisual_engine::demo::demo_tracks;
@@ -560,6 +560,32 @@ fn tapped_words() -> Option<Saved<Taps>> {
     ))
 }
 
+/// How long visuals wait for the sound to leave the speakers.
+fn beat_delay(cfg: &Config, rt: &tokio::runtime::Runtime) -> u32 {
+    let usual = || rt.block_on(usual_delay_ms());
+    cfg.audio.delay_ms.unwrap_or_else(usual)
+}
+
+/// Listen to what this computer plays, until the session ends.
+fn system_sound(
+    cfg: &Config,
+    rt: &tokio::runtime::Runtime,
+    sink: EngineSink,
+    cancel: CancellationToken,
+) -> Analyzer {
+    let (tap, mut analyzer) = session_ring(cfg.audio.fft_size, beat_delay(cfg, rt));
+    analyzer.live = true;
+    rt.spawn(async move {
+        if let Some(e) = cancel.run_until_cancelled(capture_system(tap)).await {
+            sink(EngineEvent::Notice(format!(
+                "Cannot follow the sound of this computer: parec did not start ({e}). It comes \
+                 with PulseAudio's tools (pulseaudio-utils or libpulse)."
+            )));
+        }
+    });
+    analyzer
+}
+
 /// Answers requests for covers until the session ends.
 fn cover_service(rt: &tokio::runtime::Runtime, sink: EngineSink) -> std::sync::mpsc::Sender<Track> {
     let (tx, rx) = std::sync::mpsc::channel::<Track>();
@@ -600,7 +626,7 @@ fn start_local(
 ) -> Result<(RenderConfig, EngineLink, Engine)> {
     let rt = runtime()?;
     let (sink, rx, log) = engine_events(cfg, label);
-    let (tap, analyzer) = audio_ring(16_384, cfg.audio.fft_size);
+    let (tap, analyzer) = session_ring(cfg.audio.fft_size, beat_delay(cfg, &rt));
     let audio = !view.mute;
     let player = LocalPlayer::spawn(tracks.clone(), audio, audio.then_some(tap));
     let cache = open_cache(cfg, view);
@@ -819,6 +845,7 @@ fn start_remote(
     {
         let (handle, cancel) = (rt.handle().clone(), cancel.clone());
         let lrclib = lrclib.clone();
+        let sink = sink.clone();
         std::thread::spawn(move || {
             for cmd in command_rx {
                 if cancel.is_cancelled() {
@@ -848,13 +875,16 @@ fn start_remote(
             }
         });
     }
-    // No PCM from other players: presets still animate, but do not react to the music.
+    // Other players hand over no sound. Without the system's, MilkDrop presets
+    // still move, but not with the music.
+    let analyzer = (cfg.audio.source == AudioSource::System)
+        .then(|| system_sound(cfg, &rt, sink, cancel.clone()));
     let (mut rc, visual) = render_cfg(cfg, view, label, Some(notice.into()));
     rc.lyrics_matches = lrclib.is_some();
     let link = EngineLink {
         events: rx,
         commands: Some(commands),
-        analyzer: None,
+        analyzer,
         visual,
         devices: device_offsets(log.clone()),
         songs: song_offsets(),

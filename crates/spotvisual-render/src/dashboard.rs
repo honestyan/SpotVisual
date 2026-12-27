@@ -1301,6 +1301,17 @@ impl Kit {
                         "Party mode",
                         "Bigger lyrics, the next song, and a QR code of the song (key B)",
                     );
+                    if cfg!(not(any(windows, target_os = "macos"))) {
+                        self.setting(
+                            c,
+                            Action::SystemSound,
+                            icon::MUSIC,
+                            "Move with the music",
+                            "With Spotify and other players: listen to everything this computer \
+                             plays and follow its beat. Nothing is recorded. Alt + \u{2190} and \
+                             \u{2192} match late speakers.",
+                        );
+                    }
                     self.setting(
                         c,
                         Action::ReducedMotion,
@@ -1948,6 +1959,7 @@ fn button_state(action: Action, home: &Home, status: &HomeStatus) -> (bool, bool
         Action::ReducedMotion => (true, c.reduced_motion),
         Action::Party => (true, c.party),
         Action::Remote => (true, c.remote),
+        Action::SystemSound => (true, c.system_sound),
         Action::CheckUpdates => (true, c.check_updates),
         Action::Style(p) => (true, c.preset == p),
         Action::Colours(t) => (true, c.theme == t),

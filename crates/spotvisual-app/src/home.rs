@@ -1,7 +1,7 @@
 //! Home-screen backend: saved preferences, Spotify login, playlist chooser
 //! and session start/stop for the desktop app.
 
-use crate::config::{Config, Layout, Mode, paths};
+use crate::config::{AudioSource, Config, Layout, Mode, paths};
 use crate::{
     Engine, ViewArgs, render_cfg, spotify_cfg, start_local, start_mpris, start_spotify, token_store,
 };
@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use spotvisual_core::compose::Lettering;
 use spotvisual_core::planner::{EffectMix, Preset, Theme};
 use spotvisual_core::topology::ScreenSetup;
+use spotvisual_engine::audio::MAX_DELAY_MS;
 use spotvisual_engine::demo::demo_tracks;
 use spotvisual_engine::local::load_playlist;
 use spotvisual_engine::{spotify, updates};
@@ -44,6 +45,8 @@ pub struct Prefs {
     check_updates: Option<bool>,
     party: Option<bool>,
     remote: Option<bool>,
+    system_sound: Option<bool>,
+    beat_delay_ms: Option<u32>,
     /// Monitors as arranged on the home screen.
     pub screens: Vec<ScreenSetup>,
 }
@@ -200,6 +203,10 @@ impl Backend for AppBackend {
                 check_updates: p.check_updates.unwrap_or(s.cfg.updates.check),
                 party: p.party.unwrap_or(s.cfg.visualizer.party),
                 remote: p.remote.unwrap_or(s.cfg.remote.enabled),
+                system_sound: p
+                    .system_sound
+                    .unwrap_or(s.cfg.audio.source == AudioSource::System),
+                beat_delay_ms: p.beat_delay_ms.or(s.cfg.audio.delay_ms),
             },
             screens: p.screens.clone(),
             update: s
@@ -348,6 +355,12 @@ impl Backend for AppBackend {
         cfg.visualizer.sleep_timer_min = c.sleep_timer_min;
         cfg.visualizer.party = c.party;
         cfg.remote.enabled = c.remote;
+        cfg.audio.source = if c.system_sound {
+            AudioSource::System
+        } else {
+            AudioSource::Local
+        };
+        cfg.audio.delay_ms = c.beat_delay_ms.map(|d| d.min(MAX_DELAY_MS));
         let started = match request.source {
             Source::Demo => start_local(&cfg, &view, demo_tracks(Duration::from_secs(36)), "demo"),
             Source::Players => start_mpris(&cfg, &view),
@@ -402,6 +415,8 @@ impl Backend for AppBackend {
             s.prefs.check_updates = Some(c.check_updates);
             s.prefs.party = Some(c.party);
             s.prefs.remote = Some(c.remote);
+            s.prefs.system_sound = Some(c.system_sound);
+            s.prefs.beat_delay_ms = c.beat_delay_ms;
             s.prefs.clone()
         };
         self.save_prefs(&prefs);
@@ -497,6 +512,8 @@ mod tests {
             check_updates: Some(false),
             party: Some(true),
             remote: Some(true),
+            system_sound: Some(true),
+            beat_delay_ms: Some(170),
             screens: vec![ScreenSetup {
                 name: "DP-1".into(),
                 on: true,
@@ -517,6 +534,10 @@ mod tests {
         assert_eq!(back.sleep_timer_min, Some(45));
         assert_eq!(back.check_updates, Some(false));
         assert_eq!((back.party, back.remote), (Some(true), Some(true)));
+        assert_eq!(
+            (back.system_sound, back.beat_delay_ms),
+            (Some(true), Some(170))
+        );
         assert_eq!(back.screens, p.screens);
         // Files from before these settings still load.
         assert!(toml::from_str::<Prefs>("fullscreen = true").is_ok());

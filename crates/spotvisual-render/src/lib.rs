@@ -26,7 +26,7 @@ use spotvisual_core::taps::{Tapper, Taps};
 use spotvisual_core::timeline::{Effect, Palette, Timeline};
 use spotvisual_core::topology::{DisplaySpec, DisplayTopology, GlobalRect, Rotation, ScreenSetup};
 use spotvisual_core::{DisplayProfile, PreparationState, QueueSnapshot, Track, TrackKey};
-use spotvisual_engine::audio::{Analyzer, AudioFeatures};
+use spotvisual_engine::audio::{Analyzer, AudioFeatures, MAX_DELAY_MS};
 use spotvisual_engine::awake::KeepAwake;
 use spotvisual_engine::local::PlayerCommand;
 use spotvisual_engine::remote::Remote;
@@ -330,6 +330,8 @@ struct Settings {
     party: bool,
     /// The QR code of the phone remote is on screen.
     remote_code: bool,
+    /// Set once the user changes how long visuals wait for the speakers.
+    beat_delay_ms: Option<u32>,
 }
 
 impl Settings {
@@ -416,7 +418,7 @@ struct Tapping {
 const MAX_SONG_OFFSET_MS: i64 = 300_000;
 
 /// Every key of a session, for the on-screen help and the home screen.
-const KEYS: [(&str, &str); 21] = [
+const KEYS: [(&str, &str); 22] = [
     ("Space", "play / pause"),
     ("N / P", "next / previous song"),
     ("[ / ]", "back / forward 5 seconds"),
@@ -438,6 +440,10 @@ const KEYS: [(&str, &str); 21] = [
     ("Ctrl + \u{2190} / \u{2192}", "the same, for this song only"),
     ("A", "the first line starts now (Shift: undo)"),
     ("L", "try another lyrics match"),
+    (
+        "Alt + \u{2190} / \u{2192}",
+        "beat later / earlier, for late speakers",
+    ),
     ("R", "reduced motion"),
     ("O / S", "reorder the queue"),
     ("Tab", "technical details"),
@@ -586,6 +592,7 @@ fn settings_from(cfg: &RenderConfig) -> Settings {
         tap: None,
         party: cfg.party,
         remote_code: false,
+        beat_delay_ms: None,
     }
 }
 
@@ -1366,7 +1373,7 @@ fn ingest(
         pb.paused.or(Some(now))
     };
     if let Some(an) = link.analyzer.as_mut() {
-        if generation != pb.last_generation || !playing {
+        if !playing || (generation != pb.last_generation && !an.live) {
             an.flush(); // stale audio after seek/skip/pause
         }
         pb.audio = an.update(time.delta_secs());
@@ -1604,7 +1611,25 @@ fn input(
     }
     let change = i64::from(keys.just_pressed(KeyCode::ArrowRight))
         - i64::from(keys.just_pressed(KeyCode::ArrowLeft));
+    let beat = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
+    if change != 0 && beat {
+        let mut l = link.0.lock().ok();
+        let msg = match l.as_mut().and_then(|l| l.analyzer.as_mut()) {
+            Some(an) => {
+                let ms = i64::from(an.delay_ms()) - change * step;
+                an.set_delay_ms(ms.clamp(0, i64::from(MAX_DELAY_MS)) as u32);
+                settings.beat_delay_ms = Some(an.delay_ms());
+                format!("Beat {} ms after the sound", an.delay_ms())
+            }
+            None => "Turn on \"Move with the music\" in the settings first".into(),
+        };
+        if let Some(h) = &mut home {
+            h.save_session(&settings);
+        }
+        flash(&mut settings, msg, FLASH);
+    }
     if change != 0
+        && !beat
         && let Ok(mut l) = link.0.lock()
     {
         let song_only = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
@@ -2030,6 +2055,16 @@ impl Place {
     }
 }
 
+/// Camera scale for a small push toward the picture on each kick of the bass.
+/// Karaoke and match cut keep a steady page to read.
+fn beat_zoom(frame: &Frame, beat: f32, reduced_motion: bool) -> f32 {
+    match frame.effect {
+        None | Some(Effect::Karaoke | Effect::MatchCut) => 1.0,
+        _ if reduced_motion => 1.0,
+        _ => 1.0 - 0.025 * beat.clamp(0.0, 1.0),
+    }
+}
+
 /// The songs before and after a change.
 struct Between<'a> {
     next: Option<&'a Timeline>,
@@ -2222,6 +2257,8 @@ fn draw(
             }
         };
         paper.0 = frame.paper;
+        let zoom = beat_zoom(&frame, pb.audio.beat, settings.reduced_motion);
+        let middle = topo.world_center(topo.primary());
         apply(
             &frame,
             image,
@@ -2242,11 +2279,14 @@ fn draw(
             if let Ok((mut cam, mut tf, mut proj)) = cams.get_mut(s.camera) {
                 cam.clear_color = ClearColorConfig::Custom(color(frame.background));
                 let (cx, cy) = topo.world_center(i);
-                tf.translation = Vec3::new(cx, cy, tf.translation.z);
+                // All displays move toward one point, so the picture stays whole.
+                tf.translation.x = middle.0 + (cx - middle.0) * zoom;
+                tf.translation.y = middle.1 + (cy - middle.1) * zoom;
                 if let Projection::Orthographic(o) = proj.as_mut() {
                     // Fit the display's logical rect into the window (1.0 when fullscreen on that output).
-                    o.scale =
-                        (d.bounds.w / w.width().max(1.0)).max(d.bounds.h / w.height().max(1.0));
+                    o.scale = (d.bounds.w / w.width().max(1.0))
+                        .max(d.bounds.h / w.height().max(1.0))
+                        * zoom;
                 }
             }
         }
@@ -2290,7 +2330,8 @@ fn draw(
             cam.clear_color = ClearColorConfig::Custom(color(frame.background));
             tf.translation = Vec3::new(0.0, 0.0, tf.translation.z);
             if let Projection::Orthographic(o) = proj.as_mut() {
-                o.scale = 1.0;
+                let still = base_opts(&s.profile).reduced_motion;
+                o.scale = beat_zoom(&frame, pb.audio.beat, still);
             }
         }
     }
@@ -2569,8 +2610,8 @@ fn overlay(
                 if settings.reduced_motion { "on" } else { "off" }
             ),
             format!(
-                "audio rms {:.2} · onset {:.2} · dropped {}",
-                pb.audio.rms, pb.audio.onset, dropped
+                "audio rms {:.2} · onset {:.2} · beat {:.2} · dropped {}",
+                pb.audio.rms, pb.audio.onset, pb.audio.beat, dropped
             ),
         ];
         if let Some(tl) = tl {
@@ -2893,6 +2934,53 @@ mod tests {
             sleep_timer_min,
             party: false,
         }
+    }
+
+    #[test]
+    fn beats_push_the_picture_except_where_it_is_read() {
+        let demo = &spotvisual_engine::demo::demo_tracks(Duration::from_secs(20))[0];
+        let planner = spotvisual_core::planner::ProceduralPlanner;
+        let zoom = |preset: Preset, beat: f32, reduced: bool| {
+            let style = PlannerConfig {
+                preset,
+                ..PlannerConfig::default()
+            };
+            let lyrics = spotvisual_core::lyrics::parse_lrc("[00:05.00]one two\n", Some(20_000));
+            let tl = spotvisual_core::planner::TimelinePlanner::plan(
+                &planner,
+                &demo.track,
+                Some(&lyrics.unwrap().0),
+                &style,
+            )
+            .unwrap();
+            let vp = Viewport {
+                width: 1280.0,
+                height: 720.0,
+            };
+            let frame = compose::compose(&tl, 5_100, vp, ComposeOptions::default());
+            beat_zoom(&frame, beat, reduced)
+        };
+        assert_eq!(zoom(Preset::Neon, 0.0, false), 1.0);
+        assert!((0.97..0.99).contains(&zoom(Preset::Neon, 1.0, false)));
+        assert_eq!(zoom(Preset::Neon, 1.0, true), 1.0);
+        assert_eq!(zoom(Preset::Karaoke, 1.0, false), 1.0);
+        assert_eq!(zoom(Preset::MatchCut, 1.0, false), 1.0);
+    }
+
+    #[test]
+    fn the_beat_can_wait_for_late_speakers() {
+        let mut s = Session::new(0);
+        s.press(&[KeyCode::AltLeft, KeyCode::ArrowLeft]);
+        assert_eq!(s.settings().beat_delay_ms, None, "no sound to follow");
+        let (_tap, analyzer) = spotvisual_engine::audio::session_ring(2048, 150);
+        let link = s.app.world().resource::<Link>();
+        link.0.lock().unwrap().analyzer = Some(analyzer);
+        s.press(&[KeyCode::AltLeft, KeyCode::ArrowLeft]);
+        assert_eq!(s.settings().beat_delay_ms, Some(170));
+        s.press(&[KeyCode::AltLeft, KeyCode::ShiftLeft, KeyCode::ArrowRight]);
+        s.press(&[KeyCode::AltLeft, KeyCode::ShiftLeft, KeyCode::ArrowRight]);
+        assert_eq!(s.settings().beat_delay_ms, Some(0));
+        assert_eq!(s.settings().offset_ms, 0, "the lyrics stay");
     }
 
     #[test]
