@@ -42,6 +42,7 @@ SpotVisual is a native Rust desktop app. It is made for Linux and also builds fo
 | Word pictures, own look per song, fonts, change from song to song, ending made of words | ✅ unit-tested and checked in screenshots on virtual monitors with local songs; not yet watched in a real Spotify session |
 | Japanese, Korean and Chinese lyrics | ✅ word splitting unit-tested, every new style checked in screenshots |
 | Tap to sync, song offset, on-screen help, sleep timer | ✅ unit-tested and tried with simulated key presses |
+| Moving with the music (Linux) | ✅ beat detection unit-tested; timing of the picture measured with a known rhythm, sound of the whole computer read on PipeWire; not yet judged by ear |
 | Keep the screen on while playing | ✅ checked on GNOME (inhibitor taken and released); other desktops untested |
 | Arranging screens (position, scale, on and off) | ✅ unit-tested; dragging and the result checked on two virtual monitors, not yet on real ones |
 | Duet colours | ✅ unit-tested and checked in screenshots with a duet written for this project; not yet with a real one from LRCLIB |
@@ -188,6 +189,7 @@ spotvisual bench [--iterations 200]          # procedural planning benchmark
 | B | [party mode](#party-mode) on or off |
 | M | [phone remote](#phone-remote): show its QR code |
 | L | Spotify and other players: use the next lyrics match for this track (remembered) |
+| Alt + ← / → | the beat comes later / earlier by 20 ms (Shift: 100 ms), for speakers that play late (see [Beat](#beat)) |
 | Space / media Play | play/pause (demo, local, other players; Spotify needs Premium) |
 | N / P, media Next / Previous | next / previous (demo, local, other players; Spotify needs Premium) |
 | [ / ] | seek −5 s / +5 s (demo, local, other players; Spotify needs Premium) |
@@ -230,7 +232,13 @@ Press **D** during a song to give it its own style, colours and font. From then 
 
 ### Beat
 
-The background leans slightly toward the accent colour on each beat: audio onsets for local files, sung words for Spotify (SpotVisual has no Spotify audio). It is off in reduced motion and in karaoke and match cut.
+The picture makes a small push forward on each kick of the bass, and the background leans slightly toward the accent colour. Both are off in reduced motion and in karaoke and match cut.
+
+Demo songs and local playlists bring their own sound. Spotify and other players do not hand theirs over, so there the background follows the sung words, unless you turn on **Move with the music** under *Settings* (Linux only; or `source = "system"` under `[audio]`). SpotVisual then listens to what this computer plays, and MilkDrop reacts to it too.
+
+* It hears **everything** the computer plays, calls and other videos included, only while the visuals run. The sound is analysed in memory, never recorded and never sent anywhere. Your desktop may show its recording sign meanwhile.
+* It uses `parec`, which comes with PulseAudio's tools (`pulseaudio-utils` on Ubuntu, `libpulse` on Arch) and also works with PipeWire.
+* Bluetooth speakers play late and do not say how late. SpotVisual assumes 150 ms for them and 0 for everything else. If the picture moves before you hear the beat, press **Alt + ←** during a song; if it moves after it, press **Alt + →**. The value is remembered (`delay_ms` under `[audio]`).
 
 ## Party mode
 
@@ -417,7 +425,7 @@ How it works:
 * projectM runs on its own thread in a headless EGL context: Mesa's surfaceless platform with OpenGL 3.3 core and an off-screen pbuffer. It needs no window system, so it works on Wayland, X11 and headless.
 * Each frame is read back with `glReadPixels` into a single-slot mailbox (newest frame wins). Bevy uploads it as a texture behind the lyrics. This CPU readback is the bounded GL→wgpu bridge. It holds at most one frame in memory and needs no GL/Vulkan interop.
 * `milkdrop` mode shows the visualizer alone. `hybrid` mode draws native-resolution lyrics on top, with the visualizer at `background_opacity`.
-* Local and demo audio reaches projectM through the same bounded PCM tap the FFT uses. Spotify gives no PCM, so presets still animate but do not react to the music.
+* Local and demo audio reaches projectM through the same bounded PCM tap the FFT uses. Spotify and other players give no PCM, so presets still animate but react to the music only with [Move with the music](#beat) on.
 * The visualizer is cover-fitted to each display without stretching. The same image is shown on every display; there is no projectM spanning across the shared canvas.
 
 Settings, all in `[projectm]`:
