@@ -1,6 +1,8 @@
-//! Authorized PCM pipeline: a tap that forks decoded samples (from the local
-//! player only) into a bounded lock-free ring, and an analyzer computing RMS,
-//! peak, spectral bands and onset confidence with a Hann-windowed FFT.
+//! PCM pipeline: a tap that puts samples (from the local player, or from what
+//! this computer plays when the user turns that on) into a bounded lock-free
+//! ring, and an analyzer computing RMS, peak, spectral bands, onset confidence
+//! and the kick of the bass with a Hann-windowed FFT. Samples are only
+//! analyzed: nothing is recorded or stored.
 //!
 //! Audio-thread rules: the tap never blocks (try_lock, drop on contention or
 //! full ring), never allocates after construction, never touches disk/network/GL.
@@ -13,9 +15,17 @@ use std::num::NonZero;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncReadExt;
+use tokio::process::Command;
 
 const TAP_BATCH: usize = 256;
 pub const BANDS: usize = 8;
+/// The ring holds this many samples: the longest delay and some room.
+const RING: usize = 65_536;
+/// Longest wait between a sound and the visuals that answer it.
+pub const MAX_DELAY_MS: u32 = 1_000;
+/// Kick drum and bass.
+const LOW_HZ: std::ops::Range<f32> = 30.0..160.0;
 
 /// Producer side shared with the audio thread.
 pub struct AudioTap {
@@ -42,6 +52,72 @@ impl AudioTap {
     }
     pub fn dropped_samples(&self) -> u64 {
         self.dropped.load(Ordering::Relaxed)
+    }
+}
+
+/// The ring for a session. Visuals answer `delay_ms` after each sample.
+pub fn session_ring(fft_size: usize, delay_ms: u32) -> (Arc<AudioTap>, Analyzer) {
+    let (tap, mut analyzer) = audio_ring(RING, fft_size);
+    analyzer.set_delay_ms(delay_ms);
+    (tap, analyzer)
+}
+
+/// The usual delay of the current output: Bluetooth plays sound later than
+/// the system hands it over, and does not say by how much.
+pub async fn usual_delay_ms() -> u32 {
+    let asked = Command::new("pactl")
+        .arg("get-default-sink")
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(Duration::from_secs(1), asked).await {
+        Ok(Ok(out)) if out.stdout.starts_with(b"bluez") => 150,
+        _ => 0,
+    }
+}
+
+/// Feed what this computer plays into `tap` until dropped. Returns only when
+/// the helper `parec` (PulseAudio and PipeWire) cannot be started.
+pub async fn capture_system(tap: Arc<AudioTap>) -> std::io::Error {
+    let rate = tap.sample_rate.load(Ordering::Relaxed);
+    loop {
+        let child = Command::new("parec")
+            .args(["--device=@DEFAULT_MONITOR@", "--format=float32le"])
+            .args(["--channels=1", "--latency-msec=20"])
+            .arg(format!("--rate={rate}"))
+            .arg("--client-name=SpotVisual")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn();
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) => return e,
+        };
+        if let Some(sound) = child.stdout.take() {
+            feed(sound, &tap).await;
+        }
+        // The sound server went away or restarts.
+        tracing::warn!("system sound ended; trying again");
+        drop(child);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    }
+}
+
+/// Little-endian 32-bit float samples until the end of `sound`.
+async fn feed(mut sound: impl tokio::io::AsyncRead + Unpin, tap: &AudioTap) {
+    let mut bytes = [0u8; TAP_BATCH * 4];
+    let mut len = 0;
+    while let Ok(n @ 1..) = sound.read(&mut bytes[len..]).await {
+        len += n;
+        let whole = len / 4 * 4;
+        let mut batch = [0.0; TAP_BATCH];
+        for (s, b) in batch.iter_mut().zip(bytes[..whole].as_chunks().0) {
+            *s = f32::from_le_bytes(*b);
+        }
+        tap.push(&batch[..whole / 4]);
+        bytes.copy_within(whole..len, 0);
+        len -= whole;
     }
 }
 
@@ -129,6 +205,8 @@ pub struct AudioFeatures {
     pub rms: f32,
     pub peak: f32,
     pub onset: f32,
+    /// 1 at each kick of the bass, falling to 0 within a quarter second.
+    pub beat: f32,
     pub bands: [f32; BANDS],
 }
 
@@ -152,9 +230,14 @@ pub struct Analyzer {
     scratch: Vec<Complex<f32>>,
     prev_mag: Vec<f32>,
     flux_avg: f32,
+    low_avg: f32,
+    /// Samples that wait in the ring so that visuals match late speakers.
+    delay: usize,
     features: AudioFeatures,
     /// Samples written by the last `update` (≤ history length).
     fresh: usize,
+    /// The sound of the whole computer: it goes on when the song changes.
+    pub live: bool,
 }
 
 impl Analyzer {
@@ -173,8 +256,11 @@ impl Analyzer {
             scratch: vec![Complex::default(); n],
             prev_mag: vec![0.0; n / 2],
             flux_avg: 0.0,
+            low_avg: 0.0,
+            delay: 0,
             features: AudioFeatures::default(),
             fresh: 0,
+            live: false,
         }
     }
 
@@ -189,6 +275,19 @@ impl Analyzer {
         &self.tap
     }
 
+    fn sample_rate(&self) -> u32 {
+        self.tap.sample_rate.load(Ordering::Relaxed).max(1)
+    }
+
+    pub fn set_delay_ms(&mut self, ms: u32) {
+        let ms = u64::from(ms.min(MAX_DELAY_MS));
+        self.delay = (ms * u64::from(self.sample_rate()) / 1000) as usize;
+    }
+
+    pub fn delay_ms(&self) -> u32 {
+        (self.delay as f32 * 1000.0 / self.sample_rate() as f32).round() as u32
+    }
+
     /// Drop all buffered audio (pause/seek/track change).
     pub fn flush(&mut self) {
         let n = self.consumer.slots();
@@ -199,19 +298,20 @@ impl Analyzer {
         self.prev_mag.iter_mut().for_each(|s| *s = 0.0);
         self.features = AudioFeatures::default();
         self.flux_avg = 0.0;
+        self.low_avg = 0.0;
         self.fresh = 0;
     }
 
     pub fn update(&mut self, dt: f32) -> AudioFeatures {
         let n = self.history.len();
-        let available = self.consumer.slots();
+        let available = self.consumer.slots().saturating_sub(self.delay);
         // Bounded work: only the newest `n` samples matter.
         if available > n
             && let Ok(c) = self.consumer.read_chunk(available - n)
         {
             c.commit_all();
         }
-        let available = self.consumer.slots();
+        let available = self.consumer.slots().saturating_sub(self.delay);
         self.fresh = available.min(n);
         let mut sum_sq = 0.0;
         let mut peak: f32 = 0.0;
@@ -230,7 +330,9 @@ impl Analyzer {
             }
             chunk.commit_all();
         }
-        let decay = (-dt.max(0.0) * 4.0).exp();
+        let dt = dt.max(0.0);
+        let decay = (-dt * 4.0).exp();
+        self.features.beat *= (-dt * 9.0).exp();
         if available == 0 {
             // Silence/pause: decay to calm visuals.
             self.features.rms *= decay;
@@ -245,11 +347,17 @@ impl Analyzer {
         }
         self.fft.process(&mut self.scratch);
         let half = n / 2;
+        let hz = self.sample_rate() as f32 / n as f32;
         let mut flux = 0.0;
+        let mut low = 0.0;
         let mut bands = [0.0f32; BANDS];
         for k in 1..half {
             let mag = self.scratch[k].norm() / half as f32;
-            flux += (mag - self.prev_mag[k]).max(0.0);
+            let rise = (mag - self.prev_mag[k]).max(0.0);
+            flux += rise;
+            if LOW_HZ.contains(&(k as f32 * hz)) {
+                low += rise;
+            }
             self.prev_mag[k] = mag;
             // Log-spaced bands over bins 1..half.
             let band = (((k as f32).ln() / (half as f32).ln()) * BANDS as f32).floor() as usize;
@@ -261,6 +369,14 @@ impl Analyzer {
             0.0
         };
         self.flux_avg = self.flux_avg * 0.9 + flux * 0.1;
+        // A kick stands out from the last second of bass. Near silence has none,
+        // and neither has the trace of bass in the click of a high sound.
+        let kick = if low > (0.02 * flux).max(2e-3) && self.low_avg > 0.0 {
+            (low / self.low_avg / 2.0 - 1.0).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.low_avg += (low - self.low_avg) * (1.0 - (-dt).exp());
         let f = &mut self.features;
         // Fast attack, slow release.
         let smooth = |old: f32, new: f32| {
@@ -273,6 +389,7 @@ impl Analyzer {
         f.rms = smooth(f.rms, (rms * 2.5).min(1.0));
         f.peak = smooth(f.peak, peak);
         f.onset = smooth(f.onset, onset);
+        f.beat = f.beat.max(kick);
         for (b, v) in f.bands.iter_mut().zip(bands) {
             *b = smooth(*b, (v * 4.0).min(1.0));
         }
@@ -418,6 +535,60 @@ mod tests {
         assert!(tap.dropped_samples() >= 22_050 - 1024 - TAP_BATCH as u64);
         let f = an.update(1.0 / 60.0);
         assert!(f.rms > 0.0 && f.rms <= 1.0 && f.bands.iter().all(|b| b.is_finite()));
+    }
+
+    /// Beats in `seconds` of `sound`, as times in seconds.
+    fn beats(sound: impl Fn(f32) -> f32, delay_ms: u32, seconds: u32) -> Vec<f32> {
+        let (tap, mut an) = session_ring(2048, delay_ms);
+        let (mut at, mut last) = (Vec::new(), 0.0);
+        for frame in 0..seconds * 60 {
+            let hop: Vec<f32> = (0..735)
+                .map(|i| sound((frame * 735 + i) as f32 / 44_100.0))
+                .collect();
+            tap.push(&hop);
+            let beat = an.update(1.0 / 60.0).beat;
+            if beat > 0.4 && last <= 0.4 {
+                at.push(frame as f32 / 60.0);
+            }
+            last = beat;
+        }
+        at
+    }
+
+    #[test]
+    fn beats_follow_the_kick_and_wait_for_late_speakers() {
+        let synth = DemoSynth::new(Duration::from_secs(8), 120.0, 55.0, 1);
+        let song = |t: f32| synth.frame_at((t * 44_100.0).round() as u64)[0];
+        let on_time = beats(song, 0, 8);
+        // Two per second; the first ones teach the average.
+        let late: Vec<f32> = on_time.iter().copied().filter(|t| *t > 1.9).collect();
+        assert_eq!(late.len(), 12, "{on_time:?}");
+        assert!(late.iter().all(|t| t % 0.5 < 0.07), "{late:?}");
+        let delayed = beats(song, 200, 8);
+        let shifted = delayed.iter().filter(|t| **t > 2.1);
+        for (a, b) in late.iter().zip(shifted) {
+            assert!((b - a - 0.2).abs() < 0.03, "{a} {b}");
+        }
+        // Steady bass, and hiss without bass, have no beat.
+        let bass = beats(|t| 0.5 * (2.0 * PI * 80.0 * t).sin(), 0, 4);
+        assert!(bass.iter().all(|t| *t < 0.5), "{bass:?}");
+        let tone = |t: f32| 0.3 * (2.0 * PI * 4_000.0 * t).sin();
+        let ticks = beats(|t| if t % 0.5 < 0.1 { tone(t) } else { 0.0 }, 0, 4);
+        assert!(ticks.is_empty(), "{ticks:?}");
+    }
+
+    #[tokio::test]
+    async fn system_sound_arrives_as_samples_whatever_the_chunks() {
+        let (tap, mut an) = audio_ring(4096, 1024);
+        let bytes: Vec<u8> = (0..700)
+            .flat_map(|i| (i as f32 / 700.0).to_le_bytes())
+            .collect();
+        let (a, b) = bytes.split_at(1_027); // in the middle of a sample
+        feed(a.chain(b), &tap).await;
+        an.update(0.016);
+        let got: Vec<f32> = an.fresh_samples().collect();
+        let sent: Vec<f32> = (0..700).map(|i| i as f32 / 700.0).collect();
+        assert_eq!(got, sent);
     }
 
     #[test]
