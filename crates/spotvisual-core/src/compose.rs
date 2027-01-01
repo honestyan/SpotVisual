@@ -1263,6 +1263,52 @@ fn balanced_rows(
     best
 }
 
+fn second_line(c: &mut Ctx<'_>) {
+    let Some(line) = c.scene.line.map(|i| &c.tl.lines[i as usize]) else {
+        return;
+    };
+    let text = line.second.trim();
+    if text.is_empty() {
+        return;
+    }
+    let face = Face::Serif;
+    let max_w = c.vp.width * 0.90;
+    let (rows, size) = balanced_rows(text, face, max_w, c.vp.height * 0.16, c.vp.height * 0.045);
+    let widest = rows.iter().map(|r| width_em(r, face)).fold(0.1, f32::max);
+    let size = size.min(max_w / widest);
+    let step = size * LINE_HEIGHT_EM;
+    let pad = size * 0.45;
+    // Keep glyphs inside the camera's small beat zoom.
+    let margin = c.vp.height * 0.03;
+    let bottom = -c.vp.height * 0.5;
+    let height = rows.len() as f32 * step + 2.0 * pad + margin;
+    // Keep the caption even in scenes that fill the frame's item budget.
+    c.out.rects.truncate(MAX_RECTS - 1);
+    c.out.texts.truncate(MAX_TEXTS - rows.len());
+    c.rect(RectItem {
+        x: 0.0,
+        y: bottom + height * 0.5,
+        w: c.vp.width,
+        h: height,
+        color: Rgba::from_rgb(Rgb::hex(0x000000), 0.76 * c.linger),
+    });
+    let color = Rgba::from_rgb(Rgb::hex(0xFFFFFF), c.linger);
+    for (i, row) in rows.into_iter().rev().enumerate() {
+        let mut item = TextItem::single(
+            row,
+            color,
+            0.0,
+            bottom + margin + pad + (i as f32 + 0.5) * step,
+            size,
+        );
+        item.face = face;
+        item.layer = 6;
+        // Renderer rasterizes at a minimum of 8 px; fit longer unbroken text via scale.
+        item.scale = (size / 8.0).min(1.0);
+        c.text(item);
+    }
+}
+
 /// A row of the scene's lyrics as bytes of the line, for effects that colour
 /// text by how far it has been sung.
 struct Rows<'a> {
@@ -2308,6 +2354,7 @@ fn compose_inner<'a>(
         Effect::Arcade => scenes::arcade(&mut c),
         Effect::Outro => outro(&mut c),
     }
+    second_line(&mut c);
     c.out.texts.sort_by_key(|t| t.layer);
     c.out
 }
@@ -2315,7 +2362,7 @@ fn compose_inner<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lyrics::parse_lrc;
+    use crate::lyrics::{TimedLyrics, parse_lrc};
     use crate::model::{Track, TrackKey};
     use crate::planner::{PlannerConfig, ProceduralPlanner, TimelinePlanner};
 
@@ -2337,6 +2384,10 @@ mod tests {
     fn timeline() -> Timeline {
         let src = "[00:01.00]City lights begin to glow\n[00:04.00]We move where the night winds blow\n[00:07.00]Find a rhythm of our own\n[00:09.00]Glow!\n[00:10.00]City lights begin to glow\n[00:14.00]\n[00:18.00]Ünïcødé 夜の街 ✨ fades\n";
         let (lyrics, _) = parse_lrc(src, Some(24_000)).unwrap();
+        plan_lyrics(&lyrics)
+    }
+
+    fn plan_lyrics(lyrics: &TimedLyrics) -> Timeline {
         let track = Track {
             key: TrackKey::new("demo", "c"),
             title: "City Lights".into(),
@@ -2347,7 +2398,7 @@ mod tests {
             link: None,
         };
         ProceduralPlanner
-            .plan(&track, Some(&lyrics), &PlannerConfig::default())
+            .plan(&track, Some(lyrics), &PlannerConfig::default())
             .unwrap()
     }
 
@@ -2357,6 +2408,42 @@ mod tests {
             s.effect = e;
         }
         tl
+    }
+
+    #[test]
+    fn planned_second_line_draws_at_bottom_in_both_modes() {
+        let (mut lyrics, _) = parse_lrc("[00:03]primary\n[00:06]next", Some(24_000)).unwrap();
+        let (second, _) = parse_lrc("[00:03.10]second line", Some(24_000)).unwrap();
+        lyrics.add_second(&second);
+        let tl = with_effect(plan_lyrics(&lyrics), Effect::Karaoke);
+        let tl: Timeline = serde_json::from_slice(&serde_json::to_vec(&tl).unwrap()).unwrap();
+        let opts = ComposeOptions::default();
+        let at = 4_000;
+        let caption = |f: &Frame<'_>| {
+            f.texts
+                .iter()
+                .find(|t| t.spans[0].text == "second line" && t.spans[0].color.a > 0.5)
+                .map(|t| (t.x, t.y, t.size_px))
+        };
+        let f = compose(&tl, at, VPS[0], opts);
+        let (x, y, size) = caption(&f).unwrap();
+        assert_eq!(x, 0.0);
+        let strip = f.rects.last().unwrap();
+        assert_eq!(strip.w, VPS[0].width);
+        assert!((strip.y - strip.h * 0.5 + VPS[0].height * 0.5).abs() < 0.01);
+        assert!(y - size * 0.5 > strip.y - strip.h * 0.5);
+        assert!(y + size * 0.5 < strip.y + strip.h * 0.5);
+        assert!(caption(&compose(&tl, 6_500, VPS[0], opts)).is_none());
+
+        let topo = DisplayTopology::stacked_example();
+        let f = compose_canvas(&tl, at, &topo, opts);
+        let scene = tl.scenes[f.scene.unwrap()];
+        let home = (scene.line.unwrap() as usize + scene.variant as usize) % topo.displays().len();
+        let (cx, cy) = topo.world_center(home);
+        let h = topo.displays()[home].bounds.h;
+        let (x, y, _) = caption(&f).unwrap();
+        assert_eq!(x, cx);
+        assert!(y > cy - h * 0.5 && y < cy - h * 0.35);
     }
 
     #[test]

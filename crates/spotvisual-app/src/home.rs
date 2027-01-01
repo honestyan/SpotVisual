@@ -2,6 +2,7 @@
 //! and session start/stop for the desktop app.
 
 use crate::config::{AudioSource, Config, Layout, Mode, paths};
+use crate::export;
 use crate::{
     Engine, ViewArgs, render_cfg, spotify_cfg, start_local, start_mpris, start_spotify, token_store,
 };
@@ -21,6 +22,7 @@ use spotvisual_render::{
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio_util::sync::CancellationToken;
 
 /// What the home screen remembers between launches. Not secret: the client ID
 /// of a PKCE app is public; tokens live in the keyring.
@@ -66,6 +68,12 @@ struct State {
     notice: Option<String>,
     engine: Option<Engine>,
     update: Option<String>,
+    export: Option<ExportJob>,
+}
+
+struct ExportJob {
+    cancel: CancellationToken,
+    worker: std::thread::JoinHandle<()>,
 }
 
 struct AppBackend {
@@ -101,6 +109,7 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
             notice: None,
             engine: None,
             update: None,
+            export: None,
         })),
         prefs_path,
         rt: rt.handle().clone(),
@@ -111,10 +120,19 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
         backend.check_updates();
     }
     let failed = spotvisual_render::run_home(base, Arc::new(backend)).is_error();
-    // Window closed during a session: stop the engine too.
-    let engine = state.lock().ok().and_then(|mut s| s.engine.take());
+    // Stop background work before shutting down its runtime.
+    let (engine, export) = state
+        .lock()
+        .map(|mut s| (s.engine.take(), s.export.take()))
+        .unwrap_or_default();
+    if let Some(job) = &export {
+        job.cancel.cancel();
+    }
     if let Some(e) = engine {
         e.stop();
+    }
+    if let Some(job) = export {
+        let _ = job.worker.join();
     }
     // Dropping it would wait for a name lookup that hangs.
     rt.shutdown_timeout(Duration::from_secs(1));
@@ -147,6 +165,54 @@ impl AppBackend {
             match updates::newer_than(env!("CARGO_PKG_VERSION"), updates::DEFAULT_BASE).await {
                 Ok(v) => state.lock().unwrap_or_else(|e| e.into_inner()).update = v,
                 Err(e) => tracing::debug!("update check failed: {e}"),
+            }
+        });
+    }
+
+    fn select_playlist(&self, folder: bool, dropped: Option<PathBuf>) {
+        let state = self.state.clone();
+        let prefs_path = self.prefs_path.clone();
+        std::thread::spawn(move || {
+            let lock = || state.lock().unwrap_or_else(|e| e.into_inner());
+            let path = if let Some(path) = dropped {
+                path
+            } else {
+                let (mut chooser, name) = file_chooser(folder);
+                match chooser.output() {
+                    Ok(o) if o.status.success() && !o.stdout.trim_ascii().is_empty() => {
+                        PathBuf::from(
+                            String::from_utf8_lossy(&o.stdout).trim_end_matches(['\n', '\r']),
+                        )
+                    }
+                    Ok(_) => return, // cancelled
+                    Err(e) => {
+                        lock().notice = Some(format!("No file chooser available ({name}): {e}"));
+                        return;
+                    }
+                }
+            };
+            lock().notice = Some("Reading songs…".into());
+            let tracks = load_playlist(&path);
+            let mut s = lock();
+            match tracks {
+                Ok(t) => {
+                    s.prefs.playlist = Some(path);
+                    let written = (|| -> Result<()> {
+                        if let Some(dir) = prefs_path.parent() {
+                            std::fs::create_dir_all(dir)?;
+                        }
+                        std::fs::write(&prefs_path, toml::to_string(&s.prefs)?)?;
+                        Ok(())
+                    })();
+                    s.notice = Some(match written {
+                        Ok(()) => format!("{} tracks ready.", t.len()),
+                        Err(e) => format!(
+                            "{} tracks ready, but could not save selection: {e}",
+                            t.len()
+                        ),
+                    });
+                }
+                Err(e) => s.notice = Some(format!("Could not open music: {e}")),
             }
         });
     }
@@ -215,6 +281,10 @@ impl Backend for AppBackend {
                 .filter(|_| p.check_updates != Some(false))
                 .map(|v| (v, updates::RELEASES_URL)),
             notice: s.notice.clone(),
+            exporting: s
+                .export
+                .as_ref()
+                .is_some_and(|job| !job.worker.is_finished()),
         }
     }
 
@@ -300,29 +370,62 @@ impl Backend for AppBackend {
     }
 
     fn choose_playlist(&self) {
+        self.select_playlist(false, None);
+    }
+
+    fn choose_music_folder(&self, dropped: Option<PathBuf>) {
+        self.select_playlist(true, dropped);
+    }
+
+    fn export_video(&self, choices: Choices) {
+        let mut s = self.lock();
+        if s.export
+            .as_ref()
+            .is_some_and(|job| !job.worker.is_finished())
+        {
+            return;
+        }
+        let playlist = match choices.source {
+            Source::Demo => None,
+            Source::Playlist => match &s.prefs.playlist {
+                Some(path) => Some(path.clone()),
+                None => return,
+            },
+            _ => return,
+        };
+        let mut cfg = s.cfg.clone();
+        apply_look(&mut cfg, &choices);
+        cfg.visualizer.reduced_motion = choices.reduced_motion;
+        let cancel = CancellationToken::new();
+        let check = cancel.clone();
         let state = self.state.clone();
-        let prefs_path = self.prefs_path.clone();
-        std::thread::spawn(move || {
-            let (mut chooser, name) = file_chooser();
-            let out = chooser.output();
-            let mut s = state.lock().unwrap_or_else(|e| e.into_inner());
-            match out {
-                Ok(o) if o.status.success() && !o.stdout.trim_ascii().is_empty() => {
-                    let path = PathBuf::from(String::from_utf8_lossy(&o.stdout).trim());
-                    match load_playlist(&path) {
-                        Ok(t) => {
-                            s.notice = Some(format!("{} tracks ready.", t.len()));
-                            s.prefs.playlist = Some(path);
-                            let prefs = toml::to_string(&s.prefs).unwrap_or_default();
-                            let _ = std::fs::write(&prefs_path, prefs);
+        let rt = self.rt.clone();
+        s.notice = Some("Choose where to save the video…".into());
+        match std::thread::Builder::new()
+            .name("spotvisual-export".into())
+            .spawn(move || {
+                let notice = |msg| state.lock().unwrap_or_else(|e| e.into_inner()).notice = msg;
+                let result = (|| -> Result<Option<PathBuf>> {
+                    let Some(out) = rt.block_on(export::choose_output(&check))? else {
+                        return Ok(None);
+                    };
+                    let args = export::ExportArgs::home(playlist, out.clone());
+                    export::run(&cfg, &args, &check, |done, total| {
+                        if done == total || done % u64::from(export::DEFAULT_FPS) == 0 {
+                            notice(Some(format!("Exporting video… {done}/{total} frames")));
                         }
-                        Err(e) => s.notice = Some(format!("Not a valid playlist: {e:#}")),
-                    }
-                }
-                Ok(_) => {} // cancelled
-                Err(e) => s.notice = Some(format!("No file chooser available ({name}): {e}")),
-            }
-        });
+                    })?;
+                    Ok(Some(out))
+                })();
+                notice(match result {
+                    Ok(Some(path)) => Some(format!("Saved video to {}", path.display())),
+                    Ok(None) => None,
+                    Err(e) => Some(format!("Video export failed: {e:#}")),
+                });
+            }) {
+            Ok(worker) => s.export = Some(ExportJob { cancel, worker }),
+            Err(e) => s.notice = Some(format!("Could not start video export: {e}")),
+        }
     }
 
     fn start(&self, request: &StartRequest) -> Result<Session, String> {
@@ -348,12 +451,8 @@ impl Backend for AppBackend {
             ..Default::default()
         };
         let mut cfg = s.cfg.clone();
-        cfg.visualizer.preset = c.preset;
-        cfg.visualizer.theme = c.theme;
-        cfg.visualizer.font = c.lettering;
-        cfg.visualizer.effects = c.mix;
+        apply_look(&mut cfg, &c);
         cfg.visualizer.sleep_timer_min = c.sleep_timer_min;
-        cfg.visualizer.party = c.party;
         cfg.remote.enabled = c.remote;
         cfg.audio.source = if c.system_sound {
             AudioSource::System
@@ -443,9 +542,41 @@ impl Backend for AppBackend {
     }
 }
 
+fn apply_look(cfg: &mut Config, choices: &Choices) {
+    cfg.visualizer.preset = choices.preset;
+    cfg.visualizer.theme = choices.theme;
+    cfg.visualizer.font = choices.lettering;
+    cfg.visualizer.effects = choices.mix;
+    cfg.visualizer.party = choices.party;
+}
+
 /// The system's own dialog, through a program that prints the chosen path.
-fn file_chooser() -> (std::process::Command, &'static str) {
-    let (name, args): (_, &[&str]) = if cfg!(windows) {
+fn file_chooser(folder: bool) -> (std::process::Command, &'static str) {
+    let (name, args): (_, &[&str]) = if cfg!(windows) && folder {
+        let script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+             Add-Type -AssemblyName System.Windows.Forms; \
+             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+             $d.Description = 'Choose a music folder'; \
+             if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }";
+        ("powershell", &["-NoProfile", "-STA", "-Command", script])
+    } else if cfg!(target_os = "macos") && folder {
+        (
+            "osascript",
+            &[
+                "-e",
+                "POSIX path of (choose folder with prompt \"Choose a music folder\")",
+            ],
+        )
+    } else if folder {
+        (
+            "zenity",
+            &[
+                "--file-selection",
+                "--directory",
+                "--title=Choose a music folder",
+            ],
+        )
+    } else if cfg!(windows) {
         let script = "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
              Add-Type -AssemblyName System.Windows.Forms; \
              $d = New-Object System.Windows.Forms.OpenFileDialog; \

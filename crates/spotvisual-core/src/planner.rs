@@ -618,6 +618,7 @@ fn show_lines(track: &Track, duration: u64) -> Vec<TimedLine> {
                 end_ms: end,
                 text: text.clone(),
                 words,
+                second: String::new(),
                 voice: 0,
             });
             at = end;
@@ -751,6 +752,7 @@ fn normalize_lines(lyrics: &TimedLyrics, duration: u64) -> Vec<TimedLine> {
             end_ms: end,
             text,
             words,
+            second: l.second.clone(),
             voice: l.voice,
         });
     }

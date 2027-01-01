@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 mod dashboard;
+pub mod export;
 mod extras;
 mod home;
 mod preview;
@@ -241,10 +242,10 @@ const BOARD_FONT: &[u8] = include_bytes!("../../../assets/fonts/BebasNeue.ttf");
 const PIXEL_FONT: &[u8] = include_bytes!("../../../assets/fonts/PressStart2P.ttf");
 
 /// The font file of every [`Face`], in the order of `Face::ALL`.
-fn face_fonts(display: Option<Vec<u8>>) -> [Cow<'static, [u8]>; Face::ALL.len()] {
+fn face_fonts(mut display: Option<Vec<u8>>) -> [Cow<'static, [u8]>; Face::ALL.len()] {
     Face::ALL.map(|f| match f {
-        Face::Display => match &display {
-            Some(d) => Cow::Owned(d.clone()),
+        Face::Display => match display.take() {
+            Some(d) => Cow::Owned(d),
             None => Cow::Borrowed(ANTON_FONT),
         },
         Face::Serif => SERIF_FONT.into(),
@@ -265,6 +266,27 @@ fn face_fonts(display: Option<Vec<u8>>) -> [Cow<'static, [u8]>; Face::ALL.len()]
     })
 }
 
+fn install_faces(
+    fonts: &mut Assets<Font>,
+    fonts_of_faces: &[Cow<'static, [u8]>; Face::ALL.len()],
+    custom_display: bool,
+) -> (Handle<Font>, Faces) {
+    let handle = if custom_display {
+        fonts.add(Font::from_bytes(
+            fonts_of_faces[Face::Display as usize].to_vec(),
+        ))
+    } else {
+        Handle::default()
+    };
+    let faces = Faces(Face::ALL.map(|f| {
+        FontSource::from(match f {
+            Face::Display => handle.clone(),
+            _ => fonts.add(Font::from_bytes(fonts_of_faces[f as usize].to_vec())),
+        })
+    }));
+    (handle, faces)
+}
+
 /// Weight to draw a face with; only fonts with several have a choice.
 fn weight(face: Face) -> FontWeight {
     match face {
@@ -281,6 +303,18 @@ struct ShownCover {
     thumb: Option<shapes::Thumb>,
     palettes: Option<Vec<Palette>>,
     since: Instant,
+}
+
+impl ShownCover {
+    fn new(c: spotvisual_engine::cover::Cover, images: &mut Assets<Image>, since: Instant) -> Self {
+        Self {
+            aspect: c.width as f32 / c.height.max(1) as f32,
+            thumb: shapes::Thumb::new(c.width, c.height, &c.rgba),
+            image: images.add(visual_image(c.width, c.height, c.rgba)),
+            palettes: c.palettes,
+            since,
+        }
+    }
 }
 
 #[derive(Resource)]
@@ -333,6 +367,7 @@ struct Settings {
     remote_code: bool,
     /// Lyrics search on screen.
     search: Option<search::Search>,
+    publish: Option<(TrackKey, spotvisual_engine::lrclib::Submission, usize)>,
     /// Set once the user changes how long visuals wait for the speakers.
     beat_delay_ms: Option<u32>,
 }
@@ -421,7 +456,7 @@ struct Tapping {
 const MAX_SONG_OFFSET_MS: i64 = 300_000;
 
 /// Every key of a session, for the on-screen help and the home screen.
-const KEYS: [(&str, &str); 23] = [
+const KEYS: [(&str, &str); 24] = [
     ("Space", "play / pause"),
     ("N / P", "next / previous song"),
     ("[ / ]", "back / forward 5 seconds"),
@@ -436,6 +471,7 @@ const KEYS: [(&str, &str); 23] = [
     ("M", "phone remote: show its QR code"),
     ("T", "sleep timer: pause the song later"),
     ("W", "tap to sync: time every word yourself"),
+    ("U", "preview saved taps for public upload to LRCLIB"),
     (
         "\u{2190} / \u{2192}",
         "lyrics later / earlier (Shift: bigger step)",
@@ -602,6 +638,7 @@ fn settings_from(cfg: &RenderConfig) -> Settings {
         party: cfg.party,
         remote_code: false,
         search: None,
+        publish: None,
         beat_delay_ms: None,
     }
 }
@@ -735,7 +772,6 @@ fn teardown_stages(world: &mut World) {
 }
 
 fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) -> AppExit {
-    let font_bytes = cfg.font.clone();
     let first = cfg.displays.first().cloned().unwrap_or_default();
     let primary = Window {
         title: "SpotVisual — See the sound".into(),
@@ -758,7 +794,8 @@ fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) 
     let settings = settings_from(&cfg);
     let mut link = link;
     let mut visual = link.visual.take();
-    let fonts_of_faces = face_fonts(font_bytes.clone());
+    let custom_display = cfg.font.is_some();
+    let fonts_of_faces = face_fonts(cfg.font.clone());
     let mut app = App::new();
     // The CLI installs its own tracing subscriber.
     app.add_plugins(
@@ -795,16 +832,8 @@ fn run_app(cfg: RenderConfig, link: EngineLink, home: Option<Arc<dyn Backend>>) 
         move |mut fonts: ResMut<Assets<Font>>,
               mut images: ResMut<Assets<Image>>,
               mut commands: Commands| {
-            let handle = font_bytes
-                .clone()
-                .map(|b| fonts.add(Font::from_bytes(b)))
-                .unwrap_or_default();
-            commands.insert_resource(Faces(Face::ALL.map(|f| {
-                FontSource::from(match f {
-                    Face::Display => handle.clone(),
-                    _ => fonts.add(Font::from_bytes(fonts_of_faces[f as usize].to_vec())),
-                })
-            })));
+            let (handle, faces) = install_faces(&mut fonts, &fonts_of_faces, custom_display);
+            commands.insert_resource(faces);
             commands.insert_resource(FontHandle(handle));
             commands.insert_resource(PaperTexture(images.add(paper_image())));
             if let Some(layer) = visual.take() {
@@ -1314,13 +1343,7 @@ fn ingest(
                 }
             }
             EngineEvent::Cover(key, cover) => {
-                let shown = cover.map(|c| ShownCover {
-                    aspect: c.width as f32 / c.height.max(1) as f32,
-                    thumb: shapes::Thumb::new(c.width, c.height, &c.rgba),
-                    image: images.add(visual_image(c.width, c.height, c.rgba)),
-                    palettes: c.palettes,
-                    since: now,
-                });
+                let shown = cover.map(|c| ShownCover::new(c, &mut images, now));
                 pb.covers.insert(key.clone(), shown);
                 pb.restyle(Some(&key), &settings.style, link);
             }
@@ -1568,6 +1591,39 @@ fn input(
     if settings.search.is_some() {
         return; // `search::control` has the keys
     }
+    if let Some((key, draft, mut page)) = settings.publish.take() {
+        if keys.just_pressed(KeyCode::Escape) || pb.clock.track_key() != Some(&key) {
+            return;
+        }
+        if keys.any_just_pressed([KeyCode::Enter, KeyCode::NumpadEnter]) {
+            let sent = link
+                .0
+                .lock()
+                .ok()
+                .and_then(|l| {
+                    l.commands
+                        .as_ref()?
+                        .send(PlayerCommand::PublishLyrics(draft))
+                        .ok()
+                })
+                .is_some();
+            let text = if sent {
+                "Publishing to LRCLIB…"
+            } else {
+                "Could not start LRCLIB upload."
+            };
+            flash(&mut settings, text.into(), Duration::from_secs(4));
+            return;
+        }
+        if keys.just_pressed(KeyCode::ArrowUp) {
+            page = page.saturating_sub(1);
+        }
+        if keys.just_pressed(KeyCode::ArrowDown) {
+            page = (page + 1).min(draft.lines().len() - 1);
+        }
+        settings.publish = Some((key, draft, page));
+        return;
+    }
     if settings.tap.is_some() {
         if let Ok(mut l) = link.0.lock() {
             tap_input(&keys, &mut pb, &mut settings, &mut l);
@@ -1724,6 +1780,45 @@ fn input(
         settings.timer = settings.timer.next(Instant::now());
         let msg = settings.timer.label();
         flash(&mut settings, msg, Duration::from_secs(3));
+    }
+    if keys.just_pressed(KeyCode::KeyU) {
+        let draft = (|| {
+            let track = pb.clock.track().ok_or("No active song.")?;
+            if track.key.namespace == "demo" {
+                return Err("Demo songs cannot be published.".into());
+            }
+            let l = link.0.lock().map_err(|_| "No active engine.")?;
+            let raw = pb
+                .raw
+                .get(&track.key)
+                .filter(|t| t.lyrics_available)
+                .ok_or("This song has no synced lyrics.")?;
+            let taps = l
+                .taps
+                .as_ref()
+                .and_then(|s| s.saved.get(&track.key.to_string()))
+                .filter(|t| t.source == raw.source_fingerprint && !t.lines.is_empty())
+                .ok_or("Save taps with W before publishing.")?;
+            let lines = taps.apply(&raw.lines);
+            if !taps.lines.iter().any(|(&i, starts)| {
+                lines.get(i as usize).is_some_and(|l| {
+                    l.words.len() == starts.len()
+                        && l.words.iter().zip(starts).all(|(w, at)| {
+                            w.start_ms == *at
+                                && w.accuracy == spotvisual_core::lyrics::TimingAccuracy::Exact
+                        })
+                })
+            }) {
+                return Err("No saved taps fit these lyrics.".into());
+            }
+            let draft = spotvisual_engine::lrclib::Submission::new(track, lines)?;
+            Ok((track.key.clone(), draft, 0))
+        })();
+        match draft {
+            Ok(draft) => settings.publish = Some(draft),
+            Err(e) => flash(&mut settings, e, Duration::from_secs(4)),
+        }
+        return;
     }
     if keys.just_pressed(KeyCode::KeyW)
         && let Ok(l) = link.0.lock()
@@ -2565,7 +2660,41 @@ fn overlay(
         .then(|| link.0.try_lock().ok())
         .flatten()
         .and_then(|l| extras::remote_url(&l).map(String::from));
-    let text = if settings.help {
+    let text = if let Some((_, draft, page)) = &settings.publish {
+        let line = &draft.lines()[*page];
+        let words = if line
+            .words
+            .iter()
+            .all(|w| w.accuracy == spotvisual_core::lyrics::TimingAccuracy::Exact)
+        {
+            line.words
+                .iter()
+                .map(|w| format!("{:.3}", w.start_ms as f64 / 1000.0))
+                .collect::<Vec<_>>()
+                .chunks(8)
+                .map(|row| row.join(" · "))
+                .collect::<Vec<_>>()
+                .join("\n")
+        } else {
+            "Line timing only".into()
+        };
+        let lyric = line
+            .text
+            .chars()
+            .collect::<Vec<_>>()
+            .chunks(36)
+            .map(|row| row.iter().collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        Some(format!(
+            "PUBLISH TO LRCLIB\n\n{}\n\nLine {} of {} · {:.3}–{:.3} s\n{lyric}\n{words}\n\nUploads are public and permanent.\nPublish only lyrics you have permission to share.\n\n↑ / ↓: review line    Esc: cancel\nEnter: publish lyrics and timing",
+            draft.label(),
+            page + 1,
+            draft.lines().len(),
+            line.start_ms as f64 / 1000.0,
+            line.end_ms as f64 / 1000.0
+        ))
+    } else if settings.help {
         // Keep answering the keys that are tried while reading.
         Some(match &settings.flash {
             Some((m, _)) => format!("{}\n\n{m}", help()),
@@ -2704,17 +2833,26 @@ fn overlay(
             _ => 1.0,
         };
         // Notes and the remote are read from the sofa.
-        let far = remote.is_some() || (settings.party && !settings.overlay);
-        let big = if far && !settings.help {
+        let far = settings.publish.is_none()
+            && (remote.is_some() || (settings.party && !settings.overlay));
+        let big = if settings.publish.is_some() {
+            let rows = body.lines().count().max(1) as f32;
+            let width = body.lines().map(|l| l.chars().count()).max().unwrap_or(1) as f32;
+            ((w.height() - 48.0) / (rows * 21.0))
+                .min((w.width() - 48.0) / (width * 11.0))
+                .clamp(0.2, 1.0)
+        } else if far && !settings.help {
             (w.height() / 700.0).max(1.0)
         } else {
             1.0
         };
-        let label = if settings.overlay && !settings.help && remote.is_none() {
-            format!("[display {}]\n{body}", i + 1)
-        } else {
-            body.clone()
-        };
+        let label =
+            if settings.publish.is_none() && settings.overlay && !settings.help && remote.is_none()
+            {
+                format!("[display {}]\n{body}", i + 1)
+            } else {
+                body.clone()
+            };
         if t.0 != label {
             t.0 = label;
         }
@@ -2813,8 +2951,13 @@ mod tests {
 
     impl Session {
         fn new(timer: u32) -> Self {
+            Self::with_namespace(timer, "demo")
+        }
+
+        fn with_namespace(timer: u32, namespace: &str) -> Self {
             let demo = &spotvisual_engine::demo::demo_tracks(Duration::from_secs(20))[0];
             let mut track = demo.track.clone();
+            track.key.namespace = namespace.into();
             track.art = Some("/cover.png".into());
             let src = "[00:02.00]one two three\n[00:05.00]four five\n[00:08.00]six\n";
             let lyrics = spotvisual_core::lyrics::parse_lrc(src, Some(20_000))
@@ -3100,6 +3243,54 @@ mod tests {
             s.press(&[KeyCode::KeyT]);
         }
         assert!(s.settings().timer.ends.is_none());
+    }
+
+    #[test]
+    fn publishing_needs_saved_taps_and_separate_confirmation() {
+        let mut s = Session::with_namespace(0, "local");
+        s.press(&[KeyCode::KeyU]);
+        assert!(s.settings().publish.is_none());
+        let raw = s.timeline();
+        let starts = vec![2_100, 2_600, 3_400];
+        let taps = Taps {
+            source: raw.source_fingerprint.clone(),
+            lines: [(0, starts.clone())].into(),
+        };
+        s.app
+            .world_mut()
+            .resource_mut::<Link>()
+            .0
+            .get_mut()
+            .unwrap()
+            .taps
+            .as_mut()
+            .unwrap()
+            .saved
+            .insert(s.track.key.to_string(), taps);
+        s.press(&[KeyCode::KeyU, KeyCode::Enter]);
+        assert!(
+            s.commands.try_recv().is_err(),
+            "opening the preview sends nothing"
+        );
+        s.press(&[KeyCode::Escape]);
+        assert!(s.settings().publish.is_none());
+        assert!(s.commands.try_recv().is_err());
+        s.press(&[KeyCode::KeyU]);
+        s.press(&[KeyCode::ArrowDown]);
+        assert_eq!(s.settings().publish.as_ref().unwrap().2, 1);
+        s.press(&[KeyCode::Enter]);
+        let PlayerCommand::PublishLyrics(draft) = s.commands.try_recv().unwrap() else {
+            panic!("expected publish")
+        };
+        assert_eq!(
+            draft.lines()[0]
+                .words
+                .iter()
+                .map(|w| w.start_ms)
+                .collect::<Vec<_>>(),
+            starts
+        );
+        assert!(s.settings().publish.is_none());
     }
 
     #[test]

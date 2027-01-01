@@ -49,7 +49,7 @@ pub(crate) fn remote_input(
     let Ok(link) = link.0.try_lock() else { return };
     let Some(remote) = &link.remote else { return };
     for c in remote.commands.try_iter() {
-        if settings.tap.is_some() || settings.search.is_some() {
+        if settings.tap.is_some() || settings.search.is_some() || settings.publish.is_some() {
             continue; // the keys have other meanings then
         }
         let key = match c {

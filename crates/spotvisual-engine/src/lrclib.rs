@@ -5,7 +5,10 @@
 use crate::provider::LyricsProvider;
 use async_trait::async_trait;
 use serde::Deserialize;
-use spotvisual_core::lyrics::{LyricsError, TimedLyrics, is_spaceless, parse_lrc};
+use sha2::{Digest, Sha256};
+use spotvisual_core::lyrics::{
+    LyricsError, TimedLine, TimedLyrics, TimingAccuracy, is_spaceless, parse_lrc,
+};
 use spotvisual_core::{Track, TrackKey};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -112,18 +115,223 @@ fn word_lrc(yaml: &str) -> Option<String> {
     Some(out)
 }
 
+/// Submission assembled before preview. Only primary lyrics are shared.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Submission {
+    title: String,
+    artist: String,
+    album: String,
+    duration_ms: u64,
+    lines: Vec<TimedLine>,
+}
+
+impl Submission {
+    pub fn new(track: &Track, mut lines: Vec<TimedLine>) -> Result<Self, String> {
+        let artist = track.artist_line();
+        let (album, duration_ms) = (
+            track.album.as_deref().unwrap_or(""),
+            track.duration_ms.unwrap_or(0),
+        );
+        if track.title.trim().is_empty()
+            || artist.trim().is_empty()
+            || album.trim().is_empty()
+            || !(1_000..=3_600_000).contains(&duration_ms)
+        {
+            return Err(
+                "Publishing requires a title, artist, album and duration from 1 to 3600 seconds."
+                    .into(),
+            );
+        }
+        if lines.is_empty()
+            || lines.iter().any(|l| {
+                l.text.trim().is_empty() || l.end_ms > duration_ms || l.start_ms >= l.end_ms
+            })
+        {
+            return Err(
+                "No valid synced lyrics to publish. Check the taps against the track duration."
+                    .into(),
+            );
+        }
+        for line in &mut lines {
+            line.second.clear();
+        }
+        Ok(Self {
+            title: track.title.clone(),
+            artist,
+            album: album.into(),
+            duration_ms,
+            lines,
+        })
+    }
+
+    pub fn label(&self) -> String {
+        format!(
+            "{} — {}\n{} · {:.3} s",
+            self.title,
+            self.artist,
+            self.album,
+            self.duration_ms as f64 / 1000.0
+        )
+    }
+
+    pub fn lines(&self) -> &[TimedLine] {
+        &self.lines
+    }
+
+    fn body(&self) -> Result<serde_json::Value, String> {
+        use serde_json::json;
+        let lines: Vec<_> = self
+            .lines
+            .iter()
+            .map(|line| {
+                let mut l =
+                    json!({"text": line.text, "start_ms": line.start_ms, "end_ms": line.end_ms});
+                if !line.words.is_empty()
+                    && line
+                        .words
+                        .iter()
+                        .all(|w| w.accuracy == TimingAccuracy::Exact)
+                {
+                    let mut words = Vec::with_capacity(line.words.len());
+                    for (i, word) in line.words.iter().enumerate() {
+                        let space = line.words.get(i + 1).is_some_and(|next| !next.glued);
+                        let text = if space {
+                            format!("{} ", word.text)
+                        } else {
+                            word.text.clone()
+                        };
+                        words.push(
+                            json!({"text": text, "start_ms": word.start_ms, "end_ms": word.end_ms}),
+                        );
+                    }
+                    l["words"] = json!(words);
+                }
+                l
+            })
+            .collect();
+        let lyricsfile = serde_yaml_ng::to_string(&json!({
+            "version": "1.0", "metadata": {"title": self.title, "artist": self.artist,
+                "album": self.album, "duration_ms": self.duration_ms}, "lines": lines,
+        }))
+        .map_err(|e| e.to_string())?;
+        Ok(
+            json!({"trackName": self.title, "artistName": self.artist, "albumName": self.album,
+            "duration": self.duration_ms as f64 / 1000.0, "lyricsfile": lyricsfile}),
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct Challenge {
+    prefix: String,
+    target: String,
+}
+
+impl Challenge {
+    fn token(
+        self,
+        deadline: std::time::Instant,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<String, String> {
+        let mut target = [0; 32];
+        if self.target.len() != 64 || !self.target.as_bytes().iter().all(u8::is_ascii_hexdigit) {
+            return Err("LRCLIB returned an invalid challenge target.".into());
+        }
+        for (i, byte) in target.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&self.target[2 * i..2 * i + 2], 16)
+                .map_err(|e| e.to_string())?;
+        }
+        let prefix = Sha256::new_with_prefix(self.prefix.as_bytes());
+        // ponytail: one worker per confirmed submission; parallelize only if LRCLIB raises the difficulty.
+        for nonce in 0u64.. {
+            if nonce % 1024 == 0 && (cancel.is_cancelled() || std::time::Instant::now() >= deadline)
+            {
+                return Err("LRCLIB publish challenge expired or was cancelled.".into());
+            }
+            let mut hash = prefix.clone();
+            let mut digits = [0; 20];
+            let mut i = digits.len();
+            let mut n = nonce;
+            loop {
+                i -= 1;
+                digits[i] = b'0' + (n % 10) as u8;
+                n /= 10;
+                if n == 0 {
+                    break;
+                }
+            }
+            hash.update(&digits[i..]);
+            if hash.finalize()[..] <= target[..] {
+                return Ok(format!("{}:{nonce}", self.prefix));
+            }
+        }
+        Err("LRCLIB publish challenge expired.".into())
+    }
+}
+
 impl Lrclib {
     pub fn new(base: impl Into<String>) -> Self {
         Self {
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
-                .user_agent(concat!("SpotVisual/", env!("CARGO_PKG_VERSION")))
+                .user_agent(concat!(
+                    "SpotVisual/",
+                    env!("CARGO_PKG_VERSION"),
+                    " (",
+                    env!("CARGO_PKG_REPOSITORY"),
+                    ")"
+                ))
                 .build()
                 .expect("http client"),
             base: base.into(),
             choices: None,
             used: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub async fn publish(
+        &self,
+        submission: Submission,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> Result<(), String> {
+        let body = submission.body()?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(280);
+        let request = async {
+            let challenge = self
+                .http
+                .post(format!("{}/api/request-challenge", self.base))
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+                .map_err(|e| e.to_string())?
+                .json::<Challenge>()
+                .await
+                .map_err(|e| e.to_string())?;
+            let worker_cancel = cancel.clone();
+            let token =
+                tokio::task::spawn_blocking(move || challenge.token(deadline, worker_cancel))
+                    .await
+                    .map_err(|e| e.to_string())??;
+            let response = self
+                .http
+                .post(format!("{}/api/publish", self.base))
+                .header("X-Publish-Token", token)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if response.status() != reqwest::StatusCode::CREATED {
+                return Err(format!(
+                    "LRCLIB rejected the upload (HTTP {}).",
+                    response.status().as_u16()
+                ));
+            }
+            Ok(())
+        };
+        cancel
+            .run_until_cancelled(request)
+            .await
+            .unwrap_or_else(|| Err("LRCLIB upload cancelled.".into()))
     }
 
     async fn fetch<T: serde::de::DeserializeOwned>(
@@ -425,6 +633,55 @@ mod tests {
 
     // Placeholder words; "gam" + "ma" are fragments of one word.
     const WORDS: &str = "version: '1.0'\nlines:\n- text: alpha beta\n  start_ms: 1000\n  end_ms: 2500\n  words:\n  - text: 'alpha '\n    start_ms: 1000\n  - text: beta\n    start_ms: 1600\n- text: gamma delta\n  start_ms: 4000\n  end_ms: 6000\n  words:\n  - text: gam\n    start_ms: 4000\n  - text: 'ma '\n    start_ms: 4300\n  - text: delta\n    start_ms: 5000\n";
+
+    #[tokio::test]
+    async fn confirmed_upload_sends_word_timing_and_reports_rejection() {
+        let server = MockServer::start().await;
+        let track = track();
+        assert!(Submission::new(&track, vec![]).is_err());
+        let (lyrics, _) = parse_lrc(&word_lrc(WORDS).unwrap(), track.duration_ms).unwrap();
+        let draft = Submission::new(&track, lyrics.lines).unwrap();
+        Mock::given(method("POST"))
+            .and(path("/api/request-challenge"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "prefix": "fixture", "target": "f".repeat(64),
+            })))
+            .expect(2)
+            .mount(&server)
+            .await;
+        let accepted = Mock::given(method("POST"))
+            .and(path("/api/publish"))
+            .and(wiremock::matchers::header("X-Publish-Token", "fixture:0"))
+            .respond_with(ResponseTemplate::new(201))
+            .expect(1)
+            .mount_as_scoped(&server)
+            .await;
+        let client = Lrclib::new(server.uri());
+        client
+            .publish(draft.clone(), Default::default())
+            .await
+            .unwrap();
+        drop(accepted);
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = requests[1].body_json().unwrap();
+        assert_eq!(body["trackName"], track.title);
+        assert_eq!(body["duration"], 30.4);
+        let synced = word_lrc(body["lyricsfile"].as_str().unwrap()).unwrap();
+        let decoded = parse_lrc(&synced, track.duration_ms).unwrap().0;
+        assert_eq!(decoded.lines[0].words[1].start_ms, 1600);
+        assert_eq!(decoded.lines[0].text, "alpha beta");
+        Mock::given(path("/api/publish"))
+            .respond_with(ResponseTemplate::new(400))
+            .mount(&server)
+            .await;
+        assert!(
+            client
+                .publish(draft, Default::default())
+                .await
+                .unwrap_err()
+                .contains("400")
+        );
+    }
 
     #[test]
     fn lyricsfile_gives_exact_word_times() {

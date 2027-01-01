@@ -33,6 +33,9 @@ pub trait Backend: Send + Sync + 'static {
     fn disconnect_spotify(&self);
     /// Opens a native file chooser; the choice is reported through `status`.
     fn choose_playlist(&self);
+    fn choose_music_folder(&self, dropped: Option<PathBuf>);
+    /// Choose an MP4 destination and export the first song off the UI thread.
+    fn export_video(&self, choices: Choices);
     fn start(&self, request: &StartRequest) -> Result<Session, String>;
     fn stop(&self);
     /// Persist the display choices.
@@ -65,6 +68,8 @@ pub struct HomeStatus {
     pub choices: Choices,
     /// Result of the last background action (e.g. file chooser), if any.
     pub notice: Option<String>,
+    /// Save dialog or video export is running.
+    pub exporting: bool,
     /// Saved arrangement of the monitors.
     pub screens: Vec<ScreenSetup>,
     /// Newer version of the app, when one is out, and its web page.
@@ -267,6 +272,7 @@ pub(crate) enum Action {
     Go,
     /// Try the choices on the demo songs, in a window.
     Preview,
+    ExportVideo,
     Page(Page),
     Menu(Menu),
     Source(Source),
@@ -276,6 +282,7 @@ pub(crate) enum Action {
     Disconnect,
     ChangeApp,
     ChoosePlaylist,
+    ChooseFolder,
     Visual(VisualChoice),
     Layout(LayoutMode),
     Fullscreen,
@@ -314,11 +321,35 @@ pub(crate) struct ClientIdInput;
 pub(crate) fn plugin(app: &mut App) {
     dashboard::plugin(app);
     app.add_systems(PostStartup, preview::setup)
-        .add_systems(Update, (enter_key, close_menu, preview::draw))
+        .add_systems(Update, (enter_key, close_menu, drop_music, preview::draw))
         .add_observer(on_activate)
         .add_observer(on_screen_press)
         .add_observer(on_screen_drag)
         .add_observer(on_screen_drop);
+}
+
+fn drop_music(
+    mut drops: MessageReader<bevy::window::FileDragAndDrop>,
+    shell: Res<Shell>,
+    mut home: ResMut<Home>,
+) {
+    let folder = drops
+        .read()
+        .filter_map(|event| match event {
+            bevy::window::FileDragAndDrop::DroppedFile { path_buf, .. }
+                if !shell.running && path_buf.is_dir() =>
+            {
+                Some(path_buf)
+            }
+            _ => None,
+        })
+        .last();
+    if let Some(folder) = folder {
+        home.choices.source = Source::Playlist;
+        home.backend.save_choices(&home.choices);
+        home.message = None;
+        home.backend.choose_music_folder(Some(folder.clone()));
+    }
 }
 
 fn on_screen_press(ev: On<PointerPress>, boxes: Query<&ScreenBox>, mut home: ResMut<Home>) {
@@ -455,6 +486,7 @@ fn on_activate(
             Step::Wait => {}
         },
         Action::Preview => start(&mut home, &mut commands, true),
+        Action::ExportVideo => backend.export_video(home.choices),
         Action::Page(p) => home.page = p,
         Action::Menu(m) => home.menu = (open != Some(m)).then_some(m),
         Action::SaveClientId => {
@@ -479,6 +511,11 @@ fn on_activate(
         Action::Disconnect => backend.disconnect_spotify(),
         Action::ChangeApp => backend.forget_client_id(),
         Action::ChoosePlaylist => backend.choose_playlist(),
+        Action::ChooseFolder => {
+            home.choices.source = Source::Playlist;
+            backend.save_choices(&home.choices);
+            backend.choose_music_folder(None);
+        }
         Action::ForgetLook(i) => {
             if i < home.looks.len() {
                 let (track, _) = home.looks.remove(i);
@@ -716,6 +753,7 @@ mod tests {
                     beat_delay_ms: None,
                 },
                 notice: None,
+                exporting: false,
                 screens: Vec::new(),
                 update: None,
             }
@@ -730,6 +768,10 @@ mod tests {
         }
         fn disconnect_spotify(&self) {}
         fn choose_playlist(&self) {}
+        fn choose_music_folder(&self, path: Option<PathBuf>) {
+            self.ask(path.map_or_else(|| "choose folder".into(), |p| p.display().to_string()));
+        }
+        fn export_video(&self, _: Choices) {}
         fn start(&self, request: &StartRequest) -> Result<Session, String> {
             self.ask(format!("start {:?}", request.source));
             Err("no engine here".into())
@@ -741,6 +783,40 @@ mod tests {
             Vec::new()
         }
         fn forget_song_look(&self, _: &str) {}
+    }
+
+    #[test]
+    fn dropped_folder_becomes_source_only_on_home_screen() {
+        use bevy::window::FileDragAndDrop;
+        let fake = Arc::new(Fake {
+            spotify: Mutex::new(SpotifyStatus::Connected),
+            asked: Mutex::default(),
+        });
+        let mut app = App::new();
+        app.add_message::<FileDragAndDrop>()
+            .insert_resource(Home::new(fake.clone()))
+            .insert_resource(Shell {
+                running: false,
+                has_home: true,
+            })
+            .add_systems(Update, drop_music);
+        let window = app.world_mut().spawn_empty().id();
+        let path = std::env::current_dir().unwrap();
+        let drop = FileDragAndDrop::DroppedFile {
+            window,
+            path_buf: path.clone(),
+        };
+        app.world_mut().write_message(drop.clone());
+        app.update();
+        assert_eq!(
+            app.world().resource::<Home>().choices.source,
+            Source::Playlist
+        );
+        assert_eq!(*fake.asked.lock().unwrap(), [path.display().to_string()]);
+        app.world_mut().resource_mut::<Shell>().running = true;
+        app.world_mut().write_message(drop);
+        app.update();
+        assert_eq!(*fake.asked.lock().unwrap(), [path.display().to_string()]);
     }
 
     #[test]

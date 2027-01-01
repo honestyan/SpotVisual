@@ -137,6 +137,7 @@ enum When {
     Message,
     NoMilkdrop,
     HasLooks,
+    ExportVideo,
 }
 /// A page that can be longer than the window.
 #[derive(Component)]
@@ -589,7 +590,14 @@ impl Kit {
                         .with_child((Live::Layout, label("", 14.0, TEXT)));
                     });
                 });
-                self.button(r, Action::Preview, Look::Plain, icon::OPEN, "Preview");
+                r.spawn(row(8.0)).with_children(|actions| {
+                    actions
+                        .spawn((When::ExportVideo, Node::default()))
+                        .with_children(|b| {
+                            self.button(b, Action::ExportVideo, Look::Plain, "", "Export video…");
+                        });
+                    self.button(actions, Action::Preview, Look::Plain, icon::OPEN, "Preview");
+                });
             });
             c.spawn((
                 PreviewBox,
@@ -1277,6 +1285,13 @@ impl Kit {
                     c.spawn(row(10.0)).with_children(|r| {
                         let choose = Action::ChoosePlaylist;
                         self.button(r, choose, Look::Plain, "", "Choose playlist…");
+                        self.button(
+                            r,
+                            Action::ChooseFolder,
+                            Look::Plain,
+                            "",
+                            "Choose music folder…",
+                        );
                     });
                 });
             });
@@ -1874,9 +1889,7 @@ fn live_text(live: Live, home: &Home, status: &HomeStatus, refresh_hz: &[u32]) -
         },
         Live::Playlist => match &status.playlist {
             Some(p) => p.display().to_string(),
-            None => "A playlist is a JSON file that lists your audio and lyrics files (see \
-                     README)."
-                .into(),
+            None => "Drop a music folder here, choose one, or open a playlist JSON file.".into(),
         },
         Live::Message => home
             .message
@@ -1937,7 +1950,12 @@ fn is_shown(when: When, home: &Home, status: &HomeStatus) -> bool {
         When::Message => home.message.is_some() || status.notice.is_some(),
         When::NoMilkdrop => !status.projectm_available,
         When::HasLooks => !home.looks.is_empty(),
+        When::ExportVideo => exportable(home.choices().source, status),
     }
+}
+
+fn exportable(source: Source, status: &HomeStatus) -> bool {
+    source == Source::Demo || (source == Source::Playlist && status.playlist.is_some())
 }
 
 /// Whether a button works now, and whether it stands for the current choice.
@@ -1946,6 +1964,7 @@ fn button_state(action: Action, home: &Home, status: &HomeStatus) -> (bool, bool
     let waiting = status.spotify == SpotifyStatus::Connecting;
     match action {
         Action::Go => (next_step(c.source, status) != Step::Wait, false),
+        Action::ExportVideo => (exportable(c.source, status) && !status.exporting, false),
         Action::Connect | Action::ChangeApp => (!waiting, false),
         Action::Page(p) => (true, home.page == p),
         Action::Menu(m) => (true, home.menu == Some(m)),

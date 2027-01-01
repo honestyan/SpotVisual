@@ -5756,6 +5756,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha2",
  "spotvisual-core",
+ "symphonia",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

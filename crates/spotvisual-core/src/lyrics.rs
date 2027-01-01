@@ -52,6 +52,9 @@ pub struct TimedLine {
     pub end_ms: u64,
     pub text: String,
     pub words: Vec<TimedWord>,
+    /// Optional translation or other text shown with this line.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub second: String,
     /// Singer when the lyrics mark who sings: 1, 2, … in order of their first
     /// line. 0 = not marked, or everyone together.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -67,7 +70,7 @@ pub struct TimedLyrics {
     pub lines: Vec<TimedLine>,
     /// True for tracks known to have no vocals: never generate fake lyrics.
     pub instrumental: bool,
-    /// Stable fingerprint of the source document.
+    /// Stable fingerprint of the primary source document (also identifies saved taps).
     pub fingerprint: String,
     /// Human-readable source format, e.g. "lrc", "json".
     pub format: String,
@@ -82,6 +85,33 @@ impl TimedLyrics {
             format: "instrumental".into(),
         }
     }
+    /// Attach the nearest secondary start within 1 second, earlier on ties.
+    /// The secondary lines must be sorted by start time, as in the importers.
+    pub fn add_second(&mut self, other: &Self) {
+        if other.lines.is_empty() {
+            return;
+        }
+        for line in &mut self.lines {
+            let at = other.lines.partition_point(|l| l.start_ms < line.start_ms);
+            let nearest = at
+                .checked_sub(1)
+                .and_then(|i| other.lines.get(i))
+                .into_iter()
+                .chain(other.lines.get(at))
+                .min_by_key(|l| l.start_ms.abs_diff(line.start_ms));
+            if let Some(second) = nearest.filter(|l| l.start_ms.abs_diff(line.start_ms) <= 1_000) {
+                // Equal LRC timestamps may have been merged into one long line.
+                let end = second
+                    .text
+                    .char_indices()
+                    .nth(MAX_LINE_CHARS)
+                    .map_or(second.text.len(), |(i, _)| i);
+                line.second.clear();
+                line.second.push_str(second.text[..end].trim());
+            }
+        }
+    }
+
     pub fn has_estimated_words(&self) -> bool {
         self.lines
             .iter()
@@ -359,6 +389,11 @@ pub fn parse_lrc(
             report.malformed_lines += 1;
             continue;
         }
+        if times.len() > MAX_LINES - entries.len() {
+            return Err(LyricsError::Parse(format!(
+                "more than {MAX_LINES} timed lines"
+            )));
+        }
         for t in times {
             let order = entries.len();
             entries.push(RawEntry {
@@ -368,11 +403,6 @@ pub fn parse_lrc(
                 words: words.clone(),
                 voice: 0,
             });
-        }
-        if entries.len() > MAX_LINES {
-            return Err(LyricsError::Parse(format!(
-                "more than {MAX_LINES} timed lines"
-            )));
         }
     }
     if !saw_timestamp {
@@ -452,6 +482,7 @@ pub fn parse_lrc(
             end_ms: end,
             text: e.text.clone(),
             words,
+            second: String::new(),
             voice: e.voice,
         });
     }
@@ -826,6 +857,7 @@ pub fn parse_word_json(src: &str, duration_ms: Option<u64>) -> Result<TimedLyric
             end_ms: end,
             text,
             words,
+            second: String::new(),
             voice: l.voice,
         });
     }
@@ -876,6 +908,29 @@ mod tests {
                 w_prev = w.start_ms;
             }
         }
+    }
+
+    #[test]
+    fn second_line_matches_nearest_start_within_one_second() {
+        let (mut main, _) =
+            parse_lrc("[00:02]one\n[00:06]two\n[00:10]three\n[00:14]four", None).unwrap();
+        let long = "é".repeat(MAX_LINE_CHARS);
+        let (second, _) = parse_lrc(
+            &format!(
+                "[00:14]{long}\n[00:14]overflow\n[00:07.9]too far\n[00:03]later\n[00:01]earlier\n[00:09]at limit\n[00:10.1]closer"
+            ),
+            None,
+        )
+        .unwrap();
+        main.add_second(&second);
+        assert_eq!(
+            main.lines
+                .iter()
+                .map(|l| l.second.as_str())
+                .collect::<Vec<_>>(),
+            ["earlier", "", "closer", long.as_str()]
+        );
+        assert_eq!(main.lines[0].words[0].text, "one");
     }
 
     #[test]

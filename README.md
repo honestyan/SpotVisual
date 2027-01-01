@@ -128,7 +128,7 @@ Run `spotvisual` with no arguments (or use the SpotVisual entry in the app menu)
 * **Overview:** a live preview of your style, colours and screens, drawn by the same renderer as the visuals; what to show (lyrics, or with projectM installed lyrics over MilkDrop or MilkDrop alone); which screens to use; and what to follow. *Preview* plays the built-in demo with your settings.
 * **Visual styles:** style, colours, font and effect mix, and the list of songs with [their own look](#a-look-for-each-song) (see [Styles and colours](#styles-and-colours)).
 * **Displays:** one screen, one picture across all of them, or a separate picture on each, and a map to arrange them (see [Arranging screens](#arranging-screens)).
-* **Playback sources:** the Spotify login, [other players](#other-media-players-mpris) and a [local playlist](#local-playlists).
+* **Playback sources:** the Spotify login, [other players](#other-media-players-mpris), and [music folders and local playlists](#local-playlists).
 * **Settings:** fullscreen, [party mode](#party-mode), reduced motion, the [phone remote](#phone-remote), the [sleep timer](#screen-and-sleep-timer), lyrics timing for Spotify and *Check for updates*. With that one on, SpotVisual asks GitHub for the latest version number when the home screen opens, and shows a button to its page if it is newer. It never downloads or installs anything. You can also set `check = false` under `[updates]`.
 
 The button at the top right, or **Enter**, starts the visuals with the source you chose: Spotify, another player, a local playlist or the demo. When something is missing, such as the Spotify login, it takes you there first.
@@ -155,8 +155,10 @@ spotvisual demo [--mode lyrics|milkdrop|hybrid|ambient] [--layout single|indepen
                 [--windowed] [--reduced-motion] [--offset-ms N] [--mute] [--no-cache]
                 [--simulate-stacked] [--track-seconds 36]
 spotvisual run --provider local --playlist ./playlist.json [same view flags]
+spotvisual run --provider local --playlist ./music [same view flags]
 spotvisual run --provider spotify [same view flags]
 spotvisual run --provider mpris [same view flags]    # VLC, mpv, browsers, ...
+spotvisual export [--playlist ./music] --track 1 --size 1080x1920 --out clip.mp4 [--from 12.5] [--to 27.5] [--fps 30]
 spotvisual doctor
 spotvisual auth spotify | auth status | auth logout
 spotvisual inspect --provider spotify [--show-titles]
@@ -191,6 +193,7 @@ spotvisual bench [--iterations 200]          # procedural planning benchmark
 | M | [phone remote](#phone-remote): show its QR code |
 | L | Spotify and other players: use the next lyrics match for this track (remembered) |
 | Shift + L | Spotify and other players: [find lyrics by text](#finding-lyrics-by-text) and pick them (remembered) |
+| U | Preview saved word timing for public upload to LRCLIB |
 | Alt + ← / → | the beat comes later / earlier by 20 ms (Shift: 100 ms), for speakers that play late (see [Beat](#beat)) |
 | Space / media Play | play/pause (demo, local, other players; Spotify needs Premium) |
 | N / P, media Next / Previous | next / previous (demo, local, other players; Spotify needs Premium) |
@@ -264,6 +267,8 @@ A small web page for your phone with play, pause, skip, style, colours, party mo
 
 When the words of a song do not land where they are sung, time them yourself. Press **W** during a song that has synced lines. Tap **Space** each time the marked word is sung. **Backspace** starts the line again, **Delete** forgets all taps for the song, **W** saves and **Esc** leaves without saving. Lines you do not tap keep their old timing, so you can do one verse now and the rest later. The times are kept in `tapped-words.json` in the data folder, without the text of the lyrics, and are used whenever the same lyrics play again.
 
+Press **U** to review an LRCLIB submission after saving taps. Use **↑** and **↓** to review the primary lyrics and timing line by line. **Esc** cancels without uploading. **Enter** publishes the displayed song metadata and lyrics. Uploads are public and permanent; only share lyrics you have permission to publish. SpotVisual needs the song's title, artist, album and duration. It does not include your translation or romanization.
+
 ## Finding lyrics by text
 
 When a song has no lyrics or the wrong ones, press **Shift + L**. The search starts with the artist and title as the player names them. Change the words, press **Enter** to search [LRCLIB](https://lrclib.net) again, choose with **↑** and **↓** and press **Enter** to use the lyrics. Each result shows for how long a song it was made and how far that is from yours; the closest come first. The choice is remembered for the song (**L** goes on to other matches). Your own file in the lyrics folder always wins.
@@ -282,6 +287,8 @@ The sleep timer pauses the music after the chosen time, and then the screen may 
 
 ## Local playlists
 
+Drop a music folder onto the home screen or click **Choose music folder…** under **Playback sources**. Native Wayland does not support dropping folders in this version; use the chooser. SpotVisual scans folders and subfolders for FLAC, MP3, Ogg Vorbis and WAV, reads tags, and uses the filename for missing titles. Put `Song.lrc` (or `Song.json`) next to `Song.flac` to load the lyrics. No playlist JSON needed.
+
 `playlist.json` (paths are relative to the playlist file). See `tests/fixtures/playlist.example.json`:
 
 ```json
@@ -298,6 +305,8 @@ The sleep timer pauses the music after the chosen time, and then the screen may 
 
 ### Lyrics formats
 
+**Second line.** Put `Song.second.lrc` beside `Song.lrc` or `Song.json` with your own romanization or translation. Match its timestamps to the primary lines; a line further than one second from its nearest primary line is ignored. In the lyrics override folder, use `<id>.second.lrc` or `Artist - Title.second.lrc` to add a second line to existing lyrics.
+
 **LRC.** Supports `[mm:ss.xx]` with several timestamps per line, metadata tags, `[offset:+ms]` (positive = earlier), Unicode, and blank lines (they mark instrumental gaps). Malformed lines are skipped and counted. Lines with equal timestamps are merged in file order. A line ends where the next one starts, or at the track duration. **Enhanced LRC** word tags (`<mm:ss.xx>word`) give exact word timing.
 
 **Duets.** A label at the start of a line sets its singer: `F:`, `M:` and `D:` (both), `v1:` and `v2:`, or a name that comes back, such as `Ana:`. A label also counts for the lines after it, until the next one, and is not shown. Labels only count when the song marks at least two singers, so an ordinary colon in a line stays.
@@ -311,6 +320,18 @@ The sleep timer pauses the music after the chosen time, and then the screen may 
 ```
 
 A line may have a `"voice"`: 1 for the first singer, 2 for the second and so on; 0 or none means everyone. When a line has no word timings, SpotVisual spreads the words over the line with a syllable/character heuristic. These words are labeled `estimated` (the overlay shows "word timing estimated"). SpotVisual never claims true word sync for them. Instrumental tracks never get invented lyrics. Unsynchronized (plain text) lyrics are rejected.
+
+## Video export
+
+Install `ffmpeg` with `libx264` on your `PATH`. Export writes H.264 video and AAC audio to a new MP4; it never overwrites a file. Use audio you have permission to export. Spotify, other players and MilkDrop are not exported.
+
+Select **Demo** or **Local playlist** on the home screen and click **Export video…** to save the first song at 1080×1920 and 30 fps. On Linux, the save dialog requires `zenity`. For another track, size or clip range, use the CLI:
+
+```bash
+spotvisual export --playlist ./playlist.json --track 2 --size 1080x1920 --from 12.5 --to 27.5 --out clip.mp4
+```
+
+Track numbers start at 1. `--from` and `--to` are seconds, defaulting to the start and end of the song. Both dimensions must be even. Omit `--playlist` to export a built-in demo track offline.
 
 ## Architecture
 

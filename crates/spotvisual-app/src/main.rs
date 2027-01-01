@@ -1,6 +1,7 @@
 //! `spotvisual` — See the sound.
 
 mod config;
+mod export;
 mod home;
 mod session_log;
 
@@ -93,10 +94,12 @@ enum Command {
         view: ViewArgs,
         #[arg(long, value_parser = ["local", "spotify", "mpris"])]
         provider: String,
-        /// Local playlist JSON (provider=local).
+        /// Music folder or playlist JSON (provider=local).
         #[arg(long)]
         playlist: Option<PathBuf>,
     },
+    /// Export a lyrics video from the demo or authorized local audio (requires FFmpeg).
+    Export(export::ExportArgs),
     /// Report graphics, audio, projectM and configuration diagnostics (no secrets).
     Doctor,
     /// Spotify authorization (official PKCE flow: playback state, plus play/pause/skip).
@@ -194,6 +197,7 @@ fn main() -> Result<()> {
             "mpris" => run_remote(start_mpris(&cfg, &view)?),
             _ => run_remote(start_spotify(&cfg, &view)?),
         },
+        Command::Export(args) => export::cli(&cfg, args),
         Command::Doctor => doctor(&cfg, &cfg_path),
         Command::Auth { action } => auth(&cfg, action),
         Command::Inspect { show_titles, .. } => inspect(&cfg, show_titles),
@@ -649,7 +653,7 @@ fn start_local(
             Arc::new(player.clone()),
             scheduler,
             WatchConfig::local(),
-            sink,
+            sink.clone(),
             cancel.clone(),
         ));
         if let Some(c) = cache {
@@ -660,10 +664,32 @@ fn start_local(
             });
         }
     }
+    let (commands, command_rx) = std::sync::mpsc::channel();
+    {
+        let (handle, cancel, player) = (rt.handle().clone(), cancel.clone(), player.commands());
+        std::thread::spawn(move || {
+            let publisher = publisher();
+            for cmd in command_rx {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                match cmd {
+                    PlayerCommand::PublishLyrics(draft) => {
+                        publish(&handle, &publisher, &sink, &cancel, draft)
+                    }
+                    cmd => {
+                        if player.send(cmd).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+    }
     let (rc, visual) = render_cfg(cfg, view, label, None);
     let link = EngineLink {
         events: rx,
-        commands: Some(player.commands()),
+        commands: Some(commands),
         analyzer: audio.then_some(analyzer),
         visual,
         devices: None,
@@ -849,9 +875,14 @@ fn start_remote(
         let spotify_allowed = cfg.spotify.synchronized_visuals_authorized;
         let sink = sink.clone();
         std::thread::spawn(move || {
+            let publisher = publisher();
             for cmd in command_rx {
                 if cancel.is_cancelled() {
                     break;
+                }
+                if let PlayerCommand::PublishLyrics(draft) = cmd {
+                    publish(&handle, &publisher, &sink, &cancel, draft);
+                    continue;
                 }
                 if cmd == PlayerCommand::NextLyricsMatch {
                     let msg = match &lrclib {
@@ -927,6 +958,34 @@ fn start_remote(
             log,
         },
     ))
+}
+
+fn publisher() -> Arc<(Lrclib, tokio::sync::Mutex<()>)> {
+    Arc::new((
+        Lrclib::new(spotvisual_engine::lrclib::DEFAULT_BASE),
+        tokio::sync::Mutex::new(()),
+    ))
+}
+
+fn publish(
+    rt: &tokio::runtime::Handle,
+    publisher: &Arc<(Lrclib, tokio::sync::Mutex<()>)>,
+    sink: &EngineSink,
+    cancel: &CancellationToken,
+    draft: spotvisual_engine::lrclib::Submission,
+) {
+    let (publisher, sink, cancel) = (publisher.clone(), sink.clone(), cancel.clone());
+    rt.spawn(async move {
+        let message = if let Ok(_guard) = publisher.1.try_lock() {
+            match publisher.0.publish(draft, cancel).await {
+                Ok(()) => "Published timing to LRCLIB.".into(),
+                Err(e) => format!("Could not publish to LRCLIB: {e}"),
+            }
+        } else {
+            "An LRCLIB upload is already in progress.".into()
+        };
+        sink(EngineEvent::Notice(message));
+    });
 }
 
 /// L key: switch the current track to the next LRCLIB upload and prepare it

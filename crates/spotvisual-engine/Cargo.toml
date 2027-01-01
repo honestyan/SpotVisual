@@ -24,6 +24,7 @@ getrandom = "0.4"
 keyring = "4.2"
 zbus = "5" # already in the tree through keyring
 rodio = { version = "0.23", default-features = false, features = ["playback", "mp3", "flac", "vorbis", "wav"] }
+symphonia = { version = "0.5", default-features = false, features = ["mp3", "flac", "ogg", "vorbis", "wav", "pcm"] }
 rtrb = "0.4"
 rustfft = "6.4"
 serde_yaml_ng = "0.10.0"

@@ -35,7 +35,8 @@ pub struct AudioTap {
 }
 
 impl AudioTap {
-    fn push(&self, batch: &[f32]) {
+    /// Queue mono PCM. Without an attached live source, the ring uses 44.1 kHz.
+    pub fn push(&self, batch: &[f32]) {
         let Ok(mut p) = self.producer.try_lock() else {
             self.dropped
                 .fetch_add(batch.len() as u64, Ordering::Relaxed);

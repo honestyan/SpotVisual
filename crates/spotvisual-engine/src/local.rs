@@ -3,6 +3,7 @@
 //! visualization tap. Also hosts the local lyrics provider.
 
 use crate::audio::{AudioTap, DemoSynth, TapSource};
+use crate::overrides::{SECOND, add_second, second_revision, stamp};
 use crate::provider::{LyricsProvider, PlaybackError, PlaybackProvider};
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -64,6 +65,7 @@ pub enum PlayerCommand {
     SearchLyrics(Track, String),
     /// Use the lyrics with this LRCLIB id for the track from now on.
     UseLyrics(TrackKey, u64),
+    PublishLyrics(crate::lrclib::Submission),
     Shutdown,
 }
 
@@ -100,16 +102,154 @@ fn probe_duration(path: &Path) -> Option<u64> {
     Some(d.as_millis() as u64)
 }
 
-/// Load a local playlist JSON (see README). Paths are relative to the playlist.
+fn scan_folder(root: &Path) -> Result<PlaylistDoc, PlaylistError> {
+    let root = root
+        .canonicalize()
+        .map_err(|e| PlaylistError::Io(root.into(), e))?;
+    let mut pending = vec![root];
+    let mut tracks = Vec::new();
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| PlaylistError::Io(dir.clone(), e))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| PlaylistError::Io(dir.clone(), e))?;
+            if entry.file_name().as_encoded_bytes().starts_with(b".") {
+                continue;
+            }
+            let kind = entry
+                .file_type()
+                .map_err(|e| PlaylistError::Io(entry.path(), e))?;
+            let path = entry.path();
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file()
+                && path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| {
+                        ["flac", "mp3", "ogg", "wav"]
+                            .iter()
+                            .any(|e| ext.eq_ignore_ascii_case(e))
+                    })
+                && let Some(track) = folder_entry(path)
+            {
+                tracks.push(track);
+                if tracks.len() > 10_000 {
+                    return Err(PlaylistError::Invalid("folder exceeds 10000 tracks".into()));
+                }
+            }
+        }
+    }
+    tracks.sort_unstable_by(|(a, x), (b, y)| {
+        let (x, y) = (x.audio.as_deref().unwrap(), y.audio.as_deref().unwrap());
+        (x.parent(), a, x).cmp(&(y.parent(), b, y))
+    });
+    Ok(PlaylistDoc {
+        tracks: tracks.into_iter().map(|(_, t)| t).collect(),
+    })
+}
+
+fn folder_entry(path: PathBuf) -> Option<((u32, u32), PlaylistEntry)> {
+    use symphonia::core::{
+        io::MediaSourceStream,
+        meta::{MetadataRevision, StandardTagKey as Key, Value},
+        probe::Hint,
+    };
+    let file = std::fs::File::open(&path).ok()?;
+    let stream = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut audio = symphonia::default::get_probe()
+        .format(
+            &Hint::new(),
+            stream,
+            &Default::default(),
+            &Default::default(),
+        )
+        .inspect_err(|e| tracing::warn!("{} skipped: {e}", path.display()))
+        .ok()?;
+    let params = &audio.format.default_track()?.codec_params;
+    let duration_ms = params
+        .time_base
+        .zip(params.n_frames)
+        .map(|(tb, frames)| {
+            let time = tb.calc_time(frames);
+            time.seconds
+                .saturating_mul(1000)
+                .saturating_add((time.frac * 1000.0).round() as u64)
+        })
+        .filter(|&ms| ms > 0);
+    let mut tags = Vec::new();
+    let mut collect = |revision: Option<&MetadataRevision>| {
+        for tag in revision.into_iter().flat_map(|r| r.tags()) {
+            let Some(key) = tag.std_key.filter(|key| {
+                matches!(
+                    key,
+                    Key::Album | Key::Artist | Key::TrackTitle | Key::DiscNumber | Key::TrackNumber
+                )
+            }) else {
+                continue;
+            };
+            let value = match &tag.value {
+                Value::String(value) => value
+                    .trim_matches(|c: char| c.is_whitespace() || c == '\0')
+                    .to_owned(),
+                Value::UnsignedInt(n) => n.to_string(),
+                Value::SignedInt(n) => n.to_string(),
+                _ => continue,
+            };
+            if !value.is_empty() {
+                tags.push((key, value));
+            }
+        }
+    };
+    collect(audio.format.metadata().skip_to_latest());
+    collect(audio.metadata.get().as_ref().and_then(|m| m.current()));
+    let tag = |key| {
+        tags.iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, v)| v.as_str())
+    };
+    let number = |key| {
+        tag(key)
+            .and_then(|s| s.split('/').next()?.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    let stem = path.file_stem()?.to_string_lossy();
+    let (artist, title) = stem.split_once(" - ").unwrap_or(("", &stem));
+    let artists = tag(Key::Artist).or_else(|| {
+        (!artist.is_empty() && !artist.bytes().all(|b| b.is_ascii_digit())).then_some(artist)
+    });
+    let lyrics = ["lrc", "json"]
+        .into_iter()
+        .map(|ext| path.with_extension(ext))
+        .find(|p| p.is_file());
+    Some((
+        (number(Key::DiscNumber), number(Key::TrackNumber)),
+        PlaylistEntry {
+            id: None,
+            title: tag(Key::TrackTitle).unwrap_or(title).to_owned(),
+            artists: artists.into_iter().map(str::to_owned).collect(),
+            album: tag(Key::Album).map(str::to_owned),
+            duration_ms,
+            audio: Some(path),
+            lyrics,
+        },
+    ))
+}
+
+/// Load a music folder or a local playlist JSON with paths relative to the file.
 pub fn load_playlist(path: &Path) -> Result<Vec<PlayerTrack>, PlaylistError> {
-    let src =
-        std::fs::read_to_string(path).map_err(|e| PlaylistError::Io(path.to_path_buf(), e))?;
-    let doc: PlaylistDoc =
-        serde_json::from_str(&src).map_err(|e| PlaylistError::Invalid(e.to_string()))?;
+    let doc = if path.is_dir() {
+        scan_folder(path)?
+    } else {
+        let src = std::fs::read_to_string(path).map_err(|e| PlaylistError::Io(path.into(), e))?;
+        serde_json::from_str(&src).map_err(|e| PlaylistError::Invalid(e.to_string()))?
+    };
     if doc.tracks.is_empty() || doc.tracks.len() > 10_000 {
-        return Err(PlaylistError::Invalid(
-            "playlist needs 1..=10000 tracks".into(),
-        ));
+        let why = if path.is_dir() {
+            "folder contains no playable FLAC, MP3, Ogg Vorbis or WAV tracks"
+        } else {
+            "playlist needs 1..=10000 tracks"
+        };
+        return Err(PlaylistError::Invalid(why.into()));
     }
     let base = path.parent().unwrap_or(Path::new("."));
     let resolve = |p: &PathBuf| {
@@ -426,7 +566,8 @@ fn player_thread(
                 | PlayerCommand::SwapNext
                 | PlayerCommand::NextLyricsMatch
                 | PlayerCommand::SearchLyrics(..)
-                | PlayerCommand::UseLyrics(..),
+                | PlayerCommand::UseLyrics(..)
+                | PlayerCommand::PublishLyrics(..),
             ) => {}
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -521,14 +662,8 @@ impl LyricsProvider for LocalLyrics {
             LyricsSpec::None => Some("none".into()),
             LyricsSpec::Embedded { content, .. } => Some(fingerprint(&[content.as_bytes()])),
             LyricsSpec::File(p) => {
-                let m = tokio::fs::metadata(p).await.ok()?;
-                let mtime = m
-                    .modified()
-                    .ok()?
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .ok()?
-                    .as_nanos();
-                Some(format!("{}-{mtime}", m.len()))
+                let base = stamp(p).await?;
+                second_revision(Some(base), Some(&p.with_extension(SECOND))).await
             }
         }
     }
@@ -552,7 +687,9 @@ impl LyricsProvider for LocalLyrics {
                     .await
                     .map_err(|e| LyricsError::Parse(e.to_string()))?;
                 let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-                parse_by_extension(ext, &src, *duration)
+                let mut lyrics = parse_by_extension(ext, &src, *duration)?;
+                add_second(&mut lyrics, &path.with_extension(SECOND), *duration).await;
+                Ok(lyrics)
             }
         }
     }
@@ -647,6 +784,41 @@ mod tests {
         std::thread::sleep(Duration::from_millis(400));
         assert_ne!(snapshot(&p).track.unwrap().key, k0);
         p.send(PlayerCommand::Shutdown);
+    }
+
+    #[test]
+    fn folder_loads_playable_tracks_and_matches_lyrics() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(load_playlist(dir.path()).is_err());
+        let sub = dir.path().join("album");
+        std::fs::create_dir(&sub).unwrap();
+        // One second of silence, mono 8 kHz PCM.
+        let mut wav = b"RIFF\xa4\x3e\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\x80\x3e\0\0\x02\0\x10\0data\x80\x3e\0\0".to_vec();
+        wav.resize(16_044, 0);
+        std::fs::write(sub.join("Band - Song.WAV"), &wav).unwrap();
+        let mut tagged = wav.clone();
+        tagged.splice(
+            36..36,
+            *b"LIST\x24\0\0\0INFOINAM\x08\0\0\0Tagged\0\0IART\x08\0\0\0Artist\0\0",
+        );
+        let size = (tagged.len() as u32 - 8).to_le_bytes();
+        tagged[4..8].copy_from_slice(&size);
+        std::fs::write(sub.join("a.wav"), tagged).unwrap();
+        std::fs::write(sub.join("Band - Song.lrc"), "[00:00.10]original line\n").unwrap();
+        std::fs::write(sub.join("broken.mp3"), b"not audio").unwrap();
+        std::fs::write(sub.join(".hidden.wav"), &wav).unwrap();
+        let tracks = load_playlist(dir.path()).unwrap();
+        let [item, tagged] = tracks.as_slice() else {
+            panic!("expected two playable tracks")
+        };
+        assert_eq!(tagged.track.title, "Tagged");
+        assert_eq!(tagged.track.artists, ["Artist"]);
+        assert_eq!(item.track.title, "Song");
+        assert_eq!(item.track.artists, ["Band"]);
+        assert_eq!(item.track.duration_ms, Some(1000));
+        assert!(
+            matches!(&item.lyrics, LyricsSpec::File(p) if p == &sub.join("Band - Song.lrc").canonicalize().unwrap())
+        );
     }
 
     #[test]

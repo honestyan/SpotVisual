@@ -1,7 +1,7 @@
 //! Immutable, versioned animation timeline produced by a planner and consumed by
 //! the renderer. Compact typed instructions only, never executable code or frames.
 
-use crate::lyrics::{MAX_LINES, MAX_WORDS_PER_LINE, TimedLine, join_words};
+use crate::lyrics::{MAX_LINE_CHARS, MAX_LINES, MAX_WORDS_PER_LINE, TimedLine, join_words};
 use crate::model::TrackKey;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::sync::OnceLock;
@@ -351,6 +351,9 @@ impl Timeline {
             if line.text != join_words(&line.words) {
                 return Err(bad("line text not normalized"));
             }
+            if line.second.chars().nth(MAX_LINE_CHARS).is_some() {
+                return Err(bad("second line too long"));
+            }
             let mut wp = line.start_ms;
             for w in &line.words {
                 if w.start_ms < wp
@@ -448,6 +451,7 @@ mod tests {
                     accuracy: TimingAccuracy::Exact,
                 })
                 .collect(),
+            second: String::new(),
             voice: 0,
         }
     }
