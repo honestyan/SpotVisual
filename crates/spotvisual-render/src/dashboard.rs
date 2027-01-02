@@ -1346,8 +1346,8 @@ impl Kit {
             self.button(p, Action::Extract(action), Look::Plain, "", text);
         };
         parent.spawn((When::Page(Page::Extract), Scrolls, page_node())).with_children(|p| {
-            self.card(p, full(), icon::MUSIC, "Local transcription", |c| {
-                c.spawn(label("Drop an audio file here or choose one. Audio stays on this computer. Recover vocals uses a separate local vocal model and takes longer.", 15.0, MUTED));
+            self.card(p, full(), icon::MUSIC, "Transcription", |c| {
+                c.spawn(label("Drop an audio file here or choose one. With these buttons, audio stays on this computer. Recover vocals uses a separate local vocal model and takes longer.", 15.0, MUTED));
                 c.spawn((Live::ExtractPath, label("", 15.0, TEXT)));
                 c.spawn(wrap(8.0)).with_children(|r| {
                     button(r, B::Choose, "Choose audio…");
@@ -1361,8 +1361,12 @@ impl Kit {
                     Action::LyricsAi,
                     icon::STYLES,
                     "Use AI (optional)",
-                    "Suggests spelling fixes while you review the draft. Only the text of a line you send leaves this computer.",
+                    "Transcribes faster in the cloud and suggests spelling fixes. Nothing is sent until you click.",
                 );
+                c.spawn((When::LyricsAi, wrap(12.0))).with_children(|r| {
+                    button(r, B::Cloud, "Transcribe in the cloud");
+                    r.spawn(label("Uploads the whole song to the AI service in Settings.", 15.0, MUTED));
+                });
                 c.spawn((When::LyricsAi, wrap(12.0))).with_children(|r| {
                     let open = Action::Page(Page::Settings);
                     self.button(r, open, Look::Plain, "", "AI settings…");
@@ -2180,7 +2184,7 @@ fn button_state(action: Action, home: &Home, status: &HomeStatus) -> (bool, bool
                 B::Cancel => s.cancellable,
                 _ if s.busy => false,
                 B::Choose => !s.dirty,
-                B::Scan | B::Recover => s.path.is_some() && !s.dirty,
+                B::Scan | B::Recover | B::Cloud => s.path.is_some() && !s.dirty,
                 B::Discard => s.line.is_some(),
                 B::Previous => s.line.as_ref().is_some_and(|l| l.index > 0),
                 B::Next => s.line.as_ref().is_some_and(|l| l.index + 1 < l.total),

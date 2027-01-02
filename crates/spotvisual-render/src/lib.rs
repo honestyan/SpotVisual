@@ -49,7 +49,7 @@ mod shapes;
 
 pub use home::{
     Backend, Choices, ExtractAction, ExtractLine, ExtractStatus, HomeStatus, LyricsApi, Session,
-    Source, SpotifyStatus, StartRequest, VisualChoice, open_url,
+    Source, SpotifyStatus, StartRequest, Transcriber, VisualChoice, open_url,
 };
 
 const MAX_TIMELINES: usize = 12;

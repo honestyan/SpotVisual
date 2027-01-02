@@ -1,11 +1,11 @@
-//! Local extraction jobs and the one-line review shown on the desktop.
+//! Extraction jobs and the one-line review shown on the desktop.
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::json;
 use spotvisual_core::lyrics::{MAX_LINE_CHARS, MAX_LINES, parse_lrc};
 use spotvisual_engine::spotify::TokenStore;
-use spotvisual_render::{ExtractAction, ExtractLine, ExtractStatus};
+use spotvisual_render::{ExtractAction, ExtractLine, ExtractStatus, Transcriber};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -51,7 +51,7 @@ struct State {
 impl State {
     fn selected(&mut self, path: PathBuf) {
         self.status.path = Some(path.into());
-        self.status.message = "Ready to transcribe locally.".into();
+        self.status.message = "Ready to transcribe.".into();
         self.clear_log();
         self.discard();
     }
@@ -216,7 +216,7 @@ impl Extract {
         let immediate = || -> Result<()> {
             if matches!(
                 action,
-                ExtractAction::Choose | ExtractAction::Drop(_) | ExtractAction::Start { .. }
+                ExtractAction::Choose | ExtractAction::Drop(_) | ExtractAction::Start(_)
             ) {
                 ensure!(
                     !s.status.dirty,
@@ -253,7 +253,7 @@ impl Extract {
                         Ok(Update::Selected(choose().await?))
                     })
                 }
-                ExtractAction::Start { recover } => {
+                ExtractAction::Start(with) => {
                     let path = s
                         .status
                         .path
@@ -261,17 +261,18 @@ impl Extract {
                         .context("Choose an audio file first.")?;
                     let this = self.clone();
                     let started = Instant::now();
-                    let message = if recover {
-                        "Starting local transcription with vocal recovery…"
-                    } else {
-                        "Starting local transcription…"
+                    let message = match with {
+                        Transcriber::Local => "Starting local transcription…",
+                        Transcriber::Recover => "Starting local transcription with vocal recovery…",
+                        Transcriber::Cloud => "Starting cloud transcription…",
                     };
+                    let provider = s.provider.clone();
                     s.clear_log();
                     s.status.transcription_started = Some(started);
                     s.record_step(message, Duration::ZERO);
                     self.run(rt, &mut s, message, async move {
                         Ok(Update::Draft(
-                            transcribe(&path, recover, this, started).await?,
+                            transcribe(&path, with, provider, this, started).await?,
                         ))
                     });
                 }
@@ -510,7 +511,8 @@ fn installed_python() -> Option<std::ffi::OsString> {
 
 async fn transcribe(
     path: &Path,
-    recover: bool,
+    with: Transcriber,
+    provider: Provider,
     this: Extract,
     started: Instant,
 ) -> Result<Vec<Row>> {
@@ -523,10 +525,25 @@ async fn transcribe(
     cmd.args(["-u", "-c", include_str!("transcribe.py")])
         .arg(path)
         .arg(&result)
-        .arg(if recover { "recover" } else { "standard" })
+        .arg(match with {
+            Transcriber::Local => "standard",
+            Transcriber::Recover => "recover",
+            Transcriber::Cloud => "cloud",
+        })
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    if matches!(with, Transcriber::Cloud) {
+        provider_url(&provider.base, "")?;
+        cmd.env(
+            "SPOTVISUAL_CLOUD_URL",
+            provider.base.trim().trim_end_matches('/'),
+        );
+        // Not an argument: other users can read those.
+        if let Some(key) = provider_key(provider.key).await? {
+            cmd.env("SPOTVISUAL_CLOUD_KEY", key);
+        }
+    }
     let mut child = cmd.spawn().context("Could not start Python. Set SPOTVISUAL_TRANSCRIBE_PYTHON to your faster-whisper environment.")?;
     let mut messages =
         BufReader::new(child.stdout.take().context("Missing worker output pipe")?).lines();
@@ -628,7 +645,7 @@ fn save(source: &Path, text: &str) -> Result<PathBuf> {
     bail!("No unused lyric filename beside this audio file.")
 }
 
-fn provider_url(base: &str) -> Result<reqwest::Url> {
+fn provider_url(base: &str, endpoint: &str) -> Result<reqwest::Url> {
     let base = base.trim();
     let mut url = reqwest::Url::parse(base)
         .context("Enter the OpenAI-compatible API base URL, including /v1.")?;
@@ -644,14 +661,14 @@ fn provider_url(base: &str) -> Result<reqwest::Url> {
             && url.fragment().is_none(),
         "Provider URL must not contain credentials, query parameters or a fragment."
     );
-    let path = format!("{}/chat/completions", url.path().trim_end_matches('/'));
+    let path = format!("{}{endpoint}", url.path().trim_end_matches('/'));
     url.set_path(&path);
     Ok(url)
 }
 
 /// Where requests go, when the settings can work.
 pub(crate) fn check_provider(base: &str, model: &str, key: &str) -> Result<reqwest::Url> {
-    let url = provider_url(base)?;
+    let url = provider_url(base, "/chat/completions")?;
     ensure!(
         !model.is_empty() && model.len() <= 200,
         "Enter your provider's exact model ID in Settings."
@@ -661,6 +678,27 @@ pub(crate) fn check_provider(base: &str, model: &str, key: &str) -> Result<reqwe
         "The API key must be one piece of plain text without spaces."
     );
     Ok(url)
+}
+
+async fn provider_key(store: Option<Arc<dyn TokenStore>>) -> Result<Option<String>> {
+    let saved = match store {
+        // The keyring may wait for the user to unlock it.
+        Some(store) => tokio::task::spawn_blocking(move || store.load())
+            .await?
+            .map_err(|e| anyhow::anyhow!("Could not read the saved API key: {e}"))?,
+        None => None,
+    };
+    saved
+        .map(Into::into)
+        .or_else(|| std::env::var_os("SPOTVISUAL_LYRICS_API_KEY"))
+        .or_else(|| std::env::var_os("NINEROUTER_KEY"))
+        .or_else(|| std::env::var_os("9ROUTER_API_KEY"))
+        .map(|key| {
+            key.into_string()
+                .ok()
+                .context("Provider key is not valid UTF-8.")
+        })
+        .transpose()
 }
 
 async fn suggest(provider: Provider, line: &str, reference: &str) -> Result<Option<String>> {
@@ -683,20 +721,8 @@ async fn suggest(provider: Provider, line: &str, reference: &str) -> Result<Opti
             {"role":"user","content":json!({"draft":line,"user_reference":reference}).to_string()}
         ]
     }));
-    let saved = match provider.key {
-        // The keyring may wait for the user to unlock it.
-        Some(store) => tokio::task::spawn_blocking(move || store.load())
-            .await?
-            .map_err(|e| anyhow::anyhow!("Could not read the saved API key: {e}"))?,
-        None => None,
-    };
-    if let Some(key) = saved
-        .map(Into::into)
-        .or_else(|| std::env::var_os("SPOTVISUAL_LYRICS_API_KEY"))
-        .or_else(|| std::env::var_os("NINEROUTER_KEY"))
-        .or_else(|| std::env::var_os("9ROUTER_API_KEY"))
-    {
-        request = request.bearer_auth(key.to_str().context("Provider key is not valid UTF-8.")?);
+    if let Some(key) = provider_key(provider.key).await? {
+        request = request.bearer_auth(key);
     }
     let mut response = request
         .send()
@@ -873,10 +899,12 @@ mod tests {
 
     #[test]
     fn provider_rejects_plaintext_remote_and_credentials() {
-        assert!(provider_url("http://192.168.1.2:20128/v1").is_err());
-        assert!(provider_url("https://user:secret@example.org/v1").is_err());
+        assert!(provider_url("http://192.168.1.2:20128/v1", "").is_err());
+        assert!(provider_url("https://user:secret@example.org/v1", "").is_err());
         assert_eq!(
-            provider_url("http://127.0.0.1:20128/v1/").unwrap().path(),
+            provider_url("http://127.0.0.1:20128/v1/", "/chat/completions")
+                .unwrap()
+                .path(),
             "/v1/chat/completions"
         );
         let base = "http://localhost:20128/v1";

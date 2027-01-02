@@ -1,4 +1,4 @@
-"""Local, timestamped lyric draft worker. Run with --self-test for offline checks."""
+"""Timestamped lyric draft worker. Only the cloud mode sends audio. Run with --self-test for offline checks."""
 
 import contextlib
 import hashlib
@@ -13,7 +13,11 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unicodedata
+import urllib.error
+import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
@@ -154,8 +158,96 @@ def transcribe(model, samples, start, end, retry=False):
                 continue
             yield Line(*span, text, score)
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_):
+        return None  # Never carry the key or the audio to another address.
+
+def cloud_request(path, body=None, kind=None):
+    headers = {"Content-Type": kind} if kind else {}
+    if key := os.environ.get("SPOTVISUAL_CLOUD_KEY"):
+        headers["Authorization"] = f"Bearer {key}"
+    request = urllib.request.Request(os.environ["SPOTVISUAL_CLOUD_URL"] + path, body, headers)
+    opener = urllib.request.build_opener(NoRedirect)
+    deadline = time.monotonic() + 120
+    while True:
+        try:
+            with opener.open(request, timeout=90) as reply:
+                return json.loads(reply.read(MAX_JSON_BYTES))
+        except urllib.error.HTTPError as error:
+            detail = error.read(2048).decode("utf-8", "replace")
+            wait = re.search(r"after (\d+)\s*s", detail) or re.fullmatch(r"(\d+)", error.headers.get("Retry-After", ""))
+            wait = max(1, int(wait[1])) if wait else 2
+            if error.code not in (429, 503) or time.monotonic() + wait > deadline:
+                raise RuntimeError(f"The AI service returned HTTP {error.code}: {detail[:300]}") from error
+            time.sleep(wait)
+        except OSError as error:
+            raise RuntimeError(f"Could not reach the AI service: {error}") from error
+        except ValueError as error:
+            raise RuntimeError("The AI service did not return JSON.") from error
+
+def cloud_model():
+    # ponytail: 9Router lists its speech models here; add a setting when another service is needed.
+    try:
+        return cloud_request("/models/stt")["data"][0]["id"]
+    except (LookupError, TypeError) as error:
+        raise RuntimeError("The AI service lists no speech-to-text model.") from error
+
+def cloud_text(ffmpeg, name, pcm):
+    mp3 = subprocess.run([ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "s16le", "-ar", str(RATE), "-ac", "1",
+                          "-i", "pipe:0", "-b:a", "64k", "-f", "mp3", "pipe:1"],
+                         input=pcm.tobytes(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True).stdout
+    mark = uuid.uuid4().hex
+    body = (f'--{mark}\r\nContent-Disposition: form-data; name="model"\r\n\r\n{name}\r\n'
+            f'--{mark}\r\nContent-Disposition: form-data; name="file"; filename="section.mp3"\r\n'
+            "Content-Type: audio/mpeg\r\n\r\n").encode() + mp3 + f"\r\n--{mark}--\r\n".encode()
+    reply = cloud_request("/audio/transcriptions", body, f"multipart/form-data; boundary={mark}")
+    text = reply.get("text") if isinstance(reply, dict) else None
+    if not isinstance(text, str):
+        raise RuntimeError("The AI service returned no text.")
+    return " ".join(text.split())
+
+def align(model, samples, text):
+    """Time known words against the audio, without searching for words."""
+    from faster_whisper.audio import pad_or_trim
+    from faster_whisper.tokenizer import Tokenizer
+    features = model.feature_extractor(samples)
+    encoded = model.encode(pad_or_trim(features))
+    language = model.model.detect_language(encoded)[0][0][0][2:-2]
+    tokenizer = Tokenizer(model.hf_tokenizer, True, task="transcribe", language=language)
+    tokens = tokenizer.encode(" " + text)
+    if len(tokens) > 400:  # More than anyone sings in one section: a repetition loop.
+        return []
+    words = model.find_alignment(tokenizer, [tokens], encoded, min(features.shape[-1], 3000))[0]
+    return [(float(word["start"]), float(word["end"]), word["word"], float(word["probability"])) for word in words]
+
+def cloud_lines(words, start, end):
+    groups = [[]]
+    for word in words:
+        group = groups[-1]
+        text = "".join(item[2] for item in group).strip()
+        tail = text.rstrip("\"'”’」』)")[-1:]
+        if group and (tail in tuple(".!?。！？") or (tail in tuple(",;:，、") and len(text) >= 18)
+                      or (len(text) >= 60 and word[2].startswith(" ")) or word[0] - group[-1][1] >= 0.9):
+            groups.append([])
+        groups[-1].append(word)
+    for index, group in enumerate(groups if words else []):
+        text = "".join(word[2] for word in group).strip()
+        score = sum(word[3] for word in group) / len(group)
+        # Silence around a line is counted into its words: the line starts after the last long one.
+        first = max(group[0][0], group[0][1] - 1)
+        first = max([first, *(word[1] - 1 for word in group[:-1] if word[1] - word[0] > 3)])
+        span = time_range(start, end, first, min(group[-1][1], group[-1][0] + 2.5))
+        # Words cut in half at the edges of a section are often misheard; the next section has them whole.
+        minimum = 0.3 if index in (0, len(groups) - 1) else 0.1
+        if span and score >= minimum and not unreliable_text(text, score, 0):
+            yield Line(*span, text, score)
+
 def transcribe_all(pool, model, message, spans, samples, retry=False):
-    results = pool.map(lambda span: list(transcribe(model, samples(*span), *span, retry=retry)), spans)
+    return collect(pool, message, spans,
+                   lambda span: list(transcribe(model, samples(*span), *span, retry=retry)))
+
+def collect(pool, message, spans, work):
+    results = pool.map(work, spans)
     lines = []
     for index in range(1, len(spans) + 1):
         progress(f"{message} {index}/{len(spans)}")
@@ -367,8 +459,8 @@ def write_result(lines, output, temp):
 
 
 def run(source, output, mode):
-    if mode not in ("standard", "recover"):
-        raise RuntimeError("Transcription mode must be 'standard' or 'recover'.")
+    if mode not in ("standard", "recover", "cloud"):
+        raise RuntimeError("Transcription mode must be 'standard', 'recover' or 'cloud'.")
     source = Path(source).resolve(strict=True)
     output = Path(output).absolute()
     if not source.is_file() or source == output.resolve() or (output.exists() and source.samefile(output)):
@@ -377,6 +469,9 @@ def run(source, output, mode):
     if not ffmpeg:
         raise RuntimeError("Install FFmpeg and make 'ffmpeg' available on PATH.")
     recovery = None
+    if mode == "cloud":
+        progress("Contacting the AI service")
+        name = cloud_model()
     if mode == "recover":
         progress("Loading local Demucs model")
         recovery = load_demucs()
@@ -390,6 +485,15 @@ def run(source, output, mode):
         duration = len(pcm) * 1000 // RATE
         sections = list(windows(duration, 25000, 5000))
         from_mix = lambda start, end: mono(pcm, start, end)
+        if mode == "cloud":
+            def section(span):
+                text = cloud_text(ffmpeg, name, pcm[span[0] * RATE // 1000:span[1] * RATE // 1000])
+                return list(cloud_lines(align(model, from_mix(*span), text), *span)) if text else []
+
+            lines = collect(pool, f"Transcribing with {name}, section", sections, section)
+            write_result(lines, output, temp)
+            progress(f"Draft ready: {len(lines)} timed lyric lines")
+            return
         baseline = transcribe_all(pool, model, "Transcribing section", sections, from_mix)
         retries = retry_windows(pcm, baseline, duration, len(sections))
         mixed = transcribe_all(pool, model, "Retrying quiet or missing section", retries, from_mix, retry=True)
@@ -421,6 +525,11 @@ def self_test():
     uncertain = replace(retry, confidence=0.59)
     assert combine([dupe, repeats], [uncertain]) == [dupe, repeats]
     assert combine([dupe, repeats], [uncertain], [uncertain]) == [dupe, uncertain, repeats]
+    words = [(0, 9, " Oh", 0.5), (9, 21, " hello", 0.5), (21, 21.5, " there.", 0.5), (21.5, 22, " He", 0.5),
+             (22, 22.3, " said,", 0.5), (22.3, 22.6, " Son,", 0.5), (22.6, 24, " run.", 0.5), (24, 25, " mumble", 0.1)]
+    assert list(cloud_lines(words, 40000, 65000)) == [
+        Line(60000, 61500, "Oh hello there.", 0.5), Line(61500, 64000, "He said, Son, run.", 0.5)]
+    assert list(cloud_lines([], 0, 25000)) == []
     progress("Offline transcription self-test passed")
 
 
@@ -431,7 +540,7 @@ def main(args):
         with contextlib.redirect_stdout(sys.stderr):
             run(*args)
     else:
-        raise RuntimeError("Usage: transcribe.py AUDIO OUTPUT (standard|recover), or --self-test")
+        raise RuntimeError("Usage: transcribe.py AUDIO OUTPUT (standard|recover|cloud), or --self-test")
 
 
 if __name__ == "__main__":

@@ -112,10 +112,19 @@ pub struct ExtractLine {
     pub text: Arc<str>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum Transcriber {
+    Local,
+    /// Local, with a vocal-separation pass.
+    Recover,
+    /// Uploads the audio to the AI service.
+    Cloud,
+}
+
 pub enum ExtractAction {
     Choose,
     Drop(PathBuf),
-    Start { recover: bool },
+    Start(Transcriber),
     Cancel,
     Listen,
     Previous,
@@ -145,6 +154,7 @@ pub(crate) enum ExtractButton {
     Choose,
     Scan,
     Recover,
+    Cloud,
     Cancel,
     Listen,
     Previous,
@@ -225,7 +235,7 @@ pub struct Choices {
     pub system_sound: bool,
     /// Visuals wait this long for the speakers; `None` = as usual for them.
     pub beat_delay_ms: Option<u32>,
-    /// Offer AI spelling suggestions while reviewing extracted lyrics.
+    /// Offer cloud transcription and AI spelling suggestions for extracted lyrics.
     pub lyrics_ai: bool,
 }
 
@@ -604,9 +614,9 @@ fn on_activate(
             use ExtractButton as B;
             backend.extract(match button {
                 B::Choose => ExtractAction::Choose,
-                B::Scan | B::Recover => ExtractAction::Start {
-                    recover: button == B::Recover,
-                },
+                B::Scan => ExtractAction::Start(Transcriber::Local),
+                B::Recover => ExtractAction::Start(Transcriber::Recover),
+                B::Cloud => ExtractAction::Start(Transcriber::Cloud),
                 B::Cancel => ExtractAction::Cancel,
                 B::Listen => ExtractAction::Listen,
                 B::Previous => ExtractAction::Previous,
