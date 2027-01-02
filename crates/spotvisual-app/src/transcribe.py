@@ -12,7 +12,9 @@ from statistics import median
 import subprocess
 import sys
 import tempfile
+import threading
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 
 
@@ -22,6 +24,8 @@ MAX_LINES = 2000
 MAX_LINE_CHARS = 400
 MAX_JSON_BYTES = 2 * 1024 * 1024
 GOOD = 0.63
+# Sections decoded at once. More than two gave no extra speed on an 8-core CPU, only more memory use.
+WORKERS = 2
 PROGRESS = sys.stdout
 DEMUCS_CHECKPOINT = "955717e8-8726e21a.th"
 
@@ -102,8 +106,10 @@ def transcribe(model, samples, start, end, retry=False):
         level = rms(samples)
         if 0 < level < 0.045:
             samples = (samples * min(4, 0.045 / level)).clip(-1, 1)
+    # language=None encodes the audio twice. With multilingual, the language is detected from the
+    # encoding used for the words, and "en" is only a placeholder.
     segments, _ = model.transcribe(
-        samples, task="transcribe", language=None, vad_filter=False,
+        samples, task="transcribe", language="en", multilingual=True, vad_filter=False,
         condition_on_previous_text=False, word_timestamps=True,
         temperature=0, beam_size=5, no_speech_threshold=None,
         max_new_tokens=192, log_progress=False,
@@ -148,6 +154,13 @@ def transcribe(model, samples, start, end, retry=False):
                 continue
             yield Line(*span, text, score)
 
+def transcribe_all(pool, model, message, spans, samples, retry=False):
+    results = pool.map(lambda span: list(transcribe(model, samples(*span), *span, retry=retry)), spans)
+    lines = []
+    for index in range(1, len(spans) + 1):
+        progress(f"{message} {index}/{len(spans)}")
+        lines.extend(next(results))
+    return merge(lines)
 
 def overlap(a, b):
     return max(0, min(a.end_ms, b.end_ms) - max(a.start_ms, b.start_ms))
@@ -286,7 +299,7 @@ def load_whisper():
     if not (path / "tokenizer.json").is_file():
         raise RuntimeError(f"Whisper model '{path}' is missing tokenizer.json; install a complete local model.")
     model = WhisperModel(str(path.resolve()), device="cpu", compute_type="int8", local_files_only=True,
-                         cpu_threads=min(os.cpu_count() or 1, 8))
+                         cpu_threads=max(1, min(os.cpu_count() or 1, 8) // WORKERS), num_workers=WORKERS)
     if not model.model.is_multilingual:
         raise RuntimeError("Choose a multilingual Whisper model, not an English-only checkpoint.")
     return np, model
@@ -319,6 +332,7 @@ def load_demucs():
             or not 8000 <= separator.samplerate <= 48000):
         raise RuntimeError("Demucs checkpoint must support a vocals stem and mono or stereo audio at 8–48 kHz.")
     torch.set_num_threads(min(os.cpu_count() or 1, 8))
+    separating = threading.Lock()  # One separation at a time: it already uses every thread.
 
     def vocals(pcm, start, end):
         rate = separator.samplerate
@@ -329,7 +343,7 @@ def load_demucs():
         reference = samples.mean(dim=0)
         center = reference.mean()
         scale = reference.std(unbiased=False).clamp_min(1e-8)
-        with torch.inference_mode():
+        with separating, torch.inference_mode():
             stems = apply_model(separator, ((samples - center) / scale)[None],
                                 device="cpu", shifts=0, split=True, progress=False)
             stem = stems[0, separator.sources.index("vocals")].mean(dim=0) * scale
@@ -368,33 +382,25 @@ def run(source, output, mode):
         recovery = load_demucs()
     progress("Loading local Whisper model")
     np, model = load_whisper()
-    with tempfile.TemporaryDirectory(prefix="spotvisual-lyrics-", dir=output.parent) as directory:
+    with (tempfile.TemporaryDirectory(prefix="spotvisual-lyrics-", dir=output.parent) as directory,
+          ThreadPoolExecutor(WORKERS) as pool):
         temp = Path(directory)
         progress("Decoding local audio")
         pcm = decode(np, ffmpeg, source, RATE, 1)
         duration = len(pcm) * 1000 // RATE
         sections = list(windows(duration, 25000, 5000))
-        baseline = []
-        for index, (start, end) in enumerate(sections, 1):
-            progress(f"Transcribing section {index}/{len(sections)}")
-            baseline.extend(transcribe(model, mono(pcm, start, end), start, end))
-        baseline = merge(baseline)
+        from_mix = lambda start, end: mono(pcm, start, end)
+        baseline = transcribe_all(pool, model, "Transcribing section", sections, from_mix)
         retries = retry_windows(pcm, baseline, duration, len(sections))
-        mixed = []
-        for index, (start, end) in enumerate(retries, 1):
-            progress(f"Retrying quiet or missing section {index}/{len(retries)}")
-            mixed.extend(transcribe(model, mono(pcm, start, end), start, end, retry=True))
+        mixed = transcribe_all(pool, model, "Retrying quiet or missing section", retries, from_mix, retry=True)
         vocal = []
         if recovery and retries:
             rate, channels, vocals = recovery
             progress("Decoding audio for local vocal separation")
             stereo = decode(np, ffmpeg, source, rate, channels)
-            for index, (start, end) in enumerate(retries, 1):
-                progress(f"Separating and transcribing vocals {index}/{len(retries)}")
-                vocal.extend(transcribe(model, vocals(stereo, start, end), start, end, retry=True))
-            del stereo
-        del pcm
-        lines = combine(baseline, merge(mixed), merge(vocal))
+            vocal = transcribe_all(pool, model, "Separating and transcribing vocals", retries,
+                                   lambda start, end: vocals(stereo, start, end), retry=True)
+        lines = combine(baseline, mixed, vocal)
         write_result(lines, output, temp)
         progress(f"Draft ready: {len(lines)} timed lyric lines")
 
