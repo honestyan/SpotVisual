@@ -265,6 +265,18 @@ fn trim_padding(data: &mut Vec<u8>, row: usize, stride: usize, height: usize) ->
     Ok(())
 }
 
+type PaperQuery<'w, 's> = Query<
+    'w,
+    's,
+    (&'static mut Sprite, &'static mut Visibility),
+    (
+        With<PaperSprite>,
+        Without<PoolRect>,
+        Without<PoolText>,
+        Without<shapes::Sheet>,
+    ),
+>;
+
 #[allow(clippy::too_many_arguments)]
 fn draw_frame(
     picture: Res<Picture>,
@@ -275,15 +287,7 @@ fn draw_frame(
     mut spans: SpanQ,
     mut rects: RectQ,
     mut painter: shapes::Painter,
-    mut paper: Query<
-        (&mut Sprite, &mut Visibility),
-        (
-            With<PaperSprite>,
-            Without<PoolRect>,
-            Without<PoolText>,
-            Without<shapes::Sheet>,
-        ),
-    >,
+    mut paper: PaperQuery,
 ) {
     let (position, audio) = picture.sample;
     let opts = ComposeOptions {
@@ -325,7 +329,7 @@ mod tests {
     #[test]
     fn readback_keeps_rgba_rows_in_order_without_padding() {
         let mut pixels = vec![255; 768];
-        for (y, row) in pixels.chunks_exact_mut(256).enumerate() {
+        for (y, row) in pixels.as_chunks_mut::<256>().0.iter_mut().enumerate() {
             row[..8].fill(y as u8);
         }
         trim_padding(&mut pixels, 8, 256, 3).unwrap();

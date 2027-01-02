@@ -463,8 +463,11 @@ impl Analysis {
         self.samples.clear();
         self.samples.extend(
             bytes[..read]
-                .chunks_exact(4)
-                .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])),
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(f32::from_le_bytes),
         );
         self.samples.resize(len, 0.0);
         self.tap.push(&self.samples);
