@@ -4,8 +4,10 @@
 use crate::config::{AudioSource, Config, Layout, Mode, paths};
 use crate::export;
 use crate::{
-    Engine, ViewArgs, extract::Extract, render_cfg, spotify_cfg, start_local, start_mpris,
-    start_spotify, token_store,
+    Engine, ViewArgs,
+    extract::{Extract, Provider, check_provider},
+    lyrics_key_store, render_cfg, spotify_cfg, start_local, start_mpris, start_spotify,
+    token_store,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -17,7 +19,7 @@ use spotvisual_engine::demo::demo_tracks;
 use spotvisual_engine::local::load_playlist;
 use spotvisual_engine::{spotify, updates};
 use spotvisual_render::{
-    Backend, Choices, HomeStatus, LayoutMode, Session, SongLook, Source, SpotifyStatus,
+    Backend, Choices, HomeStatus, LayoutMode, LyricsApi, Session, SongLook, Source, SpotifyStatus,
     StartRequest, VisualChoice,
 };
 use std::path::PathBuf;
@@ -25,8 +27,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
+/// 9Router on this computer.
+const DEFAULT_LYRICS_API: &str = "http://localhost:20128/v1";
+
 /// What the home screen remembers between launches. Not secret: the client ID
-/// of a PKCE app is public; tokens live in the keyring.
+/// of a PKCE app is public; tokens and API keys live in the keyring.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Prefs {
@@ -50,6 +55,11 @@ pub struct Prefs {
     remote: Option<bool>,
     system_sound: Option<bool>,
     beat_delay_ms: Option<u32>,
+    lyrics_ai: Option<bool>,
+    lyrics_api_base: Option<String>,
+    lyrics_api_model: Option<String>,
+    /// An API key is in the keyring; saves asking it at every start.
+    lyrics_api_key_saved: bool,
     /// Monitors as arranged on the home screen.
     pub screens: Vec<ScreenSetup>,
 }
@@ -118,6 +128,7 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
         rt: rt.handle().clone(),
         projectm: cfg!(feature = "projectm") && spotvisual_projectm::detect().library.is_some(),
     };
+    backend.use_provider();
     let state = backend.state.clone();
     if backend.status().choices.check_updates {
         backend.check_updates();
@@ -154,6 +165,17 @@ fn initial_spotify_status(cfg: &Config) -> SpotifyStatus {
     }
 }
 
+fn lyrics_api(prefs: &Prefs) -> LyricsApi {
+    LyricsApi {
+        base: prefs
+            .lyrics_api_base
+            .clone()
+            .unwrap_or_else(|| DEFAULT_LYRICS_API.into()),
+        model: prefs.lyrics_api_model.clone().unwrap_or_default(),
+        key_saved: prefs.lyrics_api_key_saved,
+    }
+}
+
 /// Spotify client IDs are 32 hexadecimal characters.
 fn valid_client_id(id: &str) -> bool {
     id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit())
@@ -162,6 +184,23 @@ fn valid_client_id(id: &str) -> bool {
 impl AppBackend {
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Give the saved provider settings to the lyric review.
+    fn use_provider(&self) {
+        let provider = {
+            let s = self.lock();
+            let api = lyrics_api(&s.prefs);
+            Provider {
+                base: api.base,
+                model: api.model,
+                key: api
+                    .key_saved
+                    .then(|| lyrics_key_store(&s.cfg).ok())
+                    .flatten(),
+            }
+        };
+        self.extract.set_provider(provider);
     }
 
     fn check_updates(&self) {
@@ -278,7 +317,9 @@ impl Backend for AppBackend {
                     .system_sound
                     .unwrap_or(s.cfg.audio.source == AudioSource::System),
                 beat_delay_ms: p.beat_delay_ms.or(s.cfg.audio.delay_ms),
+                lyrics_ai: p.lyrics_ai.unwrap_or_default(),
             },
+            lyrics_api: lyrics_api(p),
             screens: p.screens.clone(),
             update: s
                 .update
@@ -385,6 +426,42 @@ impl Backend for AppBackend {
 
     fn extract(&self, action: spotvisual_render::ExtractAction) {
         self.extract.action(&self.rt, action);
+    }
+
+    fn save_lyrics_api(&self, base: &str, model: &str, key: &str) -> Result<(), String> {
+        let (base, model, key) = (base.trim(), model.trim(), key.trim());
+        check_provider(base, model, key).map_err(|e| e.to_string())?;
+        let prefs = {
+            let mut s = self.lock();
+            if !key.is_empty() {
+                lyrics_key_store(&s.cfg)
+                    .map_err(|e| e.to_string())
+                    .and_then(|store| store.save(key))
+                    .map_err(|e| format!("Could not save the API key: {e}"))?;
+                s.prefs.lyrics_api_key_saved = true;
+            }
+            s.prefs.lyrics_api_base = Some(base.into());
+            s.prefs.lyrics_api_model = Some(model.into());
+            s.prefs.clone()
+        };
+        self.save_prefs(&prefs);
+        self.use_provider();
+        Ok(())
+    }
+
+    fn forget_lyrics_key(&self) -> Result<(), String> {
+        let prefs = {
+            let mut s = self.lock();
+            lyrics_key_store(&s.cfg)
+                .map_err(|e| e.to_string())
+                .and_then(|store| store.delete())
+                .map_err(|e| format!("Could not remove the API key: {e}"))?;
+            s.prefs.lyrics_api_key_saved = false;
+            s.prefs.clone()
+        };
+        self.save_prefs(&prefs);
+        self.use_provider();
+        Ok(())
     }
 
     fn export_video(&self, choices: Choices) {
@@ -526,6 +603,7 @@ impl Backend for AppBackend {
             s.prefs.remote = Some(c.remote);
             s.prefs.system_sound = Some(c.system_sound);
             s.prefs.beat_delay_ms = c.beat_delay_ms;
+            s.prefs.lyrics_ai = Some(c.lyrics_ai);
             s.prefs.clone()
         };
         self.save_prefs(&prefs);
@@ -655,6 +733,10 @@ mod tests {
             remote: Some(true),
             system_sound: Some(true),
             beat_delay_ms: Some(170),
+            lyrics_ai: Some(true),
+            lyrics_api_base: Some("https://example.org/v1".into()),
+            lyrics_api_model: Some("some/model".into()),
+            lyrics_api_key_saved: true,
             screens: vec![ScreenSetup {
                 name: "DP-1".into(),
                 on: true,
@@ -680,6 +762,12 @@ mod tests {
             (Some(true), Some(170))
         );
         assert_eq!(back.screens, p.screens);
+        assert_eq!(back.lyrics_ai, Some(true));
+        let api = lyrics_api(&back);
+        assert_eq!(
+            (&*api.base, &*api.model, api.key_saved),
+            ("https://example.org/v1", "some/model", true)
+        );
         // Files from before these settings still load.
         assert!(toml::from_str::<Prefs>("fullscreen = true").is_ok());
     }

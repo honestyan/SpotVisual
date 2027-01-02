@@ -4,6 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 use serde_json::json;
 use spotvisual_core::lyrics::{MAX_LINE_CHARS, MAX_LINES, parse_lrc};
+use spotvisual_engine::spotify::TokenStore;
 use spotvisual_render::{ExtractAction, ExtractLine, ExtractStatus};
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,15 @@ struct Row {
     text: String,
 }
 
+/// The OpenAI-compatible service that suggests spellings.
+#[derive(Clone, Default)]
+pub(crate) struct Provider {
+    pub(crate) base: String,
+    pub(crate) model: String,
+    /// Where the saved API key is, when there is one.
+    pub(crate) key: Option<Arc<dyn TokenStore>>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct Extract(Arc<Mutex<State>>);
 
@@ -35,6 +45,7 @@ struct State {
     index: usize,
     job: Option<CancellationToken>,
     steps: VecDeque<String>,
+    provider: Provider,
 }
 
 impl State {
@@ -174,6 +185,10 @@ impl Extract {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    pub(crate) fn set_provider(&self, provider: Provider) {
+        self.lock().provider = provider;
+    }
+
     pub(crate) fn status(&self) -> ExtractStatus {
         self.lock().status.clone()
     }
@@ -295,16 +310,13 @@ impl Extract {
                         Ok(Update::Notice("Playback finished.".into()))
                     });
                 }
-                ExtractAction::Suggest {
-                    base,
-                    model,
-                    reference,
-                } => {
+                ExtractAction::Suggest { reference } => {
                     let row = s
                         .rows
                         .get(s.index)
                         .context("There is no line to correct.")?;
                     let line = row.text.clone();
+                    let provider = s.provider.clone();
                     s.status.suggestion = None;
                     self.run(
                         rt,
@@ -312,7 +324,7 @@ impl Extract {
                         "Requesting a spelling suggestion…",
                         async move {
                             Ok(Update::Suggestion(
-                                suggest(&base, &model, &line, &reference).await?,
+                                suggest(provider, &line, &reference).await?,
                             ))
                         },
                     );
@@ -637,13 +649,23 @@ fn provider_url(base: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
-async fn suggest(base: &str, model: &str, line: &str, reference: &str) -> Result<Option<String>> {
+/// Where requests go, when the settings can work.
+pub(crate) fn check_provider(base: &str, model: &str, key: &str) -> Result<reqwest::Url> {
     let url = provider_url(base)?;
-    let model = model.trim();
     ensure!(
         !model.is_empty() && model.len() <= 200,
-        "Enter the provider's exact model ID."
+        "Enter your provider's exact model ID in Settings."
     );
+    ensure!(
+        key.len() <= 4096 && key.bytes().all(|b| b.is_ascii_graphic()),
+        "The API key must be one piece of plain text without spaces."
+    );
+    Ok(url)
+}
+
+async fn suggest(provider: Provider, line: &str, reference: &str) -> Result<Option<String>> {
+    let url = check_provider(&provider.base, &provider.model, "")?;
+    let model = provider.model;
     ensure!(
         reference.len() <= 8192,
         "Reference text is limited to 8192 bytes."
@@ -659,7 +681,16 @@ async fn suggest(base: &str, model: &str, line: &str, reference: &str) -> Result
             {"role":"user","content":json!({"draft":line,"user_reference":reference}).to_string()}
         ]
     }));
-    if let Some(key) = std::env::var_os("SPOTVISUAL_LYRICS_API_KEY")
+    let saved = match provider.key {
+        // The keyring may wait for the user to unlock it.
+        Some(store) => tokio::task::spawn_blocking(move || store.load())
+            .await?
+            .map_err(|e| anyhow::anyhow!("Could not read the saved API key: {e}"))?,
+        None => None,
+    };
+    if let Some(key) = saved
+        .map(Into::into)
+        .or_else(|| std::env::var_os("SPOTVISUAL_LYRICS_API_KEY"))
         .or_else(|| std::env::var_os("NINEROUTER_KEY"))
         .or_else(|| std::env::var_os("9ROUTER_API_KEY"))
     {
@@ -760,16 +791,19 @@ mod tests {
         reader.read_line(&mut header).await.unwrap();
         assert!(header.starts_with("POST /v1/chat/completions "));
         let mut len = 0;
+        let mut authorized = false;
         loop {
             header.clear();
             reader.read_line(&mut header).await.unwrap();
             if header == "\r\n" {
                 break;
             }
+            authorized |= header.trim_end() == "authorization: Bearer saved-key";
             if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
                 len = value.trim().parse().unwrap();
             }
         }
+        assert!(authorized, "the saved key was not sent");
         reader.take(len).read_to_end(&mut body).await.unwrap();
         let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let payload: serde_json::Value =
@@ -800,11 +834,15 @@ mod tests {
             text: "hello wrld".into(),
         });
         extract.lock().refresh();
+        let key = spotvisual_engine::spotify::MemoryStore(Mutex::new(Some("saved-key".into())));
+        extract.set_provider(Provider {
+            base: url,
+            model: "fixture".into(),
+            key: Some(Arc::new(key)),
+        });
         extract.action(
             &tokio::runtime::Handle::current(),
             ExtractAction::Suggest {
-                base: url,
-                model: "fixture".into(),
                 reference: "hello world".into(),
             },
         );
@@ -838,5 +876,11 @@ mod tests {
             provider_url("http://127.0.0.1:20128/v1/").unwrap().path(),
             "/v1/chat/completions"
         );
+        let base = "http://localhost:20128/v1";
+        assert!(check_provider(base, "model", "").is_ok());
+        assert!(check_provider(base, "model", "sk-123").is_ok());
+        assert!(check_provider(base, "", "sk-123").is_err());
+        assert!(check_provider(base, "model", "sk 123").is_err());
+        assert!(check_provider(base, "model", "sk\n123").is_err());
     }
 }

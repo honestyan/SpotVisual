@@ -10,7 +10,7 @@ use bevy::input_focus::{InputFocus, InputFocusVisible};
 use bevy::picking::events::{PointerDrag, PointerDragEnd, PointerPress};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
-use bevy::text::EditableText;
+use bevy::text::{EditableText, TextEdit};
 use bevy::ui::InteractionDisabled;
 use bevy::ui_widgets::Activate;
 use spotvisual_core::compose::Lettering;
@@ -35,6 +35,10 @@ pub trait Backend: Send + Sync + 'static {
     fn choose_playlist(&self);
     fn choose_music_folder(&self, dropped: Option<PathBuf>);
     fn extract(&self, action: ExtractAction);
+    /// Keep the AI service for lyric suggestions. An empty key keeps the
+    /// saved one.
+    fn save_lyrics_api(&self, base: &str, model: &str, key: &str) -> Result<(), String>;
+    fn forget_lyrics_key(&self) -> Result<(), String>;
     /// Choose an MP4 destination and export the first song off the UI thread.
     fn export_video(&self, choices: Choices);
     fn start(&self, request: &StartRequest) -> Result<Session, String>;
@@ -70,12 +74,21 @@ pub struct HomeStatus {
     /// Result of the last background action (e.g. file chooser), if any.
     pub notice: Option<String>,
     pub extract: ExtractStatus,
+    pub lyrics_api: LyricsApi,
     /// Save dialog or video export is running.
     pub exporting: bool,
     /// Saved arrangement of the monitors.
     pub screens: Vec<ScreenSetup>,
     /// Newer version of the app, when one is out, and its web page.
     pub update: Option<(String, &'static str)>,
+}
+
+/// The OpenAI-compatible service for lyric suggestions, without its key.
+#[derive(Clone, Debug, Default)]
+pub struct LyricsApi {
+    pub base: String,
+    pub model: String,
+    pub key_saved: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -102,26 +115,14 @@ pub struct ExtractLine {
 pub enum ExtractAction {
     Choose,
     Drop(PathBuf),
-    Start {
-        recover: bool,
-    },
+    Start { recover: bool },
     Cancel,
     Listen,
     Previous,
     Next,
-    Edit {
-        start: String,
-        text: String,
-    },
-    Insert {
-        start: String,
-        text: String,
-    },
-    Suggest {
-        base: String,
-        model: String,
-        reference: String,
-    },
+    Edit { start: String, text: String },
+    Insert { start: String, text: String },
+    Suggest { reference: String },
     Accept,
     Reject,
     Save,
@@ -132,9 +133,11 @@ pub enum ExtractAction {
 pub(crate) enum ExtractField {
     Start,
     Text,
+    Reference,
+    /// These three are on the settings page.
     Base,
     Model,
-    Reference,
+    Key,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -222,6 +225,8 @@ pub struct Choices {
     pub system_sound: bool,
     /// Visuals wait this long for the speakers; `None` = as usual for them.
     pub beat_delay_ms: Option<u32>,
+    /// Offer AI spelling suggestions while reviewing extracted lyrics.
+    pub lyrics_ai: bool,
 }
 
 pub struct StartRequest {
@@ -354,6 +359,9 @@ pub(crate) enum Action {
     Preview,
     ExportVideo,
     Extract(ExtractButton),
+    LyricsAi,
+    SaveLyricsApi,
+    ForgetLyricsKey,
     Page(Page),
     Menu(Menu),
     Source(Source),
@@ -399,6 +407,17 @@ pub(crate) enum Action {
 
 #[derive(Component)]
 pub(crate) struct ClientIdInput;
+
+type ExtractFields<'w, 's> =
+    Query<'w, 's, (&'static ExtractField, &'static mut EditableText), Without<ClientIdInput>>;
+
+fn typed(fields: &ExtractFields, key: ExtractField) -> String {
+    fields
+        .iter()
+        .find(|(f, _)| **f == key)
+        .map_or_else(String::new, |(_, text)| text.value().to_string())
+}
+
 pub(crate) fn plugin(app: &mut App) {
     dashboard::plugin(app);
     app.add_systems(PostStartup, preview::setup)
@@ -510,14 +529,14 @@ fn change_screen(home: &mut Home, action: Action) {
     home.save_screens();
 }
 
-/// Enter saves the client ID being typed, and otherwise starts.
+/// Enter saves the client ID or AI settings being typed, and otherwise starts.
 /// A button reached with Tab handles the key itself.
 fn enter_key(
     keys: Res<ButtonInput<KeyCode>>,
     shell: Res<Shell>,
     home: Res<Home>,
     focus: Res<InputFocus>,
-    inputs: Query<(), With<ClientIdInput>>,
+    inputs: Query<(Has<ClientIdInput>, Option<&ExtractField>), With<EditableText>>,
     buttons: Query<(Entity, &Action, Has<InteractionDisabled>)>,
     mut commands: Commands,
 ) {
@@ -528,12 +547,18 @@ fn enter_key(
     if focused.is_some_and(|e| buttons.contains(e)) {
         return;
     }
-    let typing = focused.is_some_and(|e| inputs.contains(e))
-        && home.backend.status().spotify == SpotifyStatus::NeedsClientId;
-    let wanted = if typing {
-        Action::SaveClientId
-    } else {
-        Action::Go
+    let wanted = match focused.and_then(|e| inputs.get(e).ok()) {
+        Some((true, _)) if home.backend.status().spotify == SpotifyStatus::NeedsClientId => {
+            Action::SaveClientId
+        }
+        Some((_, Some(ExtractField::Base | ExtractField::Model | ExtractField::Key)))
+            if home.page == Page::Settings =>
+        {
+            Action::SaveLyricsApi
+        }
+        // Lyrics being corrected must not start the show.
+        Some((_, Some(_))) if home.page == Page::Extract => return,
+        _ => Action::Go,
     };
     for (entity, action, disabled) in &buttons {
         if *action == wanted && !disabled {
@@ -548,7 +573,7 @@ fn on_activate(
     actions: Query<&Action>,
     mut home: ResMut<Home>,
     inputs: Query<&EditableText, With<ClientIdInput>>,
-    extraction: Query<(&ExtractField, &EditableText)>,
+    mut extraction: ExtractFields,
     mut focus: ResMut<InputFocus>,
     by_keyboard: Res<InputFocusVisible>,
     mut commands: Commands,
@@ -575,12 +600,7 @@ fn on_activate(
         Action::Preview => start(&mut home, &mut commands, true),
         Action::ExportVideo => backend.export_video(home.choices),
         Action::Extract(button) => {
-            let field = |key| {
-                extraction
-                    .iter()
-                    .find(|(f, _)| **f == key)
-                    .map_or_else(String::new, |(_, text)| text.value().to_string())
-            };
+            let field = |key| typed(&extraction, key);
             use ExtractButton as B;
             backend.extract(match button {
                 B::Choose => ExtractAction::Choose,
@@ -600,14 +620,40 @@ fn on_activate(
                     text: field(ExtractField::Text),
                 },
                 B::Suggest => ExtractAction::Suggest {
-                    base: field(ExtractField::Base),
-                    model: field(ExtractField::Model),
                     reference: field(ExtractField::Reference),
                 },
                 B::Accept => ExtractAction::Accept,
                 B::Reject => ExtractAction::Reject,
                 B::Save => ExtractAction::Save,
                 B::Discard => ExtractAction::Discard,
+            });
+        }
+        Action::SaveLyricsApi => {
+            let field = |key| typed(&extraction, key);
+            let saved = backend.save_lyrics_api(
+                &field(ExtractField::Base),
+                &field(ExtractField::Model),
+                &field(ExtractField::Key),
+            );
+            home.message = Some(match saved {
+                Ok(()) => {
+                    // The key does not stay on screen.
+                    for (field, mut text) in &mut extraction {
+                        if *field == ExtractField::Key {
+                            text.queue_edit(TextEdit::SelectAll);
+                            text.queue_edit(TextEdit::Backspace);
+                        }
+                    }
+                    "AI settings saved.".into()
+                }
+                Err(e) => e,
+            });
+            focus.clear();
+        }
+        Action::ForgetLyricsKey => {
+            home.message = Some(match backend.forget_lyrics_key() {
+                Ok(()) => "API key removed.".into(),
+                Err(e) => e,
             });
         }
         Action::Page(p) => home.page = p,
@@ -668,6 +714,7 @@ fn choose(c: &mut Choices, action: Action) {
         Action::Remote => c.remote = !c.remote,
         Action::SystemSound => c.system_sound = !c.system_sound,
         Action::CheckUpdates => c.check_updates = !c.check_updates,
+        Action::LyricsAi => c.lyrics_ai = !c.lyrics_ai,
         Action::Style(p) => c.preset = p,
         Action::Colours(t) => c.theme = t,
         Action::Font(f) => c.lettering = f,
@@ -874,7 +921,9 @@ mod tests {
                     remote: false,
                     system_sound: false,
                     beat_delay_ms: None,
+                    lyrics_ai: false,
                 },
+                lyrics_api: LyricsApi::default(),
                 notice: None,
                 exporting: false,
                 extract: ExtractStatus::default(),
@@ -883,6 +932,13 @@ mod tests {
             }
         }
         fn extract(&self, _: ExtractAction) {}
+        fn save_lyrics_api(&self, base: &str, model: &str, key: &str) -> Result<(), String> {
+            self.ask(format!("api {base} {model} {key}"));
+            Ok(())
+        }
+        fn forget_lyrics_key(&self) -> Result<(), String> {
+            Ok(())
+        }
         fn save_client_id(&self, _: &str) -> Result<(), String> {
             self.ask("save");
             Ok(())
@@ -988,6 +1044,55 @@ mod tests {
         assert_eq!(enter(Some(input), SpotifyStatus::Connected), started);
         assert_eq!(enter(None, SpotifyStatus::Connected), started);
         assert!(enter(Some(other), SpotifyStatus::Connected).is_empty());
+    }
+
+    #[test]
+    fn enter_saves_ai_settings_and_never_starts_from_a_lyric_field() {
+        let fake = Arc::new(Fake {
+            spotify: Mutex::new(SpotifyStatus::Connected),
+            asked: Mutex::default(),
+        });
+        let mut app = App::new();
+        app.insert_resource(Home::new(fake.clone()))
+            .insert_resource(Shell {
+                running: false,
+                has_home: true,
+            })
+            .init_resource::<InputFocus>()
+            .init_resource::<InputFocusVisible>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .add_systems(Update, enter_key)
+            .add_observer(on_activate);
+        let world = app.world_mut();
+        world.spawn(Action::Go);
+        world.spawn(Action::SaveLyricsApi);
+        world.spawn((ExtractField::Base, EditableText::new("url")));
+        world.spawn((ExtractField::Model, EditableText::new("model")));
+        let key = world
+            .spawn((ExtractField::Key, EditableText::new("secret")))
+            .id();
+        let lyric = world
+            .spawn((ExtractField::Text, EditableText::new("words")))
+            .id();
+        let mut enter = |focus: Entity, page: Page| {
+            app.world_mut().resource_mut::<Home>().page = page;
+            app.world_mut()
+                .resource_mut::<InputFocus>()
+                .set(focus, bevy::input_focus::FocusCause::Navigated);
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(KeyCode::Enter);
+            app.update();
+            std::mem::take(&mut *fake.asked.lock().unwrap())
+        };
+        assert_eq!(enter(key, Page::Settings), ["api url model secret"]);
+        assert!(enter(lyric, Page::Extract).is_empty());
+        let text = app.world().get::<EditableText>(key).unwrap();
+        assert!(
+            text.pending_edits
+                .ends_with(&[TextEdit::SelectAll, TextEdit::Backspace]),
+            "the key stays on screen"
+        );
     }
 
     #[test]

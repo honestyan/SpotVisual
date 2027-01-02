@@ -2,8 +2,8 @@
 //! one page at a time. [`crate::home`] holds what the buttons do.
 
 use crate::home::{
-    Action, ClientIdInput, ExtractButton, ExtractField, ExtractLine, Home, HomeStatus, Menu, Page,
-    Source, SpotifyStatus, Step, VisualChoice, mix_label, next_step, offset_label,
+    Action, ClientIdInput, ExtractButton, ExtractField, ExtractLine, Home, HomeStatus, LyricsApi,
+    Menu, Page, Source, SpotifyStatus, Step, VisualChoice, mix_label, next_step, offset_label,
 };
 use crate::preview::Preview;
 use crate::screens::{self, MapView};
@@ -119,6 +119,8 @@ enum Live {
     ExtractLog,
     ExtractLine,
     ExtractSuggestion,
+    LyricsApi,
+    LyricsKey,
     Message,
     Style,
     Colours,
@@ -148,6 +150,8 @@ enum When {
     ExtractSuggestion,
     ExtractWorking,
     ExtractLog,
+    LyricsAi,
+    LyricsKeySaved,
 }
 /// A page that can be longer than the window.
 #[derive(Component)]
@@ -218,6 +222,27 @@ fn label(text: impl Into<String>, size: f32, color: Color) -> impl Bundle {
         TextFont::from_font_size(size),
         TextColor(color),
     )
+}
+
+/// A text field of the lyric review or its settings.
+fn input(parent: &mut Parent<'_>, field: ExtractField, initial: &str, width: Val) {
+    parent.spawn((
+        field,
+        TextInput,
+        TabIndex(0),
+        EditableText::new(initial),
+        TextFont::from_font_size(16.0),
+        TextColor(TEXT),
+        Node {
+            width,
+            padding: UiRect::all(px(10)),
+            border: UiRect::all(px(1)),
+            border_radius: BorderRadius::all(px(9)),
+            ..default()
+        },
+        BorderColor::all(VIOLET),
+        BackgroundColor(BG),
+    ));
 }
 
 /// Text of a button: always on one line.
@@ -689,7 +714,11 @@ fn spawn(
         hybrid: images.add(picture(HYBRID)),
         milkdrop: images.add(picture(MILKDROP)),
     };
-    let redirect_uri = home.backend.status().redirect_uri;
+    let HomeStatus {
+        redirect_uri,
+        lyrics_api,
+        ..
+    } = home.backend.status();
     let camera = commands
         .spawn((
             Camera2d,
@@ -729,7 +758,7 @@ fn spawn(
                 kit.displays(c);
                 kit.sources(c, &redirect_uri);
                 kit.extract(c);
-                kit.settings(c);
+                kit.settings(c, &lyrics_api);
                 kit.keys(c);
                 kit.about(c);
             });
@@ -1313,25 +1342,6 @@ impl Kit {
     fn extract(&self, parent: &mut Parent<'_>) {
         use ExtractButton as B;
         use ExtractField as F;
-        let input = |p: &mut Parent<'_>, field, initial, width| {
-            p.spawn((
-                field,
-                TextInput,
-                TabIndex(0),
-                EditableText::new(initial),
-                TextFont::from_font_size(16.0),
-                TextColor(TEXT),
-                Node {
-                    width,
-                    padding: UiRect::all(px(10)),
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(9)),
-                    ..default()
-                },
-                BorderColor::all(VIOLET),
-                BackgroundColor(BG),
-            ));
-        };
         let button = |p: &mut Parent<'_>, action, text| {
             self.button(p, Action::Extract(action), Look::Plain, "", text);
         };
@@ -1345,6 +1355,18 @@ impl Kit {
                     button(r, B::Recover, "Recover vocals");
                     button(r, B::Cancel, "Cancel task");
                     button(r, B::Discard, "Discard draft");
+                });
+                self.setting(
+                    c,
+                    Action::LyricsAi,
+                    icon::STYLES,
+                    "Use AI (optional)",
+                    "Suggests spelling fixes while you review the draft. Only the text of a line you send leaves this computer.",
+                );
+                c.spawn((When::LyricsAi, wrap(12.0))).with_children(|r| {
+                    let open = Action::Page(Page::Settings);
+                    self.button(r, open, Look::Plain, "", "AI settings…");
+                    r.spawn((Live::LyricsApi, label("", 15.0, MUTED)));
                 });
                 c.spawn((Live::ExtractMessage, label("", 15.0, VIOLET)));
                 c.spawn((When::ExtractWorking, Live::ExtractWorking, label("", 15.0, LIME)));
@@ -1371,20 +1393,18 @@ impl Kit {
                         button(r, B::Save, "Save LRC beside audio");
                     });
                 });
-                self.card(p, full(), icon::GEAR, "Optional spelling suggestion", |c| {
-                    c.spawn(label("Send to provider shares this saved draft line and any reference below with the selected service. No audio or timestamps are sent. Review before accepting.", 15.0, MUTED));
-                    c.spawn(label("OpenAI-compatible API base URL", 14.0, MUTED));
-                    input(c, F::Base, "http://localhost:20128/v1", percent(100));
-                    c.spawn(label("Exact model ID from your provider", 14.0, MUTED));
-                    input(c, F::Model, "", percent(100));
-                    c.spawn(label("Optional reference lyrics you already have", 14.0, MUTED));
-                    input(c, F::Reference, "", percent(100));
-                    button(c, B::Suggest, "Send this line to provider");
-                    c.spawn((When::ExtractSuggestion, column(8.0))).with_children(|s| {
-                        s.spawn((Live::ExtractSuggestion, label("", 16.0, VIOLET)));
-                        s.spawn(wrap(8.0)).with_children(|r| {
-                            button(r, B::Accept, "Accept suggestion");
-                            button(r, B::Reject, "Dismiss suggestion");
+                p.spawn((When::LyricsAi, column(0.0))).with_children(|p| {
+                    self.card(p, full(), icon::GEAR, "AI spelling suggestion", |c| {
+                        c.spawn(label("Sends this saved draft line and any reference below to the service chosen in Settings. No audio or timestamps are sent. Review before accepting.", 15.0, MUTED));
+                        c.spawn(label("Optional reference lyrics you already have", 14.0, MUTED));
+                        input(c, F::Reference, "", percent(100));
+                        button(c, B::Suggest, "Send this line to AI");
+                        c.spawn((When::ExtractSuggestion, column(8.0))).with_children(|s| {
+                            s.spawn((Live::ExtractSuggestion, label("", 16.0, VIOLET)));
+                            s.spawn(wrap(8.0)).with_children(|r| {
+                                button(r, B::Accept, "Accept suggestion");
+                                button(r, B::Reject, "Dismiss suggestion");
+                            });
                         });
                     });
                 });
@@ -1392,10 +1412,32 @@ impl Kit {
         });
     }
 
-    fn settings(&self, parent: &mut Parent<'_>) {
+    fn settings(&self, parent: &mut Parent<'_>, api: &LyricsApi) {
+        use ExtractField as F;
         parent
             .spawn((When::Page(Page::Settings), Scrolls, page_node()))
             .with_children(|p| {
+                self.card(p, full(), icon::GEAR, "AI for extracted lyrics", |c| {
+                    c.spawn(label(
+                        "OpenAI-compatible API base URL, including /v1",
+                        14.0,
+                        MUTED,
+                    ));
+                    input(c, F::Base, &api.base, percent(100));
+                    c.spawn(label("Exact model ID from your provider", 14.0, MUTED));
+                    input(c, F::Model, &api.model, percent(100));
+                    c.spawn((Live::LyricsKey, label("", 14.0, MUTED)));
+                    input(c, F::Key, "", percent(100));
+                    c.spawn(wrap(10.0)).with_children(|r| {
+                        let save = Action::SaveLyricsApi;
+                        self.button(r, save, Look::Plain, "", "Save AI settings");
+                        r.spawn((When::LyricsKeySaved, Node::default()))
+                            .with_children(|r| {
+                                let forget = Action::ForgetLyricsKey;
+                                self.button(r, forget, Look::Plain, "", "Remove API key");
+                            });
+                    });
+                });
                 self.card(p, full(), icon::STYLES, "On screen", |c| {
                     self.setting(
                         c,
@@ -2041,6 +2083,16 @@ fn live_text(live: Live, home: &Home, status: &HomeStatus, refresh_hz: &[u32]) -
             .as_deref()
             .unwrap_or_default()
             .into(),
+        Live::LyricsApi => match &status.lyrics_api {
+            api if api.model.is_empty() => "No model chosen yet.".into(),
+            api => format!("{} at {}", api.model, api.base),
+        },
+        Live::LyricsKey => if status.lyrics_api.key_saved {
+            "API key: saved. Type a new one to replace it."
+        } else {
+            "API key, if your provider needs one. Visible only until you save."
+        }
+        .into(),
         Live::Message => home
             .message
             .clone()
@@ -2105,6 +2157,8 @@ fn is_shown(when: When, home: &Home, status: &HomeStatus) -> bool {
         When::ExtractWorking => status.extract.transcription_started.is_some(),
         When::ExtractLog => !status.extract.process_log.is_empty(),
         When::ExtractSuggestion => status.extract.suggestion.is_some(),
+        When::LyricsAi => home.choices().lyrics_ai,
+        When::LyricsKeySaved => status.lyrics_api.key_saved,
     }
 }
 
@@ -2150,6 +2204,7 @@ fn button_state(action: Action, home: &Home, status: &HomeStatus) -> (bool, bool
         Action::Remote => (true, c.remote),
         Action::SystemSound => (true, c.system_sound),
         Action::CheckUpdates => (true, c.check_updates),
+        Action::LyricsAi => (true, c.lyrics_ai),
         Action::Style(p) => (true, c.preset == p),
         Action::Colours(t) => (true, c.theme == t),
         Action::Font(f) => (true, c.lettering == f),

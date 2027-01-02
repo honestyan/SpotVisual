@@ -34,7 +34,7 @@ use tokio::net::TcpListener;
 pub const SCOPE: &str = "user-read-playback-state user-modify-playback-state";
 pub const DEFAULT_REDIRECT: &str = "http://127.0.0.1:8888/callback";
 const KEYRING_SERVICE: &str = "spotvisual";
-const KEYRING_USER: &str = "spotify-refresh-token";
+pub const KEYRING_USER: &str = "spotify-refresh-token";
 /// Refresh this long before expiry.
 const EXPIRY_MARGIN: Duration = Duration::from_secs(60);
 
@@ -289,12 +289,12 @@ pub trait TokenStore: Send + Sync {
     fn describe(&self) -> String;
 }
 
-pub struct KeyringStore;
+/// One secret in the system keyring, by its name there.
+pub struct KeyringStore(pub &'static str);
 
 impl TokenStore for KeyringStore {
     fn load(&self) -> Result<Option<String>, String> {
-        let entry =
-            keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).map_err(|e| e.to_string())?;
+        let entry = keyring::Entry::new(KEYRING_SERVICE, self.0).map_err(|e| e.to_string())?;
         match entry.get_password() {
             Ok(t) => Ok(Some(t)),
             Err(keyring::Error::NoEntry) => Ok(None),
@@ -302,13 +302,12 @@ impl TokenStore for KeyringStore {
         }
     }
     fn save(&self, t: &str) -> Result<(), String> {
-        keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
+        keyring::Entry::new(KEYRING_SERVICE, self.0)
             .and_then(|e| e.set_password(t))
             .map_err(|e| e.to_string())
     }
     fn delete(&self) -> Result<(), String> {
-        match keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).and_then(|e| e.delete_credential())
-        {
+        match keyring::Entry::new(KEYRING_SERVICE, self.0).and_then(|e| e.delete_credential()) {
             Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
             Err(e) => Err(e.to_string()),
         }

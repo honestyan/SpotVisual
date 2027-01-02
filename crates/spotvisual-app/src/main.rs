@@ -722,9 +722,20 @@ fn spotify_cfg(cfg: &Config) -> Result<SpotifyConfig> {
 
 fn token_store(cfg: &Config) -> Result<Arc<dyn TokenStore>> {
     Ok(match cfg.spotify.token_store {
-        TokenStoreKind::Keyring => Arc::new(KeyringStore),
+        TokenStoreKind::Keyring => Arc::new(KeyringStore(spotify::KEYRING_USER)),
         TokenStoreKind::File => Arc::new(FileStore {
             path: paths()?.token_file,
+        }),
+    })
+}
+
+/// The lyric provider's API key, kept the same way as the Spotify login.
+fn lyrics_key_store(cfg: &Config) -> Result<Arc<dyn TokenStore>> {
+    const NAME: &str = "lyrics-api-key";
+    Ok(match cfg.spotify.token_store {
+        TokenStoreKind::Keyring => Arc::new(KeyringStore(NAME)),
+        TokenStoreKind::File => Arc::new(FileStore {
+            path: paths()?.token_file.with_file_name(NAME),
         }),
     })
 }
