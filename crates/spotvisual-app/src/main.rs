@@ -2,6 +2,7 @@
 
 mod config;
 mod export;
+mod extract;
 mod home;
 mod session_log;
 

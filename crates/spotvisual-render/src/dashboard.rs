@@ -2,8 +2,8 @@
 //! one page at a time. [`crate::home`] holds what the buttons do.
 
 use crate::home::{
-    Action, ClientIdInput, Home, HomeStatus, Menu, Page, Source, SpotifyStatus, Step, VisualChoice,
-    mix_label, next_step, offset_label,
+    Action, ClientIdInput, ExtractButton, ExtractField, ExtractLine, Home, HomeStatus, Menu, Page,
+    Source, SpotifyStatus, Step, VisualChoice, mix_label, next_step, offset_label,
 };
 use crate::preview::Preview;
 use crate::screens::{self, MapView};
@@ -15,7 +15,7 @@ use bevy::input_focus::tab_navigation::{TabGroup, TabIndex};
 use bevy::input_focus::{InputFocus, InputFocusVisible};
 use bevy::picking::hover::Hovered;
 use bevy::prelude::*;
-use bevy::text::EditableText;
+use bevy::text::{EditableText, TextEdit};
 use bevy::ui::{InteractionDisabled, Pressed};
 use bevy::ui_widgets::{Button as UiButton, TextInput};
 use bevy::window::{Monitor, PrimaryWindow};
@@ -113,6 +113,12 @@ enum Live {
     Spotify,
     SourceState,
     Playlist,
+    ExtractPath,
+    ExtractMessage,
+    ExtractWorking,
+    ExtractLog,
+    ExtractLine,
+    ExtractSuggestion,
     Message,
     Style,
     Colours,
@@ -138,6 +144,10 @@ enum When {
     NoMilkdrop,
     HasLooks,
     ExportVideo,
+    ExtractReview,
+    ExtractSuggestion,
+    ExtractWorking,
+    ExtractLog,
 }
 /// A page that can be longer than the window.
 #[derive(Component)]
@@ -178,6 +188,7 @@ pub(crate) fn plugin(app: &mut App) {
             refresh_screens,
             refresh_looks,
             refresh_preview,
+            refresh_extract,
             refresh,
             scroll,
         )
@@ -717,6 +728,7 @@ fn spawn(
                 kit.styles(c);
                 kit.displays(c);
                 kit.sources(c, &redirect_uri);
+                kit.extract(c);
                 kit.settings(c);
                 kit.keys(c);
                 kit.about(c);
@@ -809,6 +821,7 @@ impl Kit {
                 item(s, Page::Styles, icon::STYLES, "Visual styles");
                 item(s, Page::Displays, icon::DISPLAY, "Displays");
                 item(s, Page::Sources, icon::MUSIC, "Playback sources");
+                item(s, Page::Extract, icon::LIST, "Extract lyrics");
                 item(s, Page::Settings, icon::GEAR, "Settings");
                 s.spawn(Node {
                     flex_grow: 1.0,
@@ -1295,6 +1308,88 @@ impl Kit {
                     });
                 });
             });
+    }
+
+    fn extract(&self, parent: &mut Parent<'_>) {
+        use ExtractButton as B;
+        use ExtractField as F;
+        let input = |p: &mut Parent<'_>, field, initial, width| {
+            p.spawn((
+                field,
+                TextInput,
+                TabIndex(0),
+                EditableText::new(initial),
+                TextFont::from_font_size(16.0),
+                TextColor(TEXT),
+                Node {
+                    width,
+                    padding: UiRect::all(px(10)),
+                    border: UiRect::all(px(1)),
+                    border_radius: BorderRadius::all(px(9)),
+                    ..default()
+                },
+                BorderColor::all(VIOLET),
+                BackgroundColor(BG),
+            ));
+        };
+        let button = |p: &mut Parent<'_>, action, text| {
+            self.button(p, Action::Extract(action), Look::Plain, "", text);
+        };
+        parent.spawn((When::Page(Page::Extract), Scrolls, page_node())).with_children(|p| {
+            self.card(p, full(), icon::MUSIC, "Local transcription", |c| {
+                c.spawn(label("Drop an audio file here or choose one. Audio stays on this computer. Recover vocals uses a separate local vocal model and takes longer.", 15.0, MUTED));
+                c.spawn((Live::ExtractPath, label("", 15.0, TEXT)));
+                c.spawn(wrap(8.0)).with_children(|r| {
+                    button(r, B::Choose, "Choose audio…");
+                    button(r, B::Scan, "Transcribe locally");
+                    button(r, B::Recover, "Recover vocals");
+                    button(r, B::Cancel, "Cancel task");
+                    button(r, B::Discard, "Discard draft");
+                });
+                c.spawn((Live::ExtractMessage, label("", 15.0, VIOLET)));
+                c.spawn((When::ExtractWorking, Live::ExtractWorking, label("", 15.0, LIME)));
+                c.spawn((When::ExtractLog, column(6.0))).with_children(|log| {
+                    log.spawn(label("Process log · recent steps", 14.0, MUTED));
+                    log.spawn((Live::ExtractLog, label("", 14.0, TEXT)));
+                });
+            });
+            p.spawn((When::ExtractReview, column(14.0))).with_children(|p| {
+                self.card(p, full(), icon::LIST, "Review timed lyrics", |c| {
+                    c.spawn((Live::ExtractLine, label("", 16.0, TEXT)));
+                    c.spawn(wrap(8.0)).with_children(|r| {
+                        button(r, B::Previous, "Previous line");
+                        button(r, B::Listen, "Listen to line");
+                        button(r, B::Next, "Next line");
+                    });
+                    c.spawn(label("Start time (seconds)", 14.0, MUTED));
+                    input(c, F::Start, "", px(160));
+                    c.spawn(label("Lyric text (clear to remove the line)", 14.0, MUTED));
+                    input(c, F::Text, "", percent(100));
+                    c.spawn(wrap(8.0)).with_children(|r| {
+                        button(r, B::Edit, "Apply line edit");
+                        button(r, B::Insert, "Insert before selected line");
+                        button(r, B::Save, "Save LRC beside audio");
+                    });
+                });
+                self.card(p, full(), icon::GEAR, "Optional spelling suggestion", |c| {
+                    c.spawn(label("Send to provider shares this saved draft line and any reference below with the selected service. No audio or timestamps are sent. Review before accepting.", 15.0, MUTED));
+                    c.spawn(label("OpenAI-compatible API base URL", 14.0, MUTED));
+                    input(c, F::Base, "http://localhost:20128/v1", percent(100));
+                    c.spawn(label("Exact model ID from your provider", 14.0, MUTED));
+                    input(c, F::Model, "", percent(100));
+                    c.spawn(label("Optional reference lyrics you already have", 14.0, MUTED));
+                    input(c, F::Reference, "", percent(100));
+                    button(c, B::Suggest, "Send this line to provider");
+                    c.spawn((When::ExtractSuggestion, column(8.0))).with_children(|s| {
+                        s.spawn((Live::ExtractSuggestion, label("", 16.0, VIOLET)));
+                        s.spawn(wrap(8.0)).with_children(|r| {
+                            button(r, B::Accept, "Accept suggestion");
+                            button(r, B::Reject, "Dismiss suggestion");
+                        });
+                    });
+                });
+            });
+        });
     }
 
     fn settings(&self, parent: &mut Parent<'_>) {
@@ -1836,6 +1931,34 @@ fn preview_monitor(
         });
 }
 
+fn refresh_extract(
+    home: Res<Home>,
+    shell: Res<Shell>,
+    mut last: Local<Option<ExtractLine>>,
+    mut fields: Query<(&ExtractField, &mut EditableText)>,
+) {
+    if shell.running || home.page != Page::Extract {
+        return;
+    }
+    let line = home.backend.status().extract.line;
+    if *last != line || fields.iter_mut().any(|(_, text)| text.is_added()) {
+        for (field, mut text) in &mut fields {
+            let value = match field {
+                ExtractField::Start => line.as_ref().map(|l| &*l.start),
+                ExtractField::Text => line.as_ref().map(|l| &*l.text),
+                _ => continue,
+            };
+            text.queue_edit(TextEdit::SelectAll);
+            if let Some(value) = value.filter(|value| !value.is_empty()) {
+                text.queue_edit(TextEdit::Insert(value.into()));
+            } else {
+                text.queue_edit(TextEdit::Backspace);
+            }
+        }
+        *last = line;
+    }
+}
+
 fn live_text(live: Live, home: &Home, status: &HomeStatus, refresh_hz: &[u32]) -> String {
     let c = home.choices();
     match live {
@@ -1844,6 +1967,7 @@ fn live_text(live: Live, home: &Home, status: &HomeStatus, refresh_hz: &[u32]) -
             Page::Styles => "Visual styles",
             Page::Displays => "Displays",
             Page::Sources => "Playback sources",
+            Page::Extract => "Extract lyrics",
             Page::Settings => "Settings",
             Page::Keys => "Keyboard shortcuts",
             Page::About => "About",
@@ -1854,6 +1978,7 @@ fn live_text(live: Live, home: &Home, status: &HomeStatus, refresh_hz: &[u32]) -
             Page::Styles => "How the words look and move",
             Page::Displays => "Which screens to use and where they stand",
             Page::Sources => "What the visuals follow",
+            Page::Extract => "Prepare synced lyric files before playback",
             Page::Settings => "Everything else",
             Page::Keys => "Esc comes back to this window",
             Page::About => "Version, licence and links",
@@ -1891,6 +2016,31 @@ fn live_text(live: Live, home: &Home, status: &HomeStatus, refresh_hz: &[u32]) -
             Some(p) => p.display().to_string(),
             None => "Drop a music folder here, choose one, or open a playlist JSON file.".into(),
         },
+        Live::ExtractPath => status
+            .extract
+            .path
+            .as_ref()
+            .map_or_else(|| "No audio selected".into(), |p| p.display().to_string()),
+        Live::ExtractMessage => status.extract.message.to_string(),
+        Live::ExtractWorking => {
+            status
+                .extract
+                .transcription_started
+                .map_or_else(String::new, |start| {
+                    let elapsed = start.elapsed().as_secs();
+                    format!("Working… {:02}:{:02} elapsed", elapsed / 60, elapsed % 60)
+                })
+        }
+        Live::ExtractLog => status.extract.process_log.to_string(),
+        Live::ExtractLine => status.extract.line.as_ref().map_or_else(String::new, |l| {
+            format!("Line {} of {}", l.index + 1, l.total)
+        }),
+        Live::ExtractSuggestion => status
+            .extract
+            .suggestion
+            .as_deref()
+            .unwrap_or_default()
+            .into(),
         Live::Message => home
             .message
             .clone()
@@ -1951,6 +2101,10 @@ fn is_shown(when: When, home: &Home, status: &HomeStatus) -> bool {
         When::NoMilkdrop => !status.projectm_available,
         When::HasLooks => !home.looks.is_empty(),
         When::ExportVideo => exportable(home.choices().source, status),
+        When::ExtractReview => status.extract.line.is_some(),
+        When::ExtractWorking => status.extract.transcription_started.is_some(),
+        When::ExtractLog => !status.extract.process_log.is_empty(),
+        When::ExtractSuggestion => status.extract.suggestion.is_some(),
     }
 }
 
@@ -1965,6 +2119,22 @@ fn button_state(action: Action, home: &Home, status: &HomeStatus) -> (bool, bool
     match action {
         Action::Go => (next_step(c.source, status) != Step::Wait, false),
         Action::ExportVideo => (exportable(c.source, status) && !status.exporting, false),
+        Action::Extract(button) => {
+            use ExtractButton as B;
+            let s = &status.extract;
+            let enabled = match button {
+                B::Cancel => s.cancellable,
+                _ if s.busy => false,
+                B::Choose => !s.dirty,
+                B::Scan | B::Recover => s.path.is_some() && !s.dirty,
+                B::Discard => s.line.is_some(),
+                B::Previous => s.line.as_ref().is_some_and(|l| l.index > 0),
+                B::Next => s.line.as_ref().is_some_and(|l| l.index + 1 < l.total),
+                B::Accept | B::Reject => s.suggestion.is_some(),
+                _ => s.line.is_some(),
+            };
+            (enabled, false)
+        }
         Action::Connect | Action::ChangeApp => (!waiting, false),
         Action::Page(p) => (true, home.page == p),
         Action::Menu(m) => (true, home.menu == Some(m)),
@@ -2065,6 +2235,9 @@ fn refresh(
         .map(|h| (h + 500) / 1000)
         .collect();
     for (live, mut text) in &mut texts {
+        if matches!(live, Live::ExtractLog) && text.0 == *status.extract.process_log {
+            continue;
+        }
         text.set_if_neq(Text(live_text(*live, &home, &status, &hz)));
     }
     for (when, mut node) in &mut parts {

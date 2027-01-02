@@ -4,7 +4,8 @@
 use crate::config::{AudioSource, Config, Layout, Mode, paths};
 use crate::export;
 use crate::{
-    Engine, ViewArgs, render_cfg, spotify_cfg, start_local, start_mpris, start_spotify, token_store,
+    Engine, ViewArgs, extract::Extract, render_cfg, spotify_cfg, start_local, start_mpris,
+    start_spotify, token_store,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -77,6 +78,7 @@ struct ExportJob {
 }
 
 struct AppBackend {
+    extract: Extract,
     state: Arc<Mutex<State>>,
     prefs_path: PathBuf,
     /// Runs the browser login; sessions have their own runtimes.
@@ -101,6 +103,7 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
     .0;
     let rt = crate::runtime()?;
     let backend = AppBackend {
+        extract: Extract::default(),
         state: Arc::new(Mutex::new(State {
             cfg,
             config_path,
@@ -119,7 +122,9 @@ pub fn run(cfg: Config, config_path: PathBuf) -> Result<()> {
     if backend.status().choices.check_updates {
         backend.check_updates();
     }
+    let extract = backend.extract.clone();
     let failed = spotvisual_render::run_home(base, Arc::new(backend)).is_error();
+    extract.cancel();
     // Stop background work before shutting down its runtime.
     let (engine, export) = state
         .lock()
@@ -281,6 +286,7 @@ impl Backend for AppBackend {
                 .filter(|_| p.check_updates != Some(false))
                 .map(|v| (v, updates::RELEASES_URL)),
             notice: s.notice.clone(),
+            extract: self.extract.status(),
             exporting: s
                 .export
                 .as_ref()
@@ -375,6 +381,10 @@ impl Backend for AppBackend {
 
     fn choose_music_folder(&self, dropped: Option<PathBuf>) {
         self.select_playlist(true, dropped);
+    }
+
+    fn extract(&self, action: spotvisual_render::ExtractAction) {
+        self.extract.action(&self.rt, action);
     }
 
     fn export_video(&self, choices: Choices) {

@@ -48,8 +48,8 @@ mod search;
 mod shapes;
 
 pub use home::{
-    Backend, Choices, HomeStatus, Session, Source, SpotifyStatus, StartRequest, VisualChoice,
-    open_url,
+    Backend, Choices, ExtractAction, ExtractLine, ExtractStatus, HomeStatus, Session, Source,
+    SpotifyStatus, StartRequest, VisualChoice, open_url,
 };
 
 const MAX_TIMELINES: usize = 12;

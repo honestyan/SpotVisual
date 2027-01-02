@@ -34,6 +34,7 @@ pub trait Backend: Send + Sync + 'static {
     /// Opens a native file chooser; the choice is reported through `status`.
     fn choose_playlist(&self);
     fn choose_music_folder(&self, dropped: Option<PathBuf>);
+    fn extract(&self, action: ExtractAction);
     /// Choose an MP4 destination and export the first song off the UI thread.
     fn export_video(&self, choices: Choices);
     fn start(&self, request: &StartRequest) -> Result<Session, String>;
@@ -68,12 +69,90 @@ pub struct HomeStatus {
     pub choices: Choices,
     /// Result of the last background action (e.g. file chooser), if any.
     pub notice: Option<String>,
+    pub extract: ExtractStatus,
     /// Save dialog or video export is running.
     pub exporting: bool,
     /// Saved arrangement of the monitors.
     pub screens: Vec<ScreenSetup>,
     /// Newer version of the app, when one is out, and its web page.
     pub update: Option<(String, &'static str)>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExtractStatus {
+    pub path: Option<Arc<std::path::Path>>,
+    pub busy: bool,
+    pub cancellable: bool,
+    pub message: Arc<str>,
+    pub transcription_started: Option<std::time::Instant>,
+    pub process_log: Arc<str>,
+    pub line: Option<ExtractLine>,
+    pub suggestion: Option<Arc<str>>,
+    pub dirty: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractLine {
+    pub index: usize,
+    pub total: usize,
+    pub start: Arc<str>,
+    pub text: Arc<str>,
+}
+
+pub enum ExtractAction {
+    Choose,
+    Drop(PathBuf),
+    Start {
+        recover: bool,
+    },
+    Cancel,
+    Listen,
+    Previous,
+    Next,
+    Edit {
+        start: String,
+        text: String,
+    },
+    Insert {
+        start: String,
+        text: String,
+    },
+    Suggest {
+        base: String,
+        model: String,
+        reference: String,
+    },
+    Accept,
+    Reject,
+    Save,
+    Discard,
+}
+
+#[derive(Component, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExtractField {
+    Start,
+    Text,
+    Base,
+    Model,
+    Reference,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExtractButton {
+    Choose,
+    Scan,
+    Recover,
+    Cancel,
+    Listen,
+    Previous,
+    Next,
+    Edit,
+    Insert,
+    Suggest,
+    Accept,
+    Reject,
+    Save,
+    Discard,
 }
 
 /// What the visualizer follows.
@@ -252,6 +331,7 @@ pub(crate) enum Page {
     Styles,
     Displays,
     Sources,
+    Extract,
     Settings,
     Keys,
     About,
@@ -273,6 +353,7 @@ pub(crate) enum Action {
     /// Try the choices on the demo songs, in a window.
     Preview,
     ExportVideo,
+    Extract(ExtractButton),
     Page(Page),
     Menu(Menu),
     Source(Source),
@@ -333,18 +414,22 @@ fn drop_music(
     shell: Res<Shell>,
     mut home: ResMut<Home>,
 ) {
-    let folder = drops
+    let path = drops
         .read()
         .filter_map(|event| match event {
-            bevy::window::FileDragAndDrop::DroppedFile { path_buf, .. }
-                if !shell.running && path_buf.is_dir() =>
-            {
+            bevy::window::FileDragAndDrop::DroppedFile { path_buf, .. } if !shell.running => {
                 Some(path_buf)
             }
             _ => None,
         })
         .last();
-    if let Some(folder) = folder {
+    if let Some(path) = path
+        && !path.is_dir()
+    {
+        if home.page == Page::Extract {
+            home.backend.extract(ExtractAction::Drop(path.clone()));
+        }
+    } else if let Some(folder) = path {
         home.choices.source = Source::Playlist;
         home.backend.save_choices(&home.choices);
         home.message = None;
@@ -457,11 +542,13 @@ fn enter_key(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn on_activate(
     ev: On<Activate>,
     actions: Query<&Action>,
     mut home: ResMut<Home>,
     inputs: Query<&EditableText, With<ClientIdInput>>,
+    extraction: Query<(&ExtractField, &EditableText)>,
     mut focus: ResMut<InputFocus>,
     by_keyboard: Res<InputFocusVisible>,
     mut commands: Commands,
@@ -487,6 +574,42 @@ fn on_activate(
         },
         Action::Preview => start(&mut home, &mut commands, true),
         Action::ExportVideo => backend.export_video(home.choices),
+        Action::Extract(button) => {
+            let field = |key| {
+                extraction
+                    .iter()
+                    .find(|(f, _)| **f == key)
+                    .map_or_else(String::new, |(_, text)| text.value().to_string())
+            };
+            use ExtractButton as B;
+            backend.extract(match button {
+                B::Choose => ExtractAction::Choose,
+                B::Scan | B::Recover => ExtractAction::Start {
+                    recover: button == B::Recover,
+                },
+                B::Cancel => ExtractAction::Cancel,
+                B::Listen => ExtractAction::Listen,
+                B::Previous => ExtractAction::Previous,
+                B::Next => ExtractAction::Next,
+                B::Edit => ExtractAction::Edit {
+                    start: field(ExtractField::Start),
+                    text: field(ExtractField::Text),
+                },
+                B::Insert => ExtractAction::Insert {
+                    start: field(ExtractField::Start),
+                    text: field(ExtractField::Text),
+                },
+                B::Suggest => ExtractAction::Suggest {
+                    base: field(ExtractField::Base),
+                    model: field(ExtractField::Model),
+                    reference: field(ExtractField::Reference),
+                },
+                B::Accept => ExtractAction::Accept,
+                B::Reject => ExtractAction::Reject,
+                B::Save => ExtractAction::Save,
+                B::Discard => ExtractAction::Discard,
+            });
+        }
         Action::Page(p) => home.page = p,
         Action::Menu(m) => home.menu = (open != Some(m)).then_some(m),
         Action::SaveClientId => {
@@ -754,10 +877,12 @@ mod tests {
                 },
                 notice: None,
                 exporting: false,
+                extract: ExtractStatus::default(),
                 screens: Vec::new(),
                 update: None,
             }
         }
+        fn extract(&self, _: ExtractAction) {}
         fn save_client_id(&self, _: &str) -> Result<(), String> {
             self.ask("save");
             Ok(())

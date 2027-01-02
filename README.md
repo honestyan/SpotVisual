@@ -321,6 +321,27 @@ Drop a music folder onto the home screen or click **Choose music folder…** und
 
 A line may have a `"voice"`: 1 for the first singer, 2 for the second and so on; 0 or none means everyone. When a line has no word timings, SpotVisual spreads the words over the line with a syllable/character heuristic. These words are labeled `estimated` (the overlay shows "word timing estimated"). SpotVisual never claims true word sync for them. Instrumental tracks never get invented lyrics. Unsynchronized (plain text) lyrics are rejected.
 
+## Extract lyrics
+
+Open **Extract lyrics** on the home screen. Drop one audio file or click **Choose audio…** (use the chooser on native Wayland). Click **Transcribe locally** for a multilingual draft or **Recover vocals** to run an additional local vocal-separation pass. Audio never leaves your computer. The models can miss or mishear singing, especially when voices overlap or the language changes mid-line.
+
+While transcription runs, the current stage and elapsed time update live. The process log keeps the latest steps so you can see what finished or failed.
+
+In **Review timed lyrics**, use **Listen to line** to compare a draft line with the audio. Edit the start time in seconds and the text, then click **Apply line edit**. Clear the text to remove a wrong line, or choose the next line after a gap and use **Insert before selected line** to add a missing phrase. **Save LRC beside audio** writes `Song.lrc`, or `Song.draft-1.lrc` (and so on) if that name is taken. It never replaces an existing file. Use the exact same audio edit for playback. The result is line-timed, not a verified karaoke track.
+
+Extraction needs FFmpeg and Python with `faster-whisper`; listening in the review panel also needs `ffplay`. Setup on Linux:
+
+```bash
+python3 -m venv ~/.local/share/spotvisual/transcribe
+PY=~/.local/share/spotvisual/transcribe/bin/python
+"$PY" -m pip install faster-whisper
+"$PY" -c 'from faster_whisper.utils import download_model; download_model("small")'
+```
+
+SpotVisual finds that environment by itself. To use another one, or on macOS and Windows, set `SPOTVISUAL_TRANSCRIBE_PYTHON` to its Python (`bin/python`, or `Scripts\python.exe` on Windows). Download models once before going offline. `SPOTVISUAL_WHISPER_MODEL` can point to a compatible, multilingual CTranslate2 Whisper model directory. For **Recover vocals**, install CPU-compatible PyTorch and `demucs==4.0.1` in the same environment, then cache `htdemucs` with `"$PY" -c 'from demucs.pretrained import get_model; get_model("htdemucs")'`. Recovery needs more time, disk space, and RAM than standard transcription. Both modes accept up to 90 minutes of audio.
+
+**Optional spelling suggestions:** Set an OpenAI-compatible base URL (for example `http://localhost:20128/v1` for 9Router) and the exact model ID listed by your provider. If auth is required, set `SPOTVISUAL_LYRICS_API_KEY` or `NINEROUTER_KEY` before launching. Clicking **Send this line to provider** sends the selected draft text and any reference you pasted, not the audio or timestamps. A local router may forward this text to a remote provider. Review the returned change and accept or dismiss it; nothing is sent automatically.
+
 ## Video export
 
 Install `ffmpeg` with `libx264` on your `PATH`. Export writes H.264 video and AAC audio to a new MP4; it never overwrites a file. Use audio you have permission to export. Spotify, other players and MilkDrop are not exported.
